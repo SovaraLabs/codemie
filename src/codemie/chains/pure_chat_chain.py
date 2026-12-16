@@ -31,7 +31,7 @@ from codemie.chains import StreamingChain, GenerationResult, StreamedGenerationR
 from codemie.configs import logger
 from codemie.core.models import AssistantChatRequest
 from codemie.agents.callbacks.chain_streaming_callback import ChainStreamingCallback
-from codemie.agents.utils import get_run_config
+from codemie.agents.utils import get_run_config, member_project
 from codemie.core.thread import ThreadedGenerator
 from codemie.rest_api.security.user import User
 from codemie.service.llm_service.llm_service import llm_service
@@ -166,5 +166,5 @@ class PureChatChain(StreamingChain):
             conversation_id=self.request.conversation_id if self.request else None,
             username=self.user.username if self.user and self.user.username else None,
             additional_tags=["execution_engine:pure_chat_chain"],
-            project=self.project.name if self.project else None,
+            project=member_project(self.project.name if self.project else None, self.user),
         )

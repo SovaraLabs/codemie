@@ -34,6 +34,7 @@ from langgraph.types import Send
 from pydantic import ValidationError
 
 from codemie.agents.assistant_agent import AIToolsAgent
+from codemie.agents.utils import member_project
 from codemie.chains.base import (
     ThoughtAuthorType,
     StreamedGenerationResult,
@@ -1256,7 +1257,9 @@ class WorkflowExecutor:
                     graph_config["metadata"] = {}
                 graph_config["metadata"].update(trace_context.metadata)
 
-            run_metadata = provider.build_run_metadata(project=self.workflow_config.project, user_input=self.user_input)
+            run_metadata = provider.build_run_metadata(
+                project=member_project(self.workflow_config.project, self.user), user_input=self.user_input
+            )
             if run_metadata:
                 graph_config.setdefault("metadata", {}).update(run_metadata)
 

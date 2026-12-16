@@ -21,6 +21,8 @@ import sys
 import types
 from unittest.mock import Mock, patch
 
+from types import SimpleNamespace
+
 import pytest
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.runnables import RunnableLambda
@@ -214,7 +216,8 @@ class TestObserve:
 
 
 class TestWorkflowConfig:
-    def test_workflow_run_config_carries_the_handler_and_the_sovara_trace(self, provider, handler):
+    @staticmethod
+    def _graph_config(provider, user):
         from codemie.workflows.workflow import WorkflowExecutor
 
         workflow = Mock()
@@ -222,9 +225,14 @@ class TestWorkflowConfig:
         workflow.workflow_config.get_max_concurrency.return_value = 1
         workflow.workflow_config.id, workflow.workflow_config.name = "wf-1", "Release notes"
         workflow.workflow_config.project = "payments"
-        workflow.execution_id, workflow.user_input, workflow.user = "exec-1", "v2", None
+        workflow.execution_id, workflow.user_input, workflow.user = "exec-1", "v2", user
         with patch("codemie.workflows.workflow.get_observability_provider", return_value=provider):
-            config = WorkflowExecutor._build_graph_config(workflow)
+            return WorkflowExecutor._build_graph_config(workflow)
+
+    def test_workflow_run_config_carries_the_handler_and_the_sovara_trace(self, provider, handler):
+        member = SimpleNamespace(id="user-1", project_names=["payments"], admin_project_names=[])
+
+        config = self._graph_config(provider, member)
 
         assert config["callbacks"] == [handler]
         assert config["run_name"] == "Release notes"
@@ -232,6 +240,12 @@ class TestWorkflowConfig:
             "run_name": "Release notes",
             TRACE_ID: "codemie:workflow:exec-1",
             TRACE_NAME: "Release notes",
+            USER_ID: "user-1",
             PROJECT: "payments",
             TURN_INPUT: "v2",
         }
+
+    def test_a_shared_workflow_run_by_a_non_member_is_not_filed_under_its_project(self, provider):
+        outsider = SimpleNamespace(id="user-2", project_names=["other"], admin_project_names=[])
+
+        assert PROJECT not in self._graph_config(provider, outsider)["metadata"]

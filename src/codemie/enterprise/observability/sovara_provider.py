@@ -46,7 +46,10 @@ from codemie.configs import config, logger
 
 from .base import ObservabilityProvider
 
-# Finished runs waiting to be sent while Sovara is slow; each holds every call's input in memory.
+# Memory bounds: each step holds its call's input until the run is sent. Runs past them are not
+# recorded (open runs, queued runs) or are truncated (steps).
+_MAX_OPEN_RUNS = 200
+_MAX_STEPS_PER_RUN = 500
 _MAX_QUEUED_RUNS = 20
 
 # Run metadata keys read by sovara_langchain.SovaraCallbackHandler.
@@ -98,6 +101,8 @@ class SovaraObservabilityProvider(ObservabilityProvider):
                 api_key=config.SOVARA_API_KEY,
                 base_url=config.SOVARA_SERVER_URL,
                 http_client=self._http,
+                max_open_runs=_MAX_OPEN_RUNS,
+                max_steps_per_run=_MAX_STEPS_PER_RUN,
                 max_queued_runs=_MAX_QUEUED_RUNS,
             )
             logger.info("Sovara observability provider initialized")
@@ -254,11 +259,9 @@ class _ObservedStep:
             return None
 
     def end(self, run_id: uuid.UUID | None, result: Any) -> None:
-        handler = self._provider.get_callback_handler()
-        if run_id is not None and handler is not None:
-            handler.on_tool_end(result if self._capture_output else None, run_id=run_id)
+        if run_id is not None:
+            self._provider.get_callback_handler().on_tool_end(result if self._capture_output else None, run_id=run_id)
 
     def fail(self, run_id: uuid.UUID | None, exc: BaseException) -> None:
-        handler = self._provider.get_callback_handler()
-        if run_id is not None and handler is not None:
-            handler.on_tool_error(exc, run_id=run_id)
+        if run_id is not None:
+            self._provider.get_callback_handler().on_tool_error(exc, run_id=run_id)
