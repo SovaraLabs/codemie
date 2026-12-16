@@ -12,20 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Sovara observability provider: records CodeMie runs and adds Sovara lessons to model requests.
+"""Sovara observability provider: records CodeMie runs in Sovara, one Sovara project per CodeMie project.
 
-- A conversation is a trace (``codemie:chat:<conversation_id>``) in the Sovara project named
-  after its CodeMie project; each message is a turn.
-- A workflow execution is a trace (``codemie:workflow:<execution_id>``); each run or resume is a
-  turn, and each agent-node run is a subtrace named after its assistant.
-- An agent run inside another recorded run is a subtrace of it, in the same project.
+The provider only observes. ``get_callback_handler`` returns ``sovara_langchain.SovaraCallbackHandler``,
+which records model and tool calls from LangChain callback events and sends each finished run from a
+background thread, so CodeMie never waits for Sovara and runs unrecorded when Sovara is unavailable.
 
-Model calls are recorded by wrapping each chat model with ``sovara_langchain.wrap_chat_model``,
-which also adds the lessons. Tools are recorded through LangChain or the direct workflow
-execution hook. HTTP clients are not patched. Sovara failures never fail a CodeMie run: it continues unrecorded.
+- A conversation is a trace (``codemie:chat:<conversation_id>``); each message is a turn.
+- A workflow execution is a trace (``codemie:workflow:<execution_id>``); each run or resume is a turn,
+  and each agent node is a subtrace named after its assistant.
+- An assistant called from another run is a subtrace of it.
 
-``sovara-langchain`` is an optional package: the factory selects this provider only when it is
-installed, and it is imported here only then.
+Runs are filed under the Sovara project whose key is the CodeMie project name; projects are provisioned
+outside CodeMie. ``sovara-langchain`` is an optional package: the factory selects this provider only when
+it is installed, and it is imported here only then.
 """
 
 # ruff: noqa: ARG002, PLR0913, PLR0917 - ObservabilityProvider fixes these signatures; Sovara ignores
@@ -33,100 +33,87 @@ installed, and it is imported here only then.
 
 from __future__ import annotations
 
+import inspect
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from contextvars import ContextVar
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import wraps
 from typing import Any
 
 from codemie.configs import config, logger
-from codemie.service.mcp.models import MCPToolInvocationResponse
 
 from .base import ObservabilityProvider
-from .sovara_projects import SovaraProjects
 
-# Client recording the innermost active run, so nested runs join its trace and project.
-_active_client: ContextVar[Any | None] = ContextVar("sovara_active_client", default=None)
-
-
-def _short_retries() -> AbstractContextManager:
-    """Retry Sovara for a few seconds only, so a Sovara outage never holds a CodeMie request."""
-    from sovara.integration import short_retries  # noqa: PLC0415 - optional package
-
-    return short_retries()
+# Run metadata keys read by sovara_langchain.SovaraCallbackHandler.
+PROJECT = "sovara_project"
+TRACE_ID = "sovara_trace_id"
+TRACE_NAME = "sovara_trace_name"
+TURN_INPUT = "sovara_turn_input"
+USER_ID = "sovara_user_id"
+SUBTRACE = "sovara_subtrace"
 
 
-@contextmanager
-def _activate(client: Any) -> Iterator[None]:
-    token = _active_client.set(client)
-    try:
-        yield
-    finally:
-        try:
-            _active_client.reset(token)
-        except ValueError:
-            # Exited in another context (e.g. a stream closed by a different task).
-            _active_client.set(None)
+@dataclass(frozen=True)
+class SovaraWorkflowTrace:
+    """Trace context of a workflow execution; ``metadata`` goes into the workflow's run config."""
+
+    execution_id: str
+    workflow_id: str | None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def _warn_unrecorded(exc: Exception) -> None:
-    logger.warning(f"Sovara recording unavailable; continuing unrecorded. error_type={type(exc).__name__}")
+def _present(values: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in values.items() if value is not None and value != ""}
+
+
+def _current_run_id() -> uuid.UUID | None:
+    """Return the LangChain run the caller executes in, or None outside one."""
+    from langchain_core.runnables.config import ensure_config  # noqa: PLC0415 - imported where used, like sovara
+
+    return getattr(ensure_config().get("callbacks"), "parent_run_id", None)
 
 
 class SovaraObservabilityProvider(ObservabilityProvider):
-    """Records agent runs and workflow executions in Sovara, one Sovara project per CodeMie project."""
+    """Records agent runs and workflow executions in Sovara from LangChain callbacks."""
 
     def __init__(self) -> None:
-        self._enabled = False
-        self._clients: dict[str, Any] = {}
+        self._handler: Any | None = None
+        self._workflows: dict[str, SovaraWorkflowTrace] = {}
         self._lock = threading.Lock()
-        self._projects = SovaraProjects()
 
     def initialize(self) -> None:
         try:
-            import sovara_langchain  # noqa: PLC0415 - optional package
+            from sovara_langchain import SovaraCallbackHandler  # noqa: PLC0415 - optional package
 
-            # Records LangChain tool calls; model calls are recorded by wrap_chat_model.
-            sovara_langchain.instrument_tools()
-            self._enabled = True
+            self._handler = SovaraCallbackHandler(api_key=config.SOVARA_API_KEY, base_url=config.SOVARA_SERVER_URL)
             logger.info("Sovara observability provider initialized")
         except Exception as exc:
             logger.warning(f"Sovara observability provider disabled. error_type={type(exc).__name__}")
 
     def shutdown(self) -> None:
-        if not self._enabled:
+        if self._handler is None:
             return
         try:
-            from sovara.integration import flush_recordings  # noqa: PLC0415 - optional package
-
-            flush_recordings()
+            if not self._handler.flush():
+                logger.warning("Sovara flush on shutdown timed out; unsent runs were not recorded")
         except Exception as exc:
             logger.warning(f"Sovara flush on shutdown failed. error_type={type(exc).__name__}")
 
     def is_enabled(self) -> bool:
-        return self._enabled
+        return self._handler is not None
 
     def get_callback_handler(self) -> Any | None:
-        # Calls are recorded by the model wrapper and tool instrumentation, not by callbacks.
-        return None
+        return self._handler
 
-    def create_workflow_trace_context(
-        self,
-        execution_id: str,
-        workflow_id: str | None,
-        workflow_name: str,
-        user_id: str | None,
-        session_id: str | None = None,
-        tags: list[str] | None = None,
-    ) -> Any | None:
-        # The workflow trace is opened by get_workflow_run_context around the run itself.
-        return None
+    def should_trace_request(self, request_metadata: dict | None) -> bool:
+        if self._handler is None:
+            return False
+        override = (request_metadata or {}).get("observability_traces_enabled")
+        return True if override is None else bool(override)
 
-    def get_workflow_trace_context(self, execution_id: str) -> Any | None:
-        return None
-
-    def clear_workflow_trace_context(self, execution_id: str) -> bool:
-        return False
+    def build_run_metadata(self, *, project: str | None = None, user_input: str | None = None) -> dict:
+        return _present({PROJECT: (project or "").strip() or None, TURN_INPUT: user_input})
 
     def build_agent_metadata(
         self,
@@ -137,183 +124,124 @@ class SovaraObservabilityProvider(ObservabilityProvider):
         tags: list[str] | None = None,
         trace_context: Any | None = None,
     ) -> dict:
-        return {}
+        # The trace keys apply when the agent run is a top-level run; the subtrace name when it runs
+        # inside another recorded run, such as a workflow or a calling assistant.
+        if isinstance(trace_context, SovaraWorkflowTrace):
+            run = {key: trace_context.metadata.get(key) for key in (TRACE_ID, TRACE_NAME)}
+        else:
+            run = {TRACE_ID: f"codemie:chat:{conversation_id}", TRACE_NAME: agent_name}
+        return _present({**run, USER_ID: username, SUBTRACE: agent_name})
 
-    def should_trace_request(self, request_metadata: dict | None) -> bool:
-        if not self._enabled:
-            return False
-        override = (request_metadata or {}).get("observability_traces_enabled")
-        return True if override is None else bool(override)
+    def create_workflow_trace_context(
+        self,
+        execution_id: str,
+        workflow_id: str | None,
+        workflow_name: str,
+        user_id: str | None,
+        session_id: str | None = None,
+        tags: list[str] | None = None,
+    ) -> Any | None:
+        if self._handler is None:
+            return None
+        metadata = _present(
+            {
+                "run_name": workflow_name,
+                TRACE_ID: f"codemie:workflow:{execution_id}",
+                TRACE_NAME: workflow_name,
+                USER_ID: user_id,
+            }
+        )
+        trace = SovaraWorkflowTrace(execution_id=execution_id, workflow_id=workflow_id, metadata=metadata)
+        with self._lock:
+            self._workflows[execution_id] = trace
+        return trace
+
+    def get_workflow_trace_context(self, execution_id: str) -> Any | None:
+        with self._lock:
+            return self._workflows.get(execution_id)
+
+    def clear_workflow_trace_context(self, execution_id: str) -> bool:
+        with self._lock:
+            return self._workflows.pop(execution_id, None) is not None
 
     def make_observe_decorator(self) -> Any:
-        def observe(*args: Any, **kwargs: Any) -> Any:  # noqa: ARG001 - accepts observe(name=...) and ignores it
-            return lambda fn: fn
+        """Return ``observe(name=...)``, which records the decorated call as a tool step of the current run.
+
+        Calls outside a LangChain run, or before the provider is initialized, run unrecorded.
+        ``capture_input=False`` and ``capture_output=False`` leave out the arguments and the result.
+        The call itself, its result and its exceptions are unchanged.
+        """
+        provider = self
+
+        def observe(name: str | None = None, *, capture_input: bool = True, capture_output: bool = True, **_: Any):
+            def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+                label = name or getattr(fn, "__name__", "observed")
+                step = _ObservedStep(provider, label, capture_input, capture_output)
+
+                if inspect.iscoroutinefunction(fn):
+
+                    @wraps(fn)
+                    async def arun(*args: Any, **kwargs: Any) -> Any:
+                        run_id = step.start(args, kwargs)
+                        try:
+                            result = await fn(*args, **kwargs)
+                        except BaseException as exc:
+                            step.fail(run_id, exc)
+                            raise
+                        step.end(run_id, result)
+                        return result
+
+                    return arun
+
+                @wraps(fn)
+                def run(*args: Any, **kwargs: Any) -> Any:
+                    run_id = step.start(args, kwargs)
+                    try:
+                        result = fn(*args, **kwargs)
+                    except BaseException as exc:
+                        step.fail(run_id, exc)
+                        raise
+                    step.end(run_id, result)
+                    return result
+
+                return run
+
+            return decorate
 
         return observe
 
-    def execute_tool(self, name: str, execute: Callable[..., Any], arguments: dict[str, Any]) -> Any:
-        """Record a direct workflow tool without changing its execution or error behavior."""
-        if not self._enabled:
-            return execute(**arguments)
-        try:
-            from sovara import ErrorInfo, ToolCall, integration  # noqa: PLC0415 - optional package
 
-            step = (
-                integration.begin(ToolCall(name=name, arguments=integration.json_value(arguments)))
-                if integration.capture_active()
-                else None
-            )
+class _ObservedStep:
+    """Reports an observed call to the provider's callback handler; never raises."""
+
+    def __init__(self, provider: SovaraObservabilityProvider, name: str, capture_input: bool, capture_output: bool):
+        self._provider = provider
+        self._name = name
+        self._capture_input = capture_input
+        self._capture_output = capture_output
+
+    def start(self, args: tuple, kwargs: dict) -> uuid.UUID | None:
+        handler = self._provider.get_callback_handler()
+        if handler is None:
+            return None
+        try:
+            parent = _current_run_id()
+            if parent is None:
+                return None
+            run_id = uuid.uuid4()
+            inputs = ({**kwargs, "args": list(args)} if args else dict(kwargs)) if self._capture_input else {}
+            handler.on_tool_start({"name": self._name}, "", run_id=run_id, parent_run_id=parent, inputs=inputs)
+            return run_id
         except Exception as exc:
-            _warn_unrecorded(exc)
-            step = None
-        if step is None:
-            return execute(**arguments)
+            logger.warning(f"Sovara could not record an observed call. error_type={type(exc).__name__}")
+            return None
 
-        try:
-            result = execute(**arguments)
-        except BaseException as exc:
-            try:
-                integration.report_raised(step, exc)
-            except Exception as recording_error:
-                _warn_unrecorded(recording_error)
-            raise
+    def end(self, run_id: uuid.UUID | None, result: Any) -> None:
+        handler = self._provider.get_callback_handler()
+        if run_id is not None and handler is not None:
+            handler.on_tool_end(result if self._capture_output else None, run_id=run_id)
 
-        try:
-            is_mcp = isinstance(result, MCPToolInvocationResponse)
-            output = integration.json_value(result.model_dump(mode="json") if is_mcp else result)
-            if is_mcp and result.isError:
-                integration.report(step, "fail", ErrorInfo(type="MCPToolError"), output=output)
-            else:
-                integration.report(step, "finish", output)
-        except Exception as exc:
-            _warn_unrecorded(exc)
-        return result
-
-    def wrap_chat_model(self, llm: Any) -> Any:
-        if not self._enabled:
-            return llm
-        try:
-            from sovara_langchain import wrap_chat_model  # noqa: PLC0415 - optional package
-
-            return wrap_chat_model(llm)
-        except Exception as exc:
-            logger.warning(f"Sovara cannot wrap this model; using it unrecorded. error_type={type(exc).__name__}")
-            return llm
-
-    def get_run_context(  # noqa: PLR0913 - ObservabilityProvider.get_run_context signature
-        self,
-        *,
-        trace_name: str,
-        user_id: str | None = None,  # noqa: ARG002 - not part of the Sovara trace
-        session_id: str | None = None,
-        tags: list[str] | None = None,  # noqa: ARG002 - not part of the Sovara trace
-        user_input: str | None = None,
-        project: str | None = None,
-        workflow_execution_id: str | None = None,
-    ) -> AbstractContextManager:
-        if not (self._enabled and session_id):
-            return nullcontext()
-        run = {
-            "agent_name": trace_name,
-            "conversation_id": session_id,
-            "user_input": user_input,
-            "project": project,
-            "workflow_execution_id": workflow_execution_id,
-        }
-        return self._recording(self._enter_agent_run, run)
-
-    def get_workflow_run_context(
-        self,
-        *,
-        execution_id: str,
-        workflow_name: str,
-        project: str | None = None,
-        user_input: str | None = None,
-    ) -> AbstractContextManager:
-        if not (self._enabled and execution_id):
-            return nullcontext()
-        run = {
-            "execution_id": execution_id,
-            "workflow_name": workflow_name,
-            "project": project,
-            "user_input": user_input,
-        }
-        return self._recording(self._enter_workflow_run, run)
-
-    @contextmanager
-    def _recording(self, enter, run: dict[str, Any]) -> Iterator[None]:
-        with ExitStack() as stack:
-            try:
-                stack.enter_context(_short_retries())
-                enter(stack, run)
-            except Exception as exc:
-                _warn_unrecorded(exc)
-            yield
-
-    def _enter_agent_run(self, stack: ExitStack, run: dict[str, Any]) -> None:
-        agent_name = run["agent_name"]
-        parent = _active_client.get()
-        if parent is not None:
-            stack.enter_context(parent.subtrace(agent_name))
-            return
-        client = self._client(run["project"])
-        if workflow_execution_id := run["workflow_execution_id"]:
-            # An agent node outside the workflow's context (e.g. on a worker thread) still joins it.
-            trace_id = f"codemie:workflow:{workflow_execution_id}"
-            stack.enter_context(client.trace("CodeMie workflow", trace_id=trace_id, capture_logs=False))
-            stack.enter_context(client.subtrace(agent_name))
-        else:
-            # capture_logs=False: concurrent requests share the process's stdout and stderr.
-            trace_id = f"codemie:chat:{run['conversation_id']}"
-            stack.enter_context(client.trace(agent_name, trace_id=trace_id, capture_logs=False))
-            stack.enter_context(client.turn(turn_input=run["user_input"]))
-        stack.enter_context(_activate(client))
-
-    def _enter_workflow_run(self, stack: ExitStack, run: dict[str, Any]) -> None:
-        parent = _active_client.get()
-        if parent is not None:
-            stack.enter_context(parent.subtrace(run["workflow_name"]))
-            return
-        client = self._client(run["project"])
-        trace_id = f"codemie:workflow:{run['execution_id']}"
-        stack.enter_context(client.trace(run["workflow_name"], trace_id=trace_id, capture_logs=False))
-        stack.enter_context(client.turn(turn_input=run["user_input"]))
-        stack.enter_context(_activate(client))
-
-    @contextmanager
-    def project_rename_context(self, old_name: str, new_name: str) -> Iterator[None]:
-        """Keep Sovara history under the renamed project and discard stale name caches."""
-        try:
-            with self._projects.rename(old_name, new_name):
-                yield
-        finally:
-            with self._lock:
-                self._clients.pop(old_name, None)
-                self._clients.pop(new_name, None)
-
-    @contextmanager
-    def project_delete_context(self, name: str) -> Iterator[None]:
-        """Delete Sovara history after the CodeMie commit and discard the cached client."""
-        try:
-            with self._projects.delete(name):
-                yield
-        finally:
-            with self._lock:
-                self._clients.pop(name, None)
-
-    def _client(self, project: str | None) -> Any:
-        """Return the Sovara client for a CodeMie project, created on first use."""
-        name = (project or "").strip()
-        if not name:
-            raise ValueError("A CodeMie project is required for Sovara recording.")
-        with self._lock:
-            client = self._clients.get(name)
-            if client is None:
-                from sovara import SovaraClient  # noqa: PLC0415 - optional package
-
-                self._projects.ensure(name)
-                client = SovaraClient(
-                    project_name=name, api_key=config.SOVARA_API_KEY, base_url=config.SOVARA_SERVER_URL
-                )
-                self._clients[name] = client
-        return client
+    def fail(self, run_id: uuid.UUID | None, exc: BaseException) -> None:
+        handler = self._provider.get_callback_handler()
+        if run_id is not None and handler is not None:
+            handler.on_tool_error(exc, run_id=run_id)

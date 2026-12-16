@@ -27,6 +27,8 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError, PendingRollbackError
 
+from codemie.repository.application_repository import ProjectListFilters, ProjectListPage
+from codemie.rest_api.routers.projects._list_query import ProjectListQuery
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.models.project import (
     BulkAssignmentRequest,
@@ -73,6 +75,8 @@ from codemie.service.budget.budget_enums import BudgetCategory
 from codemie.service.spend.coverage import Portion, SpendDimension, SpendResult, TimeRange
 from codemie.service.spend.ledger import ProjectHolder
 
+PROJECT_INSTANCE_ID = UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c")
+
 
 @pytest.fixture(autouse=True)
 def _no_budget_reset_refresh():
@@ -98,28 +102,25 @@ def budget_management_enabled():
 
 @pytest.fixture
 def regular_user() -> User:
-    with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(config, 'ENV', 'dev'):
         return User(id="user-1", username="user1", email="user1@example.com", is_admin=False)
 
 
 @pytest.fixture
 def super_admin_user() -> User:
-    with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(config, 'ENV', 'dev'):
         return User(id="admin-1", username="admin", email="admin@example.com", is_admin=True)
 
 
 class TestProjectCreationEndpoint:
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     @patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name")
     def test_create_project_calls_service_directly(
         self,
         mock_resolve_cost_center_name,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
         project = SimpleNamespace(
             name="data-pipeline",
@@ -145,17 +146,14 @@ class TestProjectCreationEndpoint:
             description="Analytics pipeline",
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     @patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name")
     def test_create_project_success(
         self,
         mock_resolve_cost_center_name,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
         mock_project_service.create_shared_project.return_value = SimpleNamespace(
             name="data-pipeline",
@@ -179,17 +177,14 @@ class TestProjectCreationEndpoint:
         assert response.created_by == "user-1"
         assert response.created_at == datetime(2026, 2, 10, tzinfo=UTC)
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     @patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name")
     def test_create_project_with_cost_center(
         self,
         mock_resolve_cost_center_name,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         cost_center_id = uuid4()
         mock_resolve_cost_center_name.return_value = "epm-cdme"
         mock_project_service.create_shared_project.return_value = SimpleNamespace(
@@ -222,15 +217,12 @@ class TestProjectCreationEndpoint:
         assert response.cost_center_id == cost_center_id
         assert response.cost_center_name == "epm-cdme"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     def test_create_project_propagates_service_error(
         self,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_project_service.create_shared_project.side_effect = ExtendedHTTPException(
             code=409,
             message="Project 'my-project' already exists. Please choose a different name.",
@@ -258,7 +250,6 @@ class TestProjectsVisibilityEndpoints:
             id="api-user", username="test", email="test@example.com", is_admin=False
         )
         with (
-            patch("codemie.rest_api.routers.projects.crud._ensure_user_management_enabled"),
             patch("codemie.rest_api.routers.projects.crud._list_projects_sync", return_value=([], 0)) as list_sync,
         ):
             client = TestClient(app)
@@ -270,7 +261,7 @@ class TestProjectsVisibilityEndpoints:
             assert response.json()["pagination"]["total"] == 0
             assert client.get("/v1/projects?cost_center_ids=bad").status_code == 422
 
-        assert list_sync.call_args.kwargs["cost_center_ids"] == selected
+        assert list_sync.call_args.kwargs["filters"].cost_center_ids == selected
 
     def test_list_projects_treats_empty_cost_center_ids_as_no_filter(self):
         app = FastAPI()
@@ -279,16 +270,14 @@ class TestProjectsVisibilityEndpoints:
             id="api-user", username="test", email="test@example.com", is_admin=False
         )
         with (
-            patch("codemie.rest_api.routers.projects.crud._ensure_user_management_enabled"),
             patch("codemie.rest_api.routers.projects.crud._list_projects_sync", return_value=([], 0)) as list_sync,
         ):
             client = TestClient(app)
             response = client.get("/v1/projects?cost_center_ids=")
             assert response.status_code == 200
 
-        assert list_sync.call_args.kwargs["cost_center_ids"] is None
+        assert list_sync.call_args.kwargs["filters"].cost_center_ids is None
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -296,11 +285,9 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """Story 16: List projects with pagination and search"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.list_visible_projects_paginated.return_value = (
@@ -319,17 +306,20 @@ class TestProjectsVisibilityEndpoints:
         )
 
         result = await list_projects(
-            search="shared",
-            page=0,
-            per_page=20,
-            include_counters=True,
-            include_spending=False,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            sort_by=None,
-            sort_order="asc",
-            cost_center_ids=None,
+            query=ProjectListQuery(
+                search="shared",
+                page=0,
+                per_page=20,
+                include_counters=True,
+                include_spending=False,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                sort_by=None,
+                sort_order="asc",
+                cost_center_ids=None,
+            ),
             user=regular_user,
         )
 
@@ -345,18 +335,10 @@ class TestProjectsVisibilityEndpoints:
             session=mock_session,
             user_id="user-1",
             is_admin=False,
-            search="shared",
-            page=0,
-            per_page=20,
-            has_assigned_budgets=False,
-            budget_category=None,
-            include_counters=True,
-            sort_by=None,
-            sort_order="asc",
-            cost_center_ids=None,
+            filters=ProjectListFilters(search="shared"),
+            paging=ProjectListPage(page=0, per_page=20, sort_by=None, sort_order="asc", include_counters=True),
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -364,15 +346,14 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """Story 16: Project detail includes created_at and member list"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.get_visible_project_with_members.return_value = {
             "name": "shared-proj",
+            "project_instance_id": PROJECT_INSTANCE_ID,
             "description": "desc",
             "project_type": "shared",
             "created_by": "owner-1",
@@ -401,6 +382,7 @@ class TestProjectsVisibilityEndpoints:
         )
 
         assert isinstance(result, ProjectDetailResponse)
+        assert result.project_instance_id == PROJECT_INSTANCE_ID
         assert result.created_at == datetime(2026, 2, 10, tzinfo=UTC)
         assert result.user_count == 2
         assert result.admin_count == 1
@@ -408,7 +390,6 @@ class TestProjectsVisibilityEndpoints:
         assert result.members[0].user_id == "user-1"
         assert result.members[0].is_project_admin is True
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -416,10 +397,8 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.get_visible_project_with_members.side_effect = ExtendedHTTPException(
@@ -449,7 +428,6 @@ class TestProjectsVisibilityEndpoints:
         "get_assigned_budget_summaries_for_projects",
         new_callable=AsyncMock,
     )
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.service.project.project_spending_service.spend_service")
     @patch("codemie.service.project.project_spending_service.project_budget_assignment_repository")
     @patch("codemie.service.project.project_spending_service.get_async_session")
@@ -461,13 +439,12 @@ class TestProjectsVisibilityEndpoints:
         mock_get_async_session,
         mock_project_budget_repo,
         mock_spend_service,
-        mock_config,
         mock_assigned_budgets,
     ):
         mock_assigned_budgets.return_value = {}
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_get_project_detail_sync.return_value = {
             "name": "proj-a",
+            "project_instance_id": PROJECT_INSTANCE_ID,
             "description": "desc",
             "project_type": "shared",
             "created_by": "owner-1",
@@ -501,7 +478,6 @@ class TestProjectsVisibilityEndpoints:
         assert isinstance(result, ProjectDetailResponse)
         mock_project_budget_repo.get_assigned_budget_summaries_for_projects.assert_awaited_once()
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.SettingsService.get_enforce_member_spend_limits")
     @patch("codemie.rest_api.routers.projects.crud._get_project_detail_sync")
     @pytest.mark.anyio
@@ -509,12 +485,11 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_get_project_detail_sync,
         mock_get_tracking_enabled,
-        mock_config,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_get_tracking_enabled.return_value = True
         mock_get_project_detail_sync.return_value = {
             "name": "proj-a",
+            "project_instance_id": PROJECT_INSTANCE_ID,
             "description": "desc",
             "project_type": "shared",
             "created_by": "owner-1",
@@ -545,7 +520,6 @@ class TestProjectsVisibilityEndpoints:
         assert result.enforce_member_spend_limits is True
         mock_get_tracking_enabled.assert_called_once_with("proj-a")
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -553,10 +527,8 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.list_visible_projects_paginated.return_value = (
@@ -576,14 +548,17 @@ class TestProjectsVisibilityEndpoints:
         )
 
         result = await list_projects(
-            search=None,
-            page=0,
-            per_page=10,
-            include_spending=False,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            cost_center_ids=None,
+            query=ProjectListQuery(
+                search=None,
+                page=0,
+                per_page=10,
+                include_spending=False,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                cost_center_ids=None,
+            ),
             user=regular_user,
         )
 
@@ -592,7 +567,6 @@ class TestProjectsVisibilityEndpoints:
         assert result.pagination.total == 100
         assert len(result.data) == 10
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -600,24 +574,25 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """Story 16: Empty results return valid paginated response"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.list_visible_projects_paginated.return_value = ([], 0)
 
         result = await list_projects(
-            search="nonexistent",
-            page=0,
-            per_page=20,
-            include_spending=False,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            cost_center_ids=None,
+            query=ProjectListQuery(
+                search="nonexistent",
+                page=0,
+                per_page=20,
+                include_spending=False,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                cost_center_ids=None,
+            ),
             user=regular_user,
         )
 
@@ -626,7 +601,6 @@ class TestProjectsVisibilityEndpoints:
         assert result.pagination.total == 0
         assert result.pagination.page == 0
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -634,11 +608,9 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """Story 16: Super admin sees all projects including personal"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.list_visible_projects_paginated.return_value = (
@@ -666,17 +638,20 @@ class TestProjectsVisibilityEndpoints:
         )
 
         result = await list_projects(
-            search=None,
-            page=0,
-            per_page=20,
-            include_counters=True,
-            include_spending=False,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            sort_by=None,
-            sort_order="asc",
-            cost_center_ids=None,
+            query=ProjectListQuery(
+                search=None,
+                page=0,
+                per_page=20,
+                include_counters=True,
+                include_spending=False,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                sort_by=None,
+                sort_order="asc",
+                cost_center_ids=None,
+            ),
             user=super_admin_user,
         )
 
@@ -687,20 +662,12 @@ class TestProjectsVisibilityEndpoints:
             session=mock_session,
             user_id="admin-1",
             is_admin=True,
-            search=None,
-            page=0,
-            per_page=20,
-            has_assigned_budgets=False,
-            budget_category=None,
-            include_counters=True,
-            sort_by=None,
-            sort_order="asc",
-            cost_center_ids=None,
+            filters=ProjectListFilters(search=None),
+            paging=ProjectListPage(page=0, per_page=20, sort_by=None, sort_order="asc", include_counters=True),
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
-    @patch("codemie.rest_api.routers.projects.crud.config")
-    @patch("codemie.rest_api.routers.projects.crud.get_active_provider")
+    @patch("codemie.service.budget.feature_gate.config")
+    @patch("codemie.service.budget.feature_gate.get_active_provider")
     @patch("codemie.rest_api.routers.projects.crud.spend_service")
     @patch("codemie.service.project.project_spending_service.project_budget_assignment_repository")
     @patch("codemie.service.project.project_spending_service.get_async_session")
@@ -716,10 +683,8 @@ class TestProjectsVisibilityEndpoints:
         mock_spend_service,
         mock_get_active_provider,
         mock_config,
-        mock_common_config,
         regular_user,
     ):
-        mock_common_config.ENABLE_USER_MANAGEMENT = True
         mock_config.LLM_PROXY_BUDGET_CHECK_ENABLED = True
         mock_get_active_provider.return_value = SimpleNamespace(provider_name="litellm")
         mock_session = MagicMock()
@@ -784,18 +749,21 @@ class TestProjectsVisibilityEndpoints:
 
         with patch("codemie.rest_api.routers.projects.crud.is_budget_management_enabled", return_value=True):
             result = await list_projects(
-                search=None,
-                page=0,
-                per_page=20,
-                include_counters=True,
-                include_spending=False,
-                include_budgets=True,
-                has_assigned_budgets=False,
-                budget_category=None,
-                sort_by=None,
-                sort_order="asc",
+                query=ProjectListQuery(
+                    search=None,
+                    page=0,
+                    per_page=20,
+                    include_counters=True,
+                    include_spending=False,
+                    include_budgets=True,
+                    has_assigned_budgets=False,
+                    cli_analytics_enabled=None,
+                    budget_category=None,
+                    sort_by=None,
+                    sort_order="asc",
+                    cost_center_ids=None,
+                ),
                 user=regular_user,
-                cost_center_ids=None,
             )
 
         assert len(result.data[0].budgets) == 1
@@ -803,9 +771,8 @@ class TestProjectsVisibilityEndpoints:
         assert result.data[0].budgets[0].budget_category == BudgetCategory.CLI
         assert result.data[0].budgets[0].current_spending == pytest.approx(5.0)
 
-    @patch("codemie.rest_api.routers.projects._common.config")
-    @patch("codemie.rest_api.routers.projects.crud.config")
-    @patch("codemie.rest_api.routers.projects.crud.get_active_provider")
+    @patch("codemie.service.budget.feature_gate.config")
+    @patch("codemie.service.budget.feature_gate.get_active_provider")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -815,10 +782,8 @@ class TestProjectsVisibilityEndpoints:
         mock_get_session,
         mock_get_active_provider,
         mock_config,
-        mock_common_config,
         regular_user,
     ):
-        mock_common_config.ENABLE_USER_MANAGEMENT = True
         mock_config.LLM_PROXY_BUDGET_CHECK_ENABLED = True
         mock_get_active_provider.return_value = SimpleNamespace(provider_name="litellm")
         mock_get_session.return_value.__enter__.return_value = MagicMock()
@@ -844,23 +809,25 @@ class TestProjectsVisibilityEndpoints:
             ) as mock_attach,
         ):
             result = await list_projects(
-                search=None,
-                page=0,
-                per_page=20,
-                include_counters=True,
-                include_spending=False,
-                include_budgets=True,
-                has_assigned_budgets=False,
-                budget_category=None,
-                sort_by=None,
-                sort_order="asc",
+                query=ProjectListQuery(
+                    search=None,
+                    page=0,
+                    per_page=20,
+                    include_counters=True,
+                    include_spending=False,
+                    include_budgets=True,
+                    has_assigned_budgets=False,
+                    cli_analytics_enabled=None,
+                    budget_category=None,
+                    sort_by=None,
+                    sort_order="asc",
+                ),
                 user=regular_user,
             )
 
         assert result.data[0].budgets is None
         mock_attach.assert_not_awaited()
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
@@ -868,15 +835,14 @@ class TestProjectsVisibilityEndpoints:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """Story 16: Project detail response includes all required fields"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_visibility_service.get_visible_project_with_members.return_value = {
             "name": "analytics-dashboard",
+            "project_instance_id": PROJECT_INSTANCE_ID,
             "description": "Analytics project",
             "project_type": "shared",
             "created_by": "user-456",
@@ -1246,7 +1212,14 @@ class TestProjectTotalSpendFigures:
         items = [ProjectListItem(name="proj-a", project_type="shared", user_count=1, admin_count=1)]
         await attach_project_spending_summaries(items, cls.ENRICHED, user)
 
-        response = ProjectDetailResponse(name="proj-a", project_type="shared", user_count=1, admin_count=1, members=[])
+        response = ProjectDetailResponse(
+            name="proj-a",
+            project_instance_id=PROJECT_INSTANCE_ID,
+            project_type="shared",
+            user_count=1,
+            admin_count=1,
+            members=[],
+        )
         await attach_project_detail_spending(
             response=response, project_name="proj-a", spending_rows_limit=spending_rows_limit
         )
@@ -1701,17 +1674,14 @@ class TestProjectTotalSpendFigures:
 
 
 class TestProjectAssignmentEndpoints:
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_assign_user_returns_404_for_personal_project(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1734,17 +1704,14 @@ class TestProjectAssignmentEndpoints:
         assert exc_info.value.code == 404
         assert exc_info.value.message == "Project not found"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_assign_user_success(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1771,17 +1738,14 @@ class TestProjectAssignmentEndpoints:
         assert response.project_name == "shared-proj"
         assert response.is_project_admin is True
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_update_assignment_returns_404_when_target_not_assigned(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1805,17 +1769,14 @@ class TestProjectAssignmentEndpoints:
         assert exc_info.value.code == 404
         assert exc_info.value.message == "User is not assigned to this project"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_remove_assignment_success(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1861,18 +1822,15 @@ class TestProjectAssignmentEndpoints:
             in route_dependencies[("DELETE", "/v1/projects/{projectName}/assignment/{userId}")]
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_assign_user_returns_409_when_already_assigned(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: Assigning already-assigned user returns 409 Conflict"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1895,18 +1853,15 @@ class TestProjectAssignmentEndpoints:
         assert exc_info.value.code == 409
         assert exc_info.value.message == "User already assigned to project"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_assign_user_returns_404_when_target_user_not_found(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: Target user not found returns 404"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1929,18 +1884,15 @@ class TestProjectAssignmentEndpoints:
         assert exc_info.value.code == 404
         assert exc_info.value.message == "User not found"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_update_assignment_returns_404_for_personal_project(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: Attempting to modify personal project returns 404 (not 403)"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1964,18 +1916,15 @@ class TestProjectAssignmentEndpoints:
         assert exc_info.value.code == 404
         assert exc_info.value.message == "Project not found"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_remove_assignment_returns_404_when_target_not_assigned(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: DELETE on non-member returns 404"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -1998,18 +1947,15 @@ class TestProjectAssignmentEndpoints:
         assert exc_info.value.code == 404
         assert exc_info.value.message == "User is not assigned to this project"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_project_admin_can_remove_themselves(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """AC: Project admin CAN remove themselves from a project"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2033,18 +1979,15 @@ class TestProjectAssignmentEndpoints:
         assert response.message == "User removed from project successfully"
         assert response.user_id == "user-1"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_project_admin_can_demote_themselves(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """AC: Project admin CAN demote their own is_project_admin flag"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2070,18 +2013,15 @@ class TestProjectAssignmentEndpoints:
         assert response.message == "User role updated successfully"
         assert response.is_project_admin is False
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_removing_last_project_admin_succeeds(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: Removing last project admin succeeds (zero admins allowed)"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2104,18 +2044,15 @@ class TestProjectAssignmentEndpoints:
 
         assert response.message == "User removed from project successfully"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_url_encoded_project_names_work_correctly(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: URL-encoded project names work correctly (e.g., john%40example.com)"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2139,18 +2076,15 @@ class TestProjectAssignmentEndpoints:
 
         assert response.project_name == "team-analytics"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.project_assignment_service.project_assignment_service")
     def test_assignment_response_uses_snake_case(
         self,
         mock_assignment_service,
         mock_get_session,
-        mock_config,
         super_admin_user,
     ):
         """AC: All JSON response fields use snake_case"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2180,20 +2114,120 @@ class TestProjectAssignmentEndpoints:
         assert response.is_project_admin is True
 
 
+class TestBulkAssignSetAsDefaultRouter:
+    _SERVICE = "codemie.service.project.project_assignment_service.project_assignment_service"
+    _INVALIDATE = "codemie.service.user.authentication_service.invalidate_user_from_cache"
+
+    @staticmethod
+    def _user(elevated: bool):
+        return SimpleNamespace(id="actor-1", is_admin_or_maintainer=elevated)
+
+    @classmethod
+    def _call(cls, user, set_as_default=None):
+        body = {"users": [{"user_id": "u-1", "is_project_admin": False}]}
+        if set_as_default is not None:
+            body["set_as_default"] = set_as_default
+        return bulk_assign_users_to_project(
+            request=MagicMock(
+                method="POST",
+                url=SimpleNamespace(path="/v1/projects/shared-proj/assignments"),
+                state=SimpleNamespace(user=user),
+            ),
+            payload=BulkAssignmentRequest(**body),
+            project_name="shared-proj",
+            authorized_project=MagicMock(project_type="shared"),
+        )
+
+    @staticmethod
+    def _result(is_default):
+        return {"user_id": "u-1", "action": "assigned", "is_project_admin": False, "is_default": is_default}
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_project_admin_with_flag_gets_403_and_no_work(self, mock_get_session):
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE) as invalidate:
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                self._call(self._user(False), set_as_default=True)
+
+        assert exc_info.value.code == 403
+        service.bulk_assign_users_to_project.assert_not_called()
+        mock_get_session.assert_not_called()
+        invalidate.assert_not_called()
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_project_admin_without_flag_succeeds(self, mock_get_session):
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE) as invalidate:
+            service.bulk_assign_users_to_project.return_value = [self._result(False)]
+            response = self._call(self._user(False))
+
+        assert service.bulk_assign_users_to_project.call_args.kwargs["set_as_default"] is False
+        assert response.results[0].is_default is False
+        invalidate.assert_not_called()
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_elevated_user_with_flag_passes_it_through(self, mock_get_session):
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE):
+            service.bulk_assign_users_to_project.return_value = [self._result(True)]
+            response = self._call(self._user(True), set_as_default=True)
+
+        assert service.bulk_assign_users_to_project.call_args.kwargs["set_as_default"] is True
+        assert response.results[0].is_default is True
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_commit_index_violation_maps_to_409_without_invalidation(self, mock_get_session):
+        from sqlalchemy.exc import IntegrityError
+
+        session = mock_get_session.return_value.__enter__.return_value
+        session.commit.side_effect = IntegrityError("stmt", {}, Exception("uix_user_projects_one_default"))
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE) as invalidate:
+            service.bulk_assign_users_to_project.return_value = [self._result(True)]
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                self._call(self._user(True), set_as_default=True)
+
+        assert exc_info.value.code == 409
+        invalidate.assert_not_called()
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_invalidates_defaulted_users_only_after_commit(self, mock_get_session):
+        session = mock_get_session.return_value.__enter__.return_value
+        manager = MagicMock()
+        manager.attach_mock(session.commit, "commit")
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE) as invalidate:
+            manager.attach_mock(invalidate, "invalidate")
+            service.bulk_assign_users_to_project.return_value = [self._result(True)]
+            self._call(self._user(True), set_as_default=True)
+
+        assert [c[0] for c in manager.mock_calls] == ["commit", "invalidate"]
+        invalidate.assert_called_once_with("u-1")
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_service_failure_skips_invalidation(self, mock_get_session):
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE) as invalidate:
+            service.bulk_assign_users_to_project.side_effect = ExtendedHTTPException(code=404, message="nf")
+            with pytest.raises(ExtendedHTTPException):
+                self._call(self._user(True), set_as_default=True)
+
+        invalidate.assert_not_called()
+
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_invalidation_error_does_not_fail_response(self, mock_get_session):
+        with patch(self._SERVICE) as service, patch(self._INVALIDATE, side_effect=RuntimeError("cache down")):
+            service.bulk_assign_users_to_project.return_value = [self._result(True)]
+            response = self._call(self._user(True), set_as_default=True)
+
+        assert response.total == 1
+
+
 class TestDeleteProjectEndpoint:
     """Tests for DELETE /v1/projects/{projectName}."""
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.get_session")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_delete_project_success_returns_200_with_message(
         self,
         mock_project_service,
         mock_get_session,
-        mock_config,
     ):
         """Successful delete returns message and project name."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_project_service.delete_project.return_value = None
@@ -2202,11 +2236,12 @@ class TestDeleteProjectEndpoint:
         authorized_project.name = "my-project"
         authorized_project.project_type = "shared"
 
+        actor = MagicMock(id="user-1")
         response = delete_project(
             request=MagicMock(
                 method="DELETE",
                 url=SimpleNamespace(path="/v1/projects/my-project"),
-                state=SimpleNamespace(user=MagicMock(id="user-1")),
+                state=SimpleNamespace(user=actor),
             ),
             project_name="my-project",
             authorized_project=authorized_project,
@@ -2218,23 +2253,20 @@ class TestDeleteProjectEndpoint:
             session=mock_session,
             project_name="my-project",
             project_type="shared",
-            actor_id="user-1",
+            actor=actor,
             action="DELETE /v1/projects/my-project",
             creator_id=authorized_project.created_by,
         )
-        mock_session.commit.assert_not_called()
+        mock_session.commit.assert_called_once()
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.get_session")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_delete_project_propagates_403_from_service(
         self,
         mock_project_service,
         mock_get_session,
-        mock_config,
     ):
         """delete_project propagates 403 when service raises it for personal project."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_project_service.delete_project.side_effect = ExtendedHTTPException(
@@ -2260,17 +2292,14 @@ class TestDeleteProjectEndpoint:
         assert exc_info.value.message == "Cannot delete a personal project"
         mock_session.commit.assert_not_called()
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.get_session")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_delete_project_propagates_409_from_service(
         self,
         mock_project_service,
         mock_get_session,
-        mock_config,
     ):
         """delete_project propagates 409 when service raises resource conflict."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_project_service.delete_project.side_effect = ExtendedHTTPException(
@@ -2300,15 +2329,12 @@ class TestDeleteProjectEndpoint:
 class TestProjectOwnershipEndpoint:
     """Tests for PUT /v1/projects/{projectName}/ownership."""
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_project_ownership_success_returns_200(
         self,
         mock_project_service,
-        mock_config,
     ):
         """Successful ownership transfer returns the new owner in the response."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_project = MagicMock()
         updated_project.name = "my-project"
         updated_project.created_by = "new-owner"
@@ -2355,15 +2381,12 @@ class TestProjectOwnershipEndpoint:
 
         assert "_authorize_project_access" in route_dependencies[("PUT", "/v1/projects/{projectName}/ownership")]
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_project_ownership_propagates_404_for_missing_target_user(
         self,
         mock_project_service,
-        mock_config,
     ):
         """A nonexistent target user id propagates the service's 404, not a silent success."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_project_service.update_project_ownership.side_effect = ExtendedHTTPException(
             code=404, message="User not found"
         )
@@ -2389,15 +2412,12 @@ class TestProjectOwnershipEndpoint:
 class TestUpdateProjectEndpoint:
     """Tests for PATCH /v1/projects/{projectName}."""
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_description_returns_updated_response(
         self,
         mock_project_service,
-        mock_config,
     ):
         """Successful PATCH with description returns ProjectCreateResponse."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -2433,15 +2453,12 @@ class TestUpdateProjectEndpoint:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_cost_center_id_sets_update_cost_center_true(
         self,
         mock_project_service,
-        mock_config,
     ):
         """PATCH with cost_center_id passes it through and sets update_cost_center=True."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -2476,15 +2493,12 @@ class TestUpdateProjectEndpoint:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_clear_cost_center_passes_none_to_service(
         self,
         mock_project_service,
-        mock_config,
     ):
         """PATCH with clear_cost_center=True passes cost_center_id=None."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -2518,14 +2532,11 @@ class TestUpdateProjectEndpoint:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_budget_tracking_flag_passes_value_to_service(
         self,
         mock_project_service,
-        mock_config,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -2559,15 +2570,12 @@ class TestUpdateProjectEndpoint:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_project_propagates_exception_from_service(
         self,
         mock_project_service,
-        mock_config,
     ):
         """update_project propagates exceptions raised by the service."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_project_service.update_project.side_effect = ExtendedHTTPException(code=404, message="Project not found")
 
         with pytest.raises(ExtendedHTTPException) as exc_info:
@@ -2640,13 +2648,10 @@ class TestRaiseProjectNotFound:
 
 
 class TestCheckProjectAccess:
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects._common.get_session")
     @patch("codemie.rest_api.routers.projects._common.application_repository")
     @patch("codemie.rest_api.routers.projects._common.Ability")
-    def test_resolves_authorized_project(self, mock_ability_class, mock_app_repo, mock_get_session, mock_config):
-        mock_config.ENABLE_USER_MANAGEMENT = True
-
+    def test_resolves_authorized_project(self, mock_ability_class, mock_app_repo, mock_get_session):
         request = MagicMock()
         request.method = "POST"
         request.url.path = "/v1/projects/shared-proj/assignment"
@@ -2670,17 +2675,15 @@ class TestCheckProjectAccess:
         assert result is project
         mock_app_repo.get_by_name.assert_called_once_with(mock_session, "shared-proj")
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects._common.get_session")
     @patch("codemie.rest_api.routers.projects._common.application_repository")
-    def test_pure_auditor_denied_write_access(self, mock_app_repo, mock_get_session, mock_config):
+    def test_pure_auditor_denied_write_access(self, mock_app_repo, mock_get_session):
         """EPMCDME-10930 spec 5.2: a pure auditor (read-only role) must not be granted
         WRITE access via _authorize_project_access, which gates project update/delete.
 
         Exercises the real (unmocked) Ability permission check to confirm is_auditor
         grants no exception to the existing owner/project-admin/super-admin gate.
         """
-        mock_config.ENABLE_USER_MANAGEMENT = True
 
         request = MagicMock()
         request.method = "DELETE"
@@ -2737,18 +2740,15 @@ class TestValidateUsersFromCsvEndpoint:
         proj.deleted_at = None
         return proj
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.csv_import_service.csv_import_service")
     def test_valid_csv_returns_200_with_users_list(
         self,
         mock_csv_service,
         mock_get_session,
-        mock_config,
     ):
         """Happy path — valid CSV → 200 with per-row {email, role, error: null}."""
         # Arrange
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2781,18 +2781,15 @@ class TestValidateUsersFromCsvEndpoint:
             content=content,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.csv_import_service.csv_import_service")
     def test_mixed_rows_returns_200_with_errors_populated(
         self,
         mock_csv_service,
         mock_get_session,
-        mock_config,
     ):
         """Mixed valid/invalid rows → 200, invalid rows have error field populated."""
         # Arrange
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2818,18 +2815,15 @@ class TestValidateUsersFromCsvEndpoint:
         assert response.users[0].error is None
         assert response.users[1].error == "Invalid email address: 'bad-email'"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.csv_import_service.csv_import_service")
     def test_file_exceeding_size_limit_raises_413(
         self,
         mock_csv_service,
         mock_get_session,
-        mock_config,
     ):
         """Content longer than MAX_CSV_BYTES → 413 File too large, service not called."""
         # Arrange
-        mock_config.ENABLE_USER_MANAGEMENT = True
 
         from codemie.service.project.csv_import_service import MAX_CSV_BYTES
 
@@ -2850,18 +2844,15 @@ class TestValidateUsersFromCsvEndpoint:
         assert "too large" in exc_info.value.message.lower()
         mock_csv_service.validate_csv.assert_not_called()
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.csv_import_service.csv_import_service")
     def test_structural_csv_error_propagates_422(
         self,
         mock_csv_service,
         mock_get_session,
-        mock_config,
     ):
         """Structural CSV error from service (decode, missing column, etc.) → 422 propagated."""
         # Arrange
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -2887,34 +2878,12 @@ class TestValidateUsersFromCsvEndpoint:
         assert exc_info.value.code == 422
         assert "decoding" in exc_info.value.message.lower()
 
-    @patch("codemie.rest_api.routers.projects._common.config")
-    def test_user_management_disabled_returns_400(self, mock_config):
-        """ENABLE_USER_MANAGEMENT=False → 400 before any file is read or service called."""
-        # Arrange
-        mock_config.ENABLE_USER_MANAGEMENT = False
-        authorized_project = self._make_project()
-
-        # Act & Assert
-        from codemie.rest_api.routers.projects.membership import validate_users_from_csv
-
-        with pytest.raises(ExtendedHTTPException) as exc_info:
-            validate_users_from_csv(
-                file=self._make_upload(b"email,role\nalice@example.com,user\n"),
-                project_name="my-project",
-                authorized_project=authorized_project,
-            )
-
-        assert exc_info.value.code == 400
-        assert "user management" in exc_info.value.message.lower()
-
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.csv_import_service.csv_import_service")
     def test_validate_route_uses_authorize_project_access_dependency(
         self,
         mock_csv_service,
         mock_get_session,
-        mock_config,
     ):
         """The validate endpoint is registered with _authorize_project_access dependency."""
         from fastapi import FastAPI
@@ -2933,18 +2902,15 @@ class TestValidateUsersFromCsvEndpoint:
         assert validate_key in route_deps
         assert "_authorize_project_access" in route_deps[validate_key]
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.membership.get_session")
     @patch("codemie.service.project.csv_import_service.csv_import_service")
     def test_file_read_requests_sentinel_byte_count(
         self,
         mock_csv_service,
         mock_get_session,
-        mock_config,
     ):
         """Handler reads MAX_CSV_BYTES+1 bytes to detect oversized files efficiently."""
         # Arrange
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
         mock_csv_service.validate_csv.return_value = []
@@ -3007,6 +2973,7 @@ def _make_personal_project_detail(owner_id: str = 'user1@example.com') -> dict:
     """Return a mock project_detail dict for a personal project."""
     return {
         'name': owner_id,
+        'project_instance_id': PROJECT_INSTANCE_ID,
         'description': None,
         'project_type': 'personal',
         'created_by': owner_id,
@@ -3027,7 +2994,6 @@ class TestPersonalProjectSpending:
         "get_assigned_budget_summaries_for_projects",
         new_callable=AsyncMock,
     )
-    @patch('codemie.rest_api.routers.projects._common.config')
     @patch('codemie.service.project.project_spending_service.spend_service')
     @patch('codemie.service.project.project_spending_service.get_async_session')
     @patch('codemie.rest_api.routers.projects.crud.get_session')
@@ -3041,13 +3007,11 @@ class TestPersonalProjectSpending:
         mock_get_session,
         mock_async_session,
         mock_spend_service,
-        mock_config,
         mock_assigned_budgets,
         regular_user,
     ):
         """Personal project appears in manageable_names even without is_project_admin."""
         mock_assigned_budgets.return_value = {}
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -3080,17 +3044,20 @@ class TestPersonalProjectSpending:
         mock_spend_service.consumed_for_holders = AsyncMock(return_value={holder: SpendResult(figure=Decimal('3.50'))})
 
         result = await list_projects(
-            search=None,
-            page=0,
-            per_page=20,
-            include_counters=False,
-            include_spending=True,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            sort_by=None,
-            sort_order='asc',
-            cost_center_ids=None,
+            query=ProjectListQuery(
+                search=None,
+                page=0,
+                per_page=20,
+                include_counters=False,
+                include_spending=True,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                sort_by=None,
+                sort_order='asc',
+                cost_center_ids=None,
+            ),
             user=regular_user,
         )
 
@@ -3106,7 +3073,6 @@ class TestPersonalProjectSpending:
         "get_assigned_budget_summaries_for_projects",
         new_callable=AsyncMock,
     )
-    @patch('codemie.rest_api.routers.projects._common.config')
     @patch('codemie.service.project.project_spending_service.spend_service')
     @patch('codemie.service.project.project_spending_service.get_async_session')
     @patch('codemie.rest_api.routers.projects.crud.get_session')
@@ -3120,12 +3086,10 @@ class TestPersonalProjectSpending:
         mock_get_session,
         mock_async_session,
         mock_spend_service,
-        mock_config,
         mock_assigned_budgets,
         regular_user,
     ):
         """Personal project owner can fetch detail with current_spending and budget_limit."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -3161,7 +3125,6 @@ class TestPersonalProjectSpending:
         "get_assigned_budget_summaries_for_projects",
         new_callable=AsyncMock,
     )
-    @patch('codemie.rest_api.routers.projects._common.config')
     @patch('codemie.service.project.project_spending_service.spend_service')
     @patch('codemie.service.project.project_spending_service.get_async_session')
     @patch('codemie.rest_api.routers.projects.crud.get_session')
@@ -3175,13 +3138,11 @@ class TestPersonalProjectSpending:
         mock_get_session,
         mock_async_session,
         mock_spend_service,
-        mock_config,
         mock_assigned_budgets,
         regular_user,
     ):
         """spending_widget includes a row per budget_id for personal project."""
         mock_assigned_budgets.return_value = {}
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -3230,7 +3191,6 @@ class TestPersonalProjectSpending:
 
         assert result.spending.budget_limit == pytest.approx(70.0)
 
-    @patch('codemie.rest_api.routers.projects._common.config')
     @patch('codemie.rest_api.routers.projects.crud.get_session')
     @patch('codemie.rest_api.routers.projects.crud.project_visibility_service')
     @pytest.mark.anyio
@@ -3238,11 +3198,9 @@ class TestPersonalProjectSpending:
         self,
         mock_visibility_service,
         mock_get_session,
-        mock_config,
         regular_user,
     ):
         """When include_spending=False, spending and spending_widget remain None."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_session = MagicMock()
         mock_get_session.return_value.__enter__.return_value = mock_session
 
@@ -3266,18 +3224,15 @@ class TestPersonalProjectSpending:
 class TestProjectDisplayNameEndpoints:
     """Tests for display_name field in create and update project endpoints."""
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     @patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name")
     def test_create_project_with_display_name_passes_to_service(
         self,
         mock_resolve_cost_center_name,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
         """display_name in create payload is forwarded to project_service."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
         mock_project_service.create_shared_project.return_value = SimpleNamespace(
             name="my-team",
@@ -3303,18 +3258,15 @@ class TestProjectDisplayNameEndpoints:
             display_name="My Team",
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     @patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name")
     def test_create_project_without_display_name_omits_kwarg(
         self,
         mock_resolve_cost_center_name,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
         """Omitting display_name does not pass the kwarg to project_service."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
         mock_project_service.create_shared_project.return_value = SimpleNamespace(
             name="my-team",
@@ -3335,15 +3287,12 @@ class TestProjectDisplayNameEndpoints:
         call_kwargs = mock_project_service.create_shared_project.call_args.kwargs
         assert "display_name" not in call_kwargs
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_project_with_display_name_passes_to_service(
         self,
         mock_project_service,
-        mock_config,
     ):
         """display_name in update payload is forwarded to project_service."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = "My Project"
@@ -3378,16 +3327,13 @@ class TestProjectDisplayNameEndpoints:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_project_display_name_none_passes_through(
         self,
         mock_project_service,
-        mock_config,
     ):
         """display_name=None (omitted) passes None + clear_display_name=False to
         project_service, which preserves the existing value (EPMCDME-13486)."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -3421,15 +3367,12 @@ class TestProjectDisplayNameEndpoints:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_clear_display_name_passes_true_to_service(
         self,
         mock_project_service,
-        mock_config,
     ):
         """PATCH with clear_display_name=True passes clear_display_name=True (EPMCDME-13486)."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -3491,6 +3434,7 @@ class TestChargebackEnabledField:
     def test_project_detail_response_has_chargeback_enabled_field(self):
         resp = ProjectDetailResponse(
             name="proj",
+            project_instance_id=PROJECT_INSTANCE_ID,
             project_type="shared",
             user_count=0,
             admin_count=0,
@@ -3502,10 +3446,8 @@ class TestChargebackEnabledField:
         payload = ProjectUpdateRequest(chargeback_enabled=True)
         assert payload.chargeback_enabled is True
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
-    def test_update_project_passes_chargeback_enabled_to_service(self, mock_project_service, mock_config):
-        mock_config.ENABLE_USER_MANAGEMENT = True
+    def test_update_project_passes_chargeback_enabled_to_service(self, mock_project_service):
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -3540,10 +3482,8 @@ class TestChargebackEnabledField:
             chargeback_attribution=None,
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
-    def test_update_project_response_includes_chargeback_enabled(self, mock_project_service, mock_config):
-        mock_config.ENABLE_USER_MANAGEMENT = True
+    def test_update_project_response_includes_chargeback_enabled(self, mock_project_service):
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -3592,6 +3532,7 @@ class TestChargebackAttributionField:
     def test_project_detail_response_has_chargeback_attribution_field(self):
         resp = ProjectDetailResponse(
             name="proj",
+            project_instance_id=PROJECT_INSTANCE_ID,
             project_type="shared",
             user_count=0,
             admin_count=0,
@@ -3603,10 +3544,8 @@ class TestChargebackAttributionField:
         payload = ProjectUpdateRequest(chargeback_attribution="cost_center")
         assert payload.chargeback_attribution == "cost_center"
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
-    def test_update_project_passes_chargeback_attribution_to_service(self, mock_project_service, mock_config):
-        mock_config.ENABLE_USER_MANAGEMENT = True
+    def test_update_project_passes_chargeback_attribution_to_service(self, mock_project_service):
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -3640,10 +3579,8 @@ class TestChargebackAttributionField:
             chargeback_attribution="cost_center",
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
-    def test_update_project_response_includes_chargeback_attribution(self, mock_project_service, mock_config):
-        mock_config.ENABLE_USER_MANAGEMENT = True
+    def test_update_project_response_includes_chargeback_attribution(self, mock_project_service):
         updated_app = MagicMock()
         updated_app.name = "my-project"
         updated_app.display_name = None
@@ -3667,6 +3604,7 @@ class TestChargebackAttributionField:
         response = _build_project_detail_response(
             {
                 "name": "proj",
+                "project_instance_id": PROJECT_INSTANCE_ID,
                 "description": "desc",
                 "project_type": "shared",
                 "created_by": "user-1",
@@ -3683,7 +3621,6 @@ class TestChargebackAttributionField:
 
 
 class TestAllowedModelsEndpoint:
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     @patch("codemie.rest_api.routers.projects.management._resolve_cost_center_name")
     @patch("codemie.rest_api.routers.projects._common.application_repository")
@@ -3694,10 +3631,8 @@ class TestAllowedModelsEndpoint:
         mock_app_repo,
         mock_resolve_cost_center_name,
         mock_project_service,
-        mock_config,
         regular_user,
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
 
         project = MagicMock()
@@ -3727,7 +3662,6 @@ class TestAllowedModelsEndpoint:
             regular_user, "my-project", ["gpt-4", "claude-3-sonnet"], None
         )
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management._resolve_cost_center_name")
     @patch("codemie.rest_api.routers.projects._common.application_repository")
     @patch("codemie.rest_api.routers.projects.management.get_session")
@@ -3736,13 +3670,11 @@ class TestAllowedModelsEndpoint:
         mock_get_session,
         mock_app_repo,
         mock_resolve_cost_center_name,
-        mock_config,
         regular_user,
     ):
         """Regression for CR-014: `if payload.default_model:` was a falsy check, so an
         explicit empty-string default_model skipped validate_default_model entirely and
         was then persisted as-is."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
 
         project = MagicMock()
@@ -3773,7 +3705,6 @@ class TestAllowedModelsEndpoint:
 
         assert exc_info.value.code == 400
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management._resolve_cost_center_name")
     @patch("codemie.rest_api.routers.projects._common.application_repository")
     @patch("codemie.rest_api.routers.projects.management.get_session")
@@ -3782,13 +3713,11 @@ class TestAllowedModelsEndpoint:
         mock_get_session,
         mock_app_repo,
         mock_resolve_cost_center_name,
-        mock_config,
         regular_user,
     ):
         """Regression for CR-014: narrowing allowed_models while omitting default_model
         used to leave the project's existing (now stale) default_model unchecked against
         the new, narrower list."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_resolve_cost_center_name.return_value = None
 
         project = MagicMock()
@@ -3912,7 +3841,7 @@ class TestAllowedModelsEndpoint:
             ProjectService.ensure_chat_model_allowed(["non-existent-model"])
 
         assert exc_info.value.code == 400
-        assert "At least one chat model is required" in exc_info.value.message
+        assert "At least one model available on the web is required" in exc_info.value.message
 
 
 class TestProjectDescriptionOptional:
@@ -3931,14 +3860,10 @@ class TestProjectDescriptionOptional:
         )
 
     @patch("codemie.rest_api.routers.projects.crud.SettingsService")
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.project_service")
     @patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name")
-    def test_create_project_without_description_returns_201_null(
-        self, mock_cc, mock_svc, mock_config, mock_settings, regular_user
-    ):
+    def test_create_project_without_description_returns_201_null(self, mock_cc, mock_svc, mock_settings, regular_user):
         """POST /projects without description returns 201 with description=None."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_cc.return_value = None
         mock_settings.get_enforce_member_spend_limits.return_value = False
         mock_svc.create_shared_project.return_value = self._project(description=None)
@@ -3951,14 +3876,12 @@ class TestProjectDescriptionOptional:
         assert response.description is None
 
     @patch("codemie.rest_api.routers.projects.management.SettingsService")
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     @patch("codemie.rest_api.routers.projects.management._resolve_cost_center_name")
     def test_project_response_null_description_not_coerced_to_empty(
-        self, mock_cc, mock_svc, mock_config, mock_settings, super_admin_user
+        self, mock_cc, mock_svc, mock_settings, super_admin_user
     ):
         """PATCH response with description=None must not be coerced to ''."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_cc.return_value = None
         mock_settings.get_enforce_member_spend_limits.return_value = False
         mock_svc.update_project.return_value = self._project(description=None)
@@ -3985,14 +3908,10 @@ class TestProjectDescriptionOptional:
         assert req.clear_description is True
 
     @patch("codemie.rest_api.routers.projects.management.SettingsService")
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     @patch("codemie.rest_api.routers.projects.management._resolve_cost_center_name")
-    def test_update_project_clear_description_returns_null(
-        self, mock_cc, mock_svc, mock_config, mock_settings, super_admin_user
-    ):
+    def test_update_project_clear_description_returns_null(self, mock_cc, mock_svc, mock_settings, super_admin_user):
         """PATCH with clear_description=True calls service with clear_description=True."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_cc.return_value = None
         mock_settings.get_enforce_member_spend_limits.return_value = False
         mock_svc.update_project.return_value = self._project(description=None)
@@ -4447,12 +4366,10 @@ class TestMemberAssignmentDatabaseFailure:
     @pytest.fixture
     def mocks(self):
         with (
-            patch("codemie.rest_api.routers.projects._common.config") as mock_config,
             patch("codemie.rest_api.routers.projects.membership.get_session") as mock_get_session,
             patch("codemie.service.project.project_assignment_service.project_assignment_service") as assignment,
             patch("codemie.service.project.csv_import_service.csv_import_service") as csv_import,
         ):
-            mock_config.ENABLE_USER_MANAGEMENT = True
             session = MagicMock()
             mock_get_session.return_value.__enter__.return_value = session
             yield SimpleNamespace(
@@ -4528,3 +4445,97 @@ class TestMemberAssignmentDatabaseFailure:
             self._call_route("assign", super_admin_user)
 
         assert exc_info.value is error
+
+
+class TestMembershipRoutesRefreshShares:
+    """Every membership change re-splits member shares once, after the commit."""
+
+    @staticmethod
+    def _routes(user):
+        from codemie.rest_api.models.project import BulkAssignmentRequest, BulkAssignmentUserItem
+        from codemie.rest_api.routers.projects.membership import (
+            bulk_assign_users_to_project,
+            bulk_remove_users_from_project,
+            import_users_from_csv,
+        )
+
+        req = MagicMock(method="X", url=SimpleNamespace(path="/v1/x"), state=SimpleNamespace(user=user))
+        proj = MagicMock(project_type="shared")
+        single = {"message": "ok", "user_id": "u", "project_name": "p", "is_project_admin": False}
+        bulk = [{"user_id": "u", "action": "assigned", "is_project_admin": False}]
+        csv_file = MagicMock()
+        csv_file.file.read.return_value = b"email,role"
+        payload = ProjectAssignmentRequest(user_id="u", is_project_admin=False)
+        bulk_payload = BulkAssignmentRequest(users=[BulkAssignmentUserItem(user_id="u", is_project_admin=False)])
+        return [
+            (
+                "assign_user_to_project",
+                single,
+                False,
+                lambda: assign_user_to_project(request=req, payload=payload, project_name="p", authorized_project=proj),
+            ),
+            (
+                "remove_user_from_project",
+                single,
+                False,
+                lambda: remove_user_from_project(request=req, project_name="p", user_id="u", authorized_project=proj),
+            ),
+            (
+                "bulk_assign_users_to_project",
+                bulk,
+                False,
+                lambda: bulk_assign_users_to_project(
+                    request=req, payload=bulk_payload, project_name="p", authorized_project=proj
+                ),
+            ),
+            (
+                "bulk_remove_users_from_project",
+                bulk,
+                False,
+                lambda: bulk_remove_users_from_project(
+                    request=req, user_id=["u"], project_name="p", authorized_project=proj
+                ),
+            ),
+            (
+                "assign_from_csv",
+                bulk,
+                True,
+                lambda: import_users_from_csv(request=req, file=csv_file, project_name="p", authorized_project=proj),
+            ),
+        ]
+
+    @pytest.mark.parametrize("idx", range(5))
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_refresh_called_once_after_commit(self, mock_get_session, idx, super_admin_user):
+        method, result, is_csv, call = self._routes(super_admin_user)[idx]
+        mock_session = MagicMock()
+        mock_get_session.return_value.__enter__.return_value = mock_session
+        with (
+            patch("codemie.service.project.project_assignment_service.project_assignment_service") as assign_svc,
+            patch("codemie.service.project.csv_import_service.csv_import_service") as csv_svc,
+        ):
+            getattr(csv_svc if is_csv else assign_svc, method).return_value = result
+            order = MagicMock()
+            order.attach_mock(mock_session.commit, "commit")
+            order.attach_mock(assign_svc.refresh_member_shares, "refresh")
+            call()
+
+        assert [c[0] for c in order.mock_calls] == ["commit", "refresh"]
+        assign_svc.refresh_member_shares.assert_called_once_with("p")
+
+    @pytest.mark.parametrize("idx", range(5))
+    @patch("codemie.rest_api.routers.projects.membership.get_session")
+    def test_refresh_skipped_when_service_raises(self, mock_get_session, idx, super_admin_user):
+        method, _, is_csv, call = self._routes(super_admin_user)[idx]
+        mock_get_session.return_value.__enter__.return_value = MagicMock()
+        with (
+            patch("codemie.service.project.project_assignment_service.project_assignment_service") as assign_svc,
+            patch("codemie.service.project.csv_import_service.csv_import_service") as csv_svc,
+        ):
+            getattr(csv_svc if is_csv else assign_svc, method).side_effect = ExtendedHTTPException(
+                code=422, message="bad"
+            )
+            with pytest.raises(ExtendedHTTPException):
+                call()
+
+        assign_svc.refresh_member_shares.assert_not_called()

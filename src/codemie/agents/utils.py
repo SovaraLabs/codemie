@@ -32,6 +32,7 @@ from codemie.configs import logger
 from codemie.core.constants import METADATA_CHUNK_NUM, METADATA_FILE_NAME, METADATA_FILE_PATH, METADATA_SOURCE
 from codemie.core.errors import LiteLLMErrorClassifier
 from codemie.enterprise.langfuse import get_langfuse_client_or_none
+from codemie.enterprise.langfuse.dependencies import with_langfuse_cost_callback
 from codemie.enterprise.observability import get_observability_provider
 from codemie.core.dependecies import get_indexed_repo
 from codemie.core.models import CodeFields, AssistantChatRequest
@@ -365,7 +366,7 @@ def validate_json_schema(schema):
         return False
 
 
-def get_run_config(  # noqa: PLR0913, PLR0917 - existing signature, plus project
+def get_run_config(  # noqa: PLR0913 - existing signature, plus project
     request: Optional[AssistantChatRequest],
     llm_model: str,
     agent_name: str,
@@ -396,6 +397,7 @@ def get_run_config(  # noqa: PLR0913, PLR0917 - existing signature, plus project
         assistant_version: Optional assistant version number to include in tags.
         trace_context: Optional trace context for workflow trace unification. When provided,
                       agent traces are nested under the workflow trace.
+        project: Optional CodeMie project the run belongs to.
 
     Returns:
         A dictionary with run configuration parameters.
@@ -422,6 +424,8 @@ def get_run_config(  # noqa: PLR0913, PLR0917 - existing signature, plus project
         callbacks.extend(handler)
     elif handler is not None:
         callbacks.append(handler)
+    # Langfuse cost/usage enrichment, placed right before the Langfuse handler (no-op without it)
+    callbacks = with_langfuse_cost_callback(callbacks, llm_model)
 
     if callbacks:
         # LiteLLM error tracking; per-request so a rejected call carries its query onto the trace.
@@ -443,6 +447,7 @@ def get_run_config(  # noqa: PLR0913, PLR0917 - existing signature, plus project
     # are correlatable in the observability UI under the same key.
     if request_uuid:
         metadata["request_uuid"] = request_uuid
+    metadata.update(provider.build_run_metadata(project=project, user_input=request.text if request else None))
 
     # Log trace type
     if trace_context and hasattr(trace_context, "workflow_id"):
@@ -450,15 +455,12 @@ def get_run_config(  # noqa: PLR0913, PLR0917 - existing signature, plus project
     else:
         logger.debug(f"STANDALONE TRACE: agent='{agent_name}'")
 
-    # Obtain a provider-agnostic context manager for the run (sets trace name, user, session, tags)
-    trace_ctx = provider.get_run_context(
+    # Obtain a provider-agnostic trace context manager (sets trace name, user, session, tags)
+    trace_ctx = provider.get_trace_context(
         trace_name=agent_name,
         user_id=username,
         session_id=conversation_id,
         tags=tags,
-        user_input=request.text if request else None,
-        project=project,
-        workflow_execution_id=getattr(request, "workflow_execution_id", None),
     )
 
     return {

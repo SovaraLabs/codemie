@@ -1256,6 +1256,10 @@ class WorkflowExecutor:
                     graph_config["metadata"] = {}
                 graph_config["metadata"].update(trace_context.metadata)
 
+            run_metadata = provider.build_run_metadata(project=self.workflow_config.project, user_input=self.user_input)
+            if run_metadata:
+                graph_config.setdefault("metadata", {}).update(run_metadata)
+
         return graph_config
 
     def _inject_resume_input(self, workflow: CompiledStateGraph, config: RunnableConfig) -> None:

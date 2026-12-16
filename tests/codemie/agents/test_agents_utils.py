@@ -710,18 +710,21 @@ class TestGetRunConfigLangfuseCallbacks:
         mock_provider.get_callback_handler.return_value = handler
         mock_provider.is_enabled.return_value = True
         mock_provider.build_agent_metadata.return_value = {"k": "v"}
+        mock_provider.build_run_metadata.return_value = {"project_key": "payments"}
         mock_get_provider.return_value = mock_provider
         cfg = get_run_config(
             request=None,
             llm_model="gpt-test",
             agent_name="TestAgent",
             conversation_id="conv-1",
+            project="payments",
         )
         assert cfg["callbacks"][0] is handler
         assert isinstance(cfg["callbacks"][1], LangfuseLiteLLMErrorOutputCallback)
         assert len(cfg["callbacks"]) == 2
         assert cfg["run_name"] == "TestAgent"
-        assert cfg["metadata"] == {"k": "v"}
+        assert cfg["metadata"] == {"k": "v", "project_key": "payments"}
+        mock_provider.build_run_metadata.assert_called_once_with(project="payments", user_input=None)
 
 
 class TestGetRunConfigLangfuseCostCallback:

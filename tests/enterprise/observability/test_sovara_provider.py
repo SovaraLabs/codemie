@@ -12,223 +12,218 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for the Sovara observability provider. Sovara is faked: sovara-langchain is optional."""
+"""Tests for the Sovara observability provider. The callback handler is faked: sovara-langchain is optional."""
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import types
-from contextlib import contextmanager, nullcontext
 from unittest.mock import Mock, patch
 
 import pytest
+from langchain_core.callbacks import BaseCallbackHandler
+from langchain_core.runnables import RunnableLambda
 
 from codemie.enterprise.observability import sovara_provider
 from codemie.enterprise.observability.base import ObservabilityProvider
-from codemie.enterprise.observability.sovara_provider import SovaraObservabilityProvider
+from codemie.enterprise.observability.sovara_provider import (
+    PROJECT,
+    SUBTRACE,
+    TRACE_ID,
+    TRACE_NAME,
+    TURN_INPUT,
+    USER_ID,
+    SovaraObservabilityProvider,
+)
 
 
-class FakeClient:
-    """Records the scopes opened, with the project they were opened in."""
+class RecordingHandler(BaseCallbackHandler):
+    """Stands in for SovaraCallbackHandler and keeps the tool events it receives."""
 
-    def __init__(self, project_name, opened):
-        self.project_name = project_name
-        self.opened = opened
+    def __init__(self):
+        self.events = []
+        self.flush = Mock(return_value=True)
 
-    def _scope(self, *entry):
-        @contextmanager
-        def scope():
-            self.opened.append((self.project_name, *entry))
-            yield
+    def on_tool_start(self, serialized, input_str, *, run_id, parent_run_id=None, inputs=None, **kwargs):
+        self.events.append(("start", serialized["name"], inputs, parent_run_id))
 
-        return scope()
+    def on_tool_end(self, output, *, run_id, **kwargs):
+        self.events.append(("end", output))
 
-    def trace(self, name, *, trace_id, capture_logs):
-        assert capture_logs is False
-        return self._scope("trace", name, trace_id)
-
-    def turn(self, *, turn_input):
-        return self._scope("turn", turn_input)
-
-    def subtrace(self, name):
-        return self._scope("subtrace", name)
-
-
-@pytest.fixture
-def opened():
-    return []
+    def on_tool_error(self, error, *, run_id, **kwargs):
+        self.events.append(("error", type(error).__name__))
 
 
 @pytest.fixture
-def provider(opened, monkeypatch):
-    """An initialized provider whose clients are fakes, one per project."""
+def handler():
+    return RecordingHandler()
+
+
+@pytest.fixture
+def provider(handler):
     provider = SovaraObservabilityProvider()
-    provider._enabled = True
-    monkeypatch.setattr(provider._projects, "ensure", Mock())
-    fake = types.ModuleType("sovara")
-    fake.SovaraClient = Mock(side_effect=lambda project_name, api_key, base_url: FakeClient(project_name, opened))
-    monkeypatch.setitem(sys.modules, "sovara", fake)
-    monkeypatch.setattr(sovara_provider, "_short_retries", nullcontext)
+    provider._handler = handler
     return provider
 
 
-def agent_run(provider, name, **kwargs):
-    kwargs.setdefault("session_id", "conv-1")
-    kwargs.setdefault("project", "payments")
-    return provider.get_run_context(trace_name=name, **kwargs)
-
-
-class TestChat:
-    def test_message_is_a_turn_of_its_conversation_trace_in_its_project(self, provider, opened):
-        with agent_run(provider, "Helper", user_input="hello", project="payments"):
-            pass
-
-        assert opened == [("payments", "trace", "Helper", "codemie:chat:conv-1"), ("payments", "turn", "hello")]
-
-    def test_run_inside_a_recorded_run_is_a_subtrace_in_the_parent_project(self, provider, opened):
-        with agent_run(provider, "Coordinator", user_input="hi", project="payments"):
-            with agent_run(provider, "Specialist", user_input="task", project="other"):
-                pass
-
-        assert opened[-1] == ("payments", "subtrace", "Specialist")
-
-    def test_runs_after_a_finished_run_start_their_own_trace(self, provider, opened):
-        with agent_run(provider, "First", user_input="a"):
-            pass
-        with agent_run(provider, "Second", user_input="b", session_id="conv-2"):
-            pass
-
-        assert ("payments", "trace", "Second", "codemie:chat:conv-2") in opened
-
-    def test_no_recording_without_a_conversation(self, provider, opened):
-        with agent_run(provider, "Helper", session_id=None):
-            pass
-
-        assert opened == []
-
-
-class TestWorkflow:
-    def test_run_is_a_turn_and_agent_nodes_are_subtraces(self, provider, opened):
-        run = provider.get_workflow_run_context(
-            execution_id="exec-1", workflow_name="Release notes", project="payments", user_input="v2"
-        )
-        with run:
-            with agent_run(provider, "Writer", user_input="task", project=None, workflow_execution_id="exec-1"):
-                pass
-
-        assert opened == [
-            ("payments", "trace", "Release notes", "codemie:workflow:exec-1"),
-            ("payments", "turn", "v2"),
-            ("payments", "subtrace", "Writer"),
-        ]
-
-    def test_agent_node_outside_the_workflow_context_still_joins_its_execution(self, provider, opened):
-        with agent_run(provider, "Writer", user_input="task", project="payments", workflow_execution_id="exec-1"):
-            pass
-
-        assert opened == [
-            ("payments", "trace", "CodeMie workflow", "codemie:workflow:exec-1"),
-            ("payments", "subtrace", "Writer"),
-        ]
-
-
-class TestFailOpen:
-    @pytest.mark.parametrize("project", [None, "", "   "])
-    @pytest.mark.parametrize("workflow", [False, True])
-    def test_missing_project_runs_without_recording(self, provider, opened, project, workflow):
-        run = (
-            provider.get_workflow_run_context(execution_id="exec-1", workflow_name="W", project=project)
-            if workflow
-            else agent_run(provider, "Helper", project=project)
-        )
-        with run:
-            ran = True
-
-        assert ran
-        assert opened == []
-        sys.modules["sovara"].SovaraClient.assert_not_called()
-
-    def test_sovara_failure_runs_unrecorded(self, provider, monkeypatch):
-        monkeypatch.setattr(provider, "_client", Mock(side_effect=ConnectionError("down")))
-        with patch.object(sovara_provider, "logger") as logger:
-            with agent_run(provider, "Helper", user_input="hello"):
-                ran = True
-
-        assert ran
-        assert "error_type=ConnectionError" in logger.warning.call_args[0][0]
-
-    def test_errors_from_the_run_propagate(self, provider):
-        with pytest.raises(ValueError), agent_run(provider, "Helper", user_input="hello"):
-            raise ValueError("agent failed")
-
-    def test_disabled_provider_does_nothing(self, opened):
-        provider = SovaraObservabilityProvider()
-        model = object()
-
-        with agent_run(provider, "Helper", user_input="hello"):
-            pass
-        with provider.get_workflow_run_context(execution_id="exec-1", workflow_name="W"):
-            pass
-
-        assert opened == []
-        assert provider.wrap_chat_model(model) is model
-        assert provider.should_trace_request(None) is False
-
-    def test_model_sovara_cannot_wrap_is_used_unwrapped(self, provider, monkeypatch):
-        model = object()
+class TestLifecycle:
+    def test_initialize_creates_one_handler_with_the_configured_server(self, monkeypatch):
         fake = types.ModuleType("sovara_langchain")
-        fake.wrap_chat_model = Mock(side_effect=TypeError("not a chat model"))
+        fake.SovaraCallbackHandler = Mock()
         monkeypatch.setitem(sys.modules, "sovara_langchain", fake)
-
-        assert provider.wrap_chat_model(model) is model
-
-
-class TestClients:
-    def test_one_client_per_project_with_the_configured_api_key(self, monkeypatch):
-        fake = types.ModuleType("sovara")
-        fake.SovaraClient = Mock(side_effect=lambda **kwargs: object())
-        monkeypatch.setitem(sys.modules, "sovara", fake)
         monkeypatch.setattr(sovara_provider.config, "SOVARA_API_KEY", "test-organization-key")
+        monkeypatch.setattr(sovara_provider.config, "SOVARA_SERVER_URL", "https://sovara.example")
         provider = SovaraObservabilityProvider()
-        monkeypatch.setattr(provider._projects, "ensure", Mock())
 
-        payments = provider._client("payments")
+        provider.initialize()
 
-        assert provider._client(" payments ") is payments
-        assert provider._client("other") is not payments
-        assert fake.SovaraClient.call_count == 2
-        fake.SovaraClient.assert_any_call(
-            project_name="payments", api_key="test-organization-key", base_url=sovara_provider.config.SOVARA_SERVER_URL
+        fake.SovaraCallbackHandler.assert_called_once_with(
+            api_key="test-organization-key", base_url="https://sovara.example"
         )
-        fake.SovaraClient.assert_any_call(
-            project_name="other", api_key="test-organization-key", base_url=sovara_provider.config.SOVARA_SERVER_URL
-        )
+        assert provider.is_enabled()
+        assert provider.get_callback_handler() is fake.SovaraCallbackHandler.return_value
+
+    def test_initialize_failure_leaves_the_provider_disabled(self, monkeypatch):
+        fake = types.ModuleType("sovara_langchain")
+        fake.SovaraCallbackHandler = Mock(side_effect=ValueError("bad settings"))
+        monkeypatch.setitem(sys.modules, "sovara_langchain", fake)
+        provider = SovaraObservabilityProvider()
+
+        with patch.object(sovara_provider, "logger") as logger:
+            provider.initialize()
+
+        assert not provider.is_enabled() and provider.get_callback_handler() is None
+        assert "error_type=ValueError" in logger.warning.call_args[0][0]
+        assert provider.should_trace_request(None) is False
+        assert provider.create_workflow_trace_context("exec-1", None, "W", None) is None
+
+    def test_shutdown_flushes_queued_runs(self, provider, handler):
+        provider.shutdown()
+
+        handler.flush.assert_called_once_with()
 
     def test_per_request_override_disables_recording(self, provider):
         assert provider.should_trace_request({"observability_traces_enabled": False}) is False
         assert provider.should_trace_request({}) is True
 
 
-class TestBaseDefaults:
-    """Langfuse, Phoenix and NoOp inherit these hooks unchanged."""
+class TestMetadata:
+    def test_chat_agent_names_its_conversation_trace_and_project(self, provider):
+        metadata = {
+            **provider.build_agent_metadata("Helper", "conv-1", "gpt-5", username="ada"),
+            **provider.build_run_metadata(project=" payments ", user_input="hello"),
+        }
 
-    def test_run_context_defaults_to_the_trace_context(self):
-        trace_ctx = nullcontext()
-        provider = Mock(spec=ObservabilityProvider)
-        provider.get_trace_context.return_value = trace_ctx
+        assert metadata == {
+            TRACE_ID: "codemie:chat:conv-1",
+            TRACE_NAME: "Helper",
+            USER_ID: "ada",
+            SUBTRACE: "Helper",
+            PROJECT: "payments",
+            TURN_INPUT: "hello",
+        }
 
-        result = ObservabilityProvider.get_run_context(
-            provider, trace_name="A", user_id="u", session_id="s", tags=["t"], user_input="hi", project="p"
-        )
+    def test_workflow_trace_names_the_execution_and_agent_nodes_join_it(self, provider):
+        trace = provider.create_workflow_trace_context("exec-1", "wf-1", "Release notes", "ada")
 
-        assert result is trace_ctx
-        provider.get_trace_context.assert_called_once_with(trace_name="A", user_id="u", session_id="s", tags=["t"])
+        assert trace.metadata == {
+            "run_name": "Release notes",
+            TRACE_ID: "codemie:workflow:exec-1",
+            TRACE_NAME: "Release notes",
+            USER_ID: "ada",
+        }
+        assert provider.get_workflow_trace_context("exec-1") is trace
+        assert provider.build_agent_metadata("Writer", "conv-9", "gpt-5", trace_context=trace) == {
+            TRACE_ID: "codemie:workflow:exec-1",
+            TRACE_NAME: "Release notes",
+            SUBTRACE: "Writer",
+        }
+        assert provider.clear_workflow_trace_context("exec-1") is True
+        assert provider.get_workflow_trace_context("exec-1") is None
 
-    def test_workflow_run_context_and_model_wrap_default_to_no_ops(self):
-        provider = Mock(spec=ObservabilityProvider)
-        model = object()
+    @pytest.mark.parametrize("project", [None, "", "   "])
+    def test_missing_project_is_left_out(self, provider, project):
+        assert provider.build_run_metadata(project=project) == {}
 
-        assert isinstance(
-            ObservabilityProvider.get_workflow_run_context(provider, execution_id="e", workflow_name="W"), nullcontext
-        )
-        assert ObservabilityProvider.wrap_chat_model(provider, model) is model
+    def test_other_providers_add_no_run_metadata(self):
+        assert ObservabilityProvider.build_run_metadata(Mock(spec=ObservabilityProvider), project="p") == {}
+
+
+class TestObserve:
+    def test_call_inside_a_run_is_a_tool_step_of_it(self, provider, handler):
+        observe = provider.make_observe_decorator()
+
+        @observe(name="search")
+        def search(query):
+            return f"results for {query}"
+
+        parents = []
+
+        def node(_):
+            parents.append(sovara_provider._current_run_id())
+            return search(query="ci")
+
+        assert RunnableLambda(node).invoke(None, {"callbacks": [handler]}) == "results for ci"
+        assert handler.events == [("start", "search", {"query": "ci"}, parents[0]), ("end", "results for ci")]
+
+    def test_errors_are_recorded_and_propagate_and_capture_flags_hide_values(self, provider, handler):
+        observe = provider.make_observe_decorator()
+
+        @observe(name="fails")
+        def fails():
+            raise ValueError("boom")
+
+        @observe(name="private", capture_input=False, capture_output=False)
+        async def private(secret):
+            return secret
+
+        def node(_):
+            with pytest.raises(ValueError, match="boom"):
+                fails()
+            return asyncio.run(private(secret="token"))
+
+        assert RunnableLambda(node).invoke(None, {"callbacks": [handler]}) == "token"
+        assert [event[:3] if event[0] == "start" else event for event in handler.events] == [
+            ("start", "fails", {}),
+            ("error", "ValueError"),
+            ("start", "private", {}),
+            ("end", None),
+        ]
+
+    def test_calls_outside_a_run_or_before_initialization_run_unrecorded(self, handler):
+        provider = SovaraObservabilityProvider()
+        observe = provider.make_observe_decorator()
+
+        @observe(name="search")
+        def search():
+            return "results"
+
+        assert search() == "results"  # Not initialized.
+        provider._handler = handler
+        assert search() == "results"  # Initialized, outside a LangChain run.
+        assert handler.events == []
+
+
+class TestWorkflowConfig:
+    def test_workflow_run_config_carries_the_handler_and_the_sovara_trace(self, provider, handler):
+        from codemie.workflows.workflow import WorkflowExecutor
+
+        workflow = Mock()
+        workflow.workflow_config.recursion_limit = 10
+        workflow.workflow_config.get_max_concurrency.return_value = 1
+        workflow.workflow_config.id, workflow.workflow_config.name = "wf-1", "Release notes"
+        workflow.workflow_config.project = "payments"
+        workflow.execution_id, workflow.user_input, workflow.user = "exec-1", "v2", None
+        with patch("codemie.workflows.workflow.get_observability_provider", return_value=provider):
+            config = WorkflowExecutor._build_graph_config(workflow)
+
+        assert config["callbacks"] == [handler]
+        assert config["run_name"] == "Release notes"
+        assert config["metadata"] == {
+            "run_name": "Release notes",
+            TRACE_ID: "codemie:workflow:exec-1",
+            TRACE_NAME: "Release notes",
+            PROJECT: "payments",
+            TURN_INPUT: "v2",
+        }

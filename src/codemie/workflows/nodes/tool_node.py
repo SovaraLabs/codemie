@@ -17,14 +17,14 @@ import json
 from typing import Type, Any
 from functools import cached_property
 
+from langchain_core.tools import BaseTool
 from pydantic import BaseModel, ValidationError
 
-from codemie.enterprise.observability import get_observability_provider
 from codemie.core.utils import build_unique_file_objects_list
 from codemie.core.workflow_models import WorkflowState, WorkflowConfig, WorkflowTool
 from codemie.service.mcp.models import MCPToolInvocationResponse
 from codemie.service.tools.dynamic_value_utils import process_values, process_string
-from codemie.workflows.constants import TASK_KEY, FIRST_STATE_IN_ITERATION
+from codemie.workflows.constants import TASK_KEY, FIRST_STATE_IN_ITERATION, USER_INPUT
 from codemie.workflows.nodes.base_node import BaseNode, StateSchemaType
 from codemie.workflows.models import AgentMessages
 from codemie.rest_api.security.user import User
@@ -166,6 +166,7 @@ class ToolNode(BaseNode[AgentMessages]):
             # Enforce MCP token limit before content extraction so MCPTool._limit_output_content
             # can handle MCPToolInvocationResponse objects directly
             if hasattr(tool, "apply_tokens_limit"):
+                self._apply_step_tokens_limit(tool)
                 tool_result = tool.apply_tokens_limit(tool_result)
             return (
                 "\n".join(str(item) for item in tool_result.content)
@@ -245,14 +246,31 @@ class ToolNode(BaseNode[AgentMessages]):
             tool.input_files = file_objects
 
         try:
+            if self._tool_config.pass_user_input:
+                self._assign_user_input(tool, state_schema)
             result = self._execute_tool_with_args(tool, state_schema)
             # Apply output token limit only when explicitly configured for this tool node
             if self._tool_config.tokens_size_limit is not None and hasattr(tool, "apply_tokens_limit"):
-                tool.tokens_size_limit = self._tool_config.tokens_size_limit
+                self._apply_step_tokens_limit(tool)
                 result = tool.apply_tokens_limit(result)
             return result
         finally:
             VirtualAssistantService.delete(assistant.id)
+
+    def _apply_step_tokens_limit(self, tool: BaseTool) -> None:
+        """Give the tool the step's own output limit, when the step sets one, and record where it came from."""
+        if self._tool_config.tokens_size_limit is None:
+            return
+        tool.tokens_size_limit = self._tool_config.tokens_size_limit
+        if hasattr(tool, "tokens_size_limit_source"):
+            tool.tokens_size_limit_source = "workflow tool step tokens_size_limit"
+
+    def _assign_user_input(self, tool, state_schema: type[StateSchemaType]) -> None:
+        """Give the tool the run's user input. The value is never logged or put in an error message."""
+        if not hasattr(tool, "user_input"):
+            raise ValueError(f"Tool '{self._tool_config.tool}' does not support pass_user_input")
+        user_input = state_schema.get(USER_INPUT)
+        tool.user_input = "" if user_input is None else user_input
 
     def _execute_tool_with_args(self, tool, state_schema: Type[StateSchemaType]) -> Any:
         """Execute a tool with argument processing, validation, and error handling.
@@ -322,9 +340,9 @@ class ToolNode(BaseNode[AgentMessages]):
         # logic (including a ValidationError or TypeError the tool raises itself) propagates
         # unchanged, with its original traceback, instead of being misreported as an invalid
         # signature.
-        result = get_observability_provider().execute_tool(self._tool_config.tool, tool.execute, tool_input)
+        result = tool.execute(**tool_input)
 
-        logger.debug("Tool node execution completed")
+        logger.debug(f"Tool node execution result: {result}")
         return result
 
     @staticmethod
