@@ -11094,14 +11094,16 @@ examples = ["anthropic", "google-genai", "openai", "openai-agents"]
 
 [[package]]
 name = "sovara-langchain"
-version = "0.2.0"
+version = "0.3.0"
 description = "Bring your team's domain knowledge to LangChain and LangGraph agents with Sovara."
 optional = true
 python-versions = ">=3.10"
 groups = ["main"]
 markers = "extra == \"enterprise\" or extra == \"sovara\""
-files = []
-develop = false
+files = [
+    {file = "sovara_langchain-0.3.0-py3-none-any.whl", hash = "sha256:b3d48ae24a0dc09f6d2d3f983dbd2f548e7eacf178acce7295a69b25a88517c4"},
+    {file = "sovara_langchain-0.3.0.tar.gz", hash = "sha256:ce9bdbf8390a2fbebc209dbde9266ce2ec296f7efa3eb7d0a99cb7042de84839"},
+]
 
 [package.dependencies]
 langchain-core = ">=1,<2"
@@ -11109,13 +11111,6 @@ sovara = ">=0.13,<0.15"
 
 [package.extras]
 agent = ["langchain (>=1.1,<2)"]
-
-[package.source]
-type = "git"
-url = "https://github.com/SovaraLabs/sovara-langchain.git"
-reference = "7e2b08ac2ab06dd2a74f4df4548312ccfa448175"
-resolved_reference = "7e2b08ac2ab06dd2a74f4df4548312ccfa448175"
-subdirectory = "python"
 
 [[package]]
 name = "spacy"
@@ -13395,4 +13390,4 @@ sovara = ["sovara", "sovara-langchain"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.14"
-content-hash = "738a83d15c8952831472668598c852bdb2b45aba7bd048adf6148ecf835422c4"
+content-hash = "1ebe99e1e9a512579cc93bb5eaf17e82eb375c6abfa42daf97b5446f9e96e15e"

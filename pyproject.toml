@@ -17,8 +17,7 @@ packages = [{ include = "codemie", from = "src" }, { include = "codemie_tools", 
 
 [tool.poetry.dependencies]
 sovara = {version = ">=0.14.0,<0.15", optional = true}
-# Unreleased SovaraCallbackHandler (SovaraLabs/sovara-langchain#9); becomes ">=0.3.0,<0.4" on release.
-sovara-langchain = {git = "https://github.com/SovaraLabs/sovara-langchain.git", rev = "7e2b08ac2ab06dd2a74f4df4548312ccfa448175", subdirectory = "python", optional = true}
+sovara-langchain = {version = ">=0.3.0,<0.4", optional = true}
 python = ">=3.12,<3.14" # upper limit is required because of youtube-transcript-api from markitdown
 azure-devops = "^7.1.0b4"
 azure-keyvault-keys = "^4.9.0"
