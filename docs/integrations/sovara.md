@@ -31,10 +31,10 @@ name. Create the Sovara project before its runs are recorded, for example from t
 same provisioning job that creates the CodeMie project. Runs in a CodeMie project
 without a matching Sovara project are not recorded.
 
-A conversation is recorded in its assistant's project only when the user is a member
-of that project, so other projects' members never see it. Conversations with an
-assistant from a project you are not a member of, such as a marketplace assistant,
-are not recorded.
+A conversation or workflow run is recorded in its project only when the user running
+it is a member of that project, so other projects' members never see it. Conversations
+with an assistant, and runs of a workflow, from a project you are not a member of,
+such as a marketplace assistant, are not recorded.
 
 ## What is recorded
 

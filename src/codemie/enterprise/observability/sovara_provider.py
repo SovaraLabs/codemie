@@ -24,7 +24,7 @@ background thread, so CodeMie never waits for Sovara and runs unrecorded when So
 - An assistant that another assistant delegates to is recorded in the calling assistant's turn.
 
 Runs are filed under the Sovara project whose key is the CodeMie project name; projects are provisioned
-outside CodeMie. A chat is filed under its assistant's project only when the user is a member of it.
+outside CodeMie. A chat or workflow run is filed under its project only when the user running it is a member.
 ``sovara-langchain`` is an optional package: the factory selects this provider only when it is installed,
 and it is imported here only then.
 """
@@ -136,7 +136,7 @@ class SovaraObservabilityProvider(ObservabilityProvider):
         return override is True
 
     def build_run_metadata(self, *, project: str | None = None, user_input: str | None = None) -> dict:
-        return _present({PROJECT: (project or "").strip() or None, TURN_INPUT: user_input})
+        return _present({PROJECT: (project or "").strip(), TURN_INPUT: user_input})
 
     def build_agent_metadata(
         self,
