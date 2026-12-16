@@ -42,7 +42,7 @@ def test_run_with_user_settings(mock_session_class, mock_settings):
     # When
     result = SettingsIndexService.run(
         user=user,
-        settings_type=SettingType.USER,
+        scopes=frozenset({SettingType.USER}),
         page=3,
         per_page=20,
         filters={"search": "test_integration", "type": "Jira"},
@@ -67,7 +67,7 @@ def test_run_with_project_settings(mock_session_class, mock_settings):
     # When
     result = SettingsIndexService.run(
         user=user,
-        settings_type=SettingType.PROJECT,
+        scopes=frozenset({SettingType.PROJECT}),
         page=3,
         per_page=20,
         filters={"search": "test_integration", "type": "Jira"},
@@ -135,7 +135,7 @@ def test_get_users_for_project_settings_app_admin(mock_session_class):
 
     from codemie.configs import config as _cfg
 
-    with patch.object(_cfg, 'ENV', 'dev'), patch.object(_cfg, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(_cfg, 'ENV', 'dev'):
         regular_user = User(id="user", roles=["user"], admin_project_names=["demo", "project1"], is_admin=False)
 
     # When

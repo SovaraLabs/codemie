@@ -48,6 +48,7 @@ from codemie.agents.agent_runtime_utils import (
 )
 from codemie.agents.agent_callback_factory import build_tool_callbacks
 from codemie.agents.callbacks.agent_streaming_callback import AgentStreamingCallback
+from codemie.agents.callbacks.last_model_message_callback import LastModelMessageCallback
 from codemie.agents.callbacks.tool_error_capture_callback import ToolErrorCaptureCallback
 from codemie.agents.structured_tool_agent import create_structured_tool_calling_agent
 from codemie.agents.tools.agent import WorkspaceAwareAgent
@@ -72,12 +73,22 @@ from codemie.core.constants import (
     OUTPUT_FORMAT,
 )
 from codemie.core.dependecies import get_llm_by_credentials
+from codemie.core.empty_answer import (
+    EMPTY_ANSWER_ERROR_CODE,
+    EmptyAnswerInfo,
+    describe_final_message,
+    is_empty_answer,
+    record_empty_answer,
+)
+from codemie.core.error_constants import ErrorCode
+from codemie.core.errors import AgentErrorDetails
 from codemie.enterprise.litellm.proxy_router import handle_agent_exception
 from codemie.service.monitoring.run_ids import run_id_metadata
 from codemie.core.exceptions import MCPAuthenticationRequiredException
 from codemie.core.models import ChatMessage, AssistantChatRequest
 from codemie.core.thread import HedgingCancellationReason, ThreadedGenerator
 from codemie.core.utils import extract_text_from_llm_output, calculate_tokens
+from codemie_tools.base.codemie_tool import apply_assistant_tokens_limit
 from codemie_tools.base.file_object import FileObject
 from codemie.agents.aws_bedrock.agentcore_executor import AgentCoreExecutor
 from codemie.agents.aws_bedrock.bedrock_agent_executor import BedrockAgentExecutor
@@ -91,7 +102,12 @@ from codemie.service.llm_service.llm_service import llm_service
 from codemie.service.mcp.models import MCPToolInvocationResponse
 from codemie.service.spend.origin_context import current_origin
 from codemie.service.spend.traffic_class import TrafficOrigin
-from codemie.templates.agents.assistant_base import json_react_template_v2, user_prompt, markdown_response_prompt
+from codemie.templates.agents.assistant_base import (
+    escape_template_braces,
+    json_react_template_v2,
+    user_prompt,
+    markdown_response_prompt,
+)
 
 
 class InvalidPromptTemplate(Exception):
@@ -113,7 +129,7 @@ class TaskResult(BaseModel):
     def from_agent_response(cls, response, truncated: bool = False):
         if isinstance(response, GenerationResult):
             result = response.generated
-            # Serialize objects from structured outputs as strings to pass to the next step.
+            # Serialize objects from structured outputs as  strings to pass to the next step.
             if isinstance(response.generated, dict):
                 result = json.dumps(response.generated)
             elif isinstance(response.generated, BaseModel):
@@ -142,7 +158,7 @@ class TaskResult(BaseModel):
 
 def get_react_json_prompt_template(system_prompt):
     messages = [
-        SystemMessagePromptTemplate.from_template(system_prompt + json_react_template_v2),
+        SystemMessagePromptTemplate.from_template(escape_template_braces(system_prompt) + json_react_template_v2),
         MessagesPlaceholder("chat_history", optional=True),
         MessagesPlaceholder(variable_name="messages", optional=True),
         HumanMessagePromptTemplate.from_template(user_prompt),
@@ -163,7 +179,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
             default=config.AI_AGENT_CONVERSATION_REPLAY_V2_ENABLED,
         )
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - effort joins a signature that was already over the limit
         self,
         agent_name: str,
         description: str,
@@ -176,6 +192,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
         output_schema: Optional[dict | BaseModel] = None,
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
+        effort: str | None = None,
         is_react: bool = False,
         callbacks=None,
         verbose: bool = config.verbose,
@@ -198,6 +215,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
         self.llm_model = llm_model
         self.temperature = temperature
         self.top_p = top_p
+        self.effort = effort
         self.request_uuid = request_uuid
         self.conversation_id = request.conversation_id
         self.handle_tool_error = handle_tool_error
@@ -212,6 +230,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
         self.tool_error_callback = (
             ToolErrorCaptureCallback(agent_name=agent_name) if self._is_conversation_replay_v2_enabled() else None
         )
+        self.last_model_message_callback = LastModelMessageCallback()
 
         set_logging_info(
             uuid=request_uuid,
@@ -240,6 +259,8 @@ class AIToolsAgent(WorkspaceAwareAgent):
             stream_steps=self.stream_steps,
             tool_error_callback=self.tool_error_callback,
         )
+        if self._is_unique_callback(callbacks, self.last_model_message_callback):
+            callbacks.append(self.last_model_message_callback)
 
         # Update LLM callbacks
         if hasattr(llm, 'callbacks') and llm.callbacks is not None:
@@ -311,10 +332,20 @@ class AIToolsAgent(WorkspaceAwareAgent):
             self._resolved_llm_model = self.llm_model
             return self._resolved_llm_model
 
-        from codemie.service.llm.model_availability_service import ProjectModelPolicy
+        from codemie.service.llm.model_availability_service import ModelAvailabilityService, ProjectModelPolicy
 
-        policy = ProjectModelPolicy.for_project(self.assistant.project, self.assistant.is_global)
-        resolved_model = policy.choose([self.llm_model], context="assistant_agent") or self.llm_model
+        resolved_model = ModelAvailabilityService.resolve_user_override_model(
+            requested_model=self.llm_model,
+            user_id=getattr(self.user, "id", None),
+            project_name=self.assistant.project,
+            is_global=self.assistant.is_global,
+        )
+        if not resolved_model:
+            policy = ProjectModelPolicy.for_project(self.assistant.project, self.assistant.is_global)
+            resolved_model = policy.choose([self.llm_model], context="assistant_agent") or self.llm_model
+        resolved_model = llm_service.resolve_disabled_model(
+            resolved_model, self.assistant.project, is_global=self.assistant.is_global
+        )
         self._resolved_llm_model = resolved_model
         return self._resolved_llm_model
 
@@ -343,6 +374,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
             top_p=self.top_p,
             request_id=self.request_uuid,
             fallback_to_default=True,
+            effort=self.effort,
         )
 
     def _create_fallback_agent(self, llm):
@@ -402,9 +434,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
             if hasattr(tool, 'throw_truncated_error'):
                 tool.throw_truncated_error = self.throw_truncated_error
 
-            # Assistant-level tool output token limit overrides per-tool defaults (incl. per-MCP-server) when set
-            if self.assistant and self.assistant.tools_tokens_size_limit and hasattr(tool, 'tokens_size_limit'):
-                tool.tokens_size_limit = self.assistant.tools_tokens_size_limit
+            apply_assistant_tokens_limit(tool, self.assistant.tools_tokens_size_limit if self.assistant else None)
 
             tool.handle_tool_error = self.handle_tool_error
 
@@ -442,6 +472,10 @@ class AIToolsAgent(WorkspaceAwareAgent):
 
     def is_pure_chain(self) -> bool:
         return isinstance(self.agent_executor, PureChatChain)
+
+    def _reports_empty_answer(self) -> bool:
+        """Pure-chain and Bedrock/AgentCore turns keep their original chunks and status when the answer is empty."""
+        return not isinstance(self.agent_executor, PureChatChain | BedrockAgentExecutor | AgentCoreExecutor)
 
     def get_thoughts_from_callback(self):
         if self.is_pure_chain():
@@ -609,14 +643,31 @@ class AIToolsAgent(WorkspaceAwareAgent):
             else:
                 response = self._invoke_agent(self._get_inputs())
                 output = response.get('output', '')
-                # For Bedrock LLMs for background task output is a list of dict. The actual output is stored in the text
-                # key. So this fix takes the first dict item in the output list and returns value for 'text' key
+                # Some LLMs (Bedrock, Anthropic with thinking) return a list of content blocks; keep the text blocks
                 if isinstance(output, list) and len(output) > 0:
-                    output = output[0].get('text', '')
+                    output = extract_text_from_llm_output(output)
 
                 token_used = calculate_tokens(output)
 
             time_elapsed = time() - start_time
+            if self._reports_empty_answer() and is_empty_answer(output) and not self._turn_cancelled():
+                # EPMCDME-17344: an empty final answer is a failed turn with its own error text.
+                record_empty_answer(self.llm_model, self._empty_answer_info())
+                if background_task_id:
+                    BackgroundTasksService().update(
+                        task_id=background_task_id,
+                        status=BackgroundTaskStatus.FAILED,
+                        final_output=config.AGENT_MSG_EMPTY_ANSWER,
+                    )
+                return GenerationResult(
+                    generated=config.AGENT_MSG_EMPTY_ANSWER,
+                    time_elapsed=time_elapsed,
+                    input_tokens_used=None,
+                    tokens_used=None,
+                    success=False,
+                    agent_error=self._empty_answer_error_details(),
+                    tool_errors=self._get_tool_errors(),
+                )
             if background_task_id:
                 BackgroundTasksService().update(
                     task_id=background_task_id, status=BackgroundTaskStatus.COMPLETED, final_output=output
@@ -681,6 +732,15 @@ class AIToolsAgent(WorkspaceAwareAgent):
             logger.info(f"Finish {self.agent_name} agent. request_uuid={self.request_uuid}")
             time_elapsed = time() - execution_start
 
+            if (
+                self._reports_empty_answer()
+                and is_empty_answer("".join(chunks_collector))
+                and not self._turn_cancelled()
+            ):
+                record_empty_answer(self.llm_model, self._empty_answer_info())
+                self.thread_generator.send(self._build_empty_answer_result(time_elapsed).model_dump_json())
+                return None
+
             self.thread_generator.send(
                 StreamedGenerationResult(
                     generated="".join(chunks_collector),
@@ -703,6 +763,33 @@ class AIToolsAgent(WorkspaceAwareAgent):
         finally:
             if auth_required_error is None:
                 self.thread_generator.close()
+
+    def _turn_cancelled(self) -> bool:
+        """True when the turn was stopped by the user or cancelled by hedging; such a turn is not a failure."""
+        generator = self.thread_generator
+        if generator is None:
+            return False
+        return bool(generator.is_closed() or generator.cancellation_reason)
+
+    def _empty_answer_info(self) -> EmptyAnswerInfo:
+        message = self.last_model_message_callback.last_message
+        return describe_final_message(message) if message is not None else EmptyAnswerInfo()
+
+    @staticmethod
+    def _empty_answer_error_details() -> AgentErrorDetails:
+        return AgentErrorDetails(error_code=ErrorCode.AGENT_EMPTY_ANSWER, message=config.AGENT_MSG_EMPTY_ANSWER)
+
+    def _build_empty_answer_result(self, time_elapsed: float) -> StreamedGenerationResult:
+        return StreamedGenerationResult(
+            generated=config.AGENT_MSG_EMPTY_ANSWER,
+            generated_chunk="",
+            last=True,
+            time_elapsed=time_elapsed,
+            context=self.thread_context,
+            execution_error=EMPTY_ANSWER_ERROR_CODE,
+            success=False,
+            agent_error=self._empty_answer_error_details(),
+        )
 
     def _agent_streaming(self, chunks_collector: List[str]):
         run_config = self._get_run_config()

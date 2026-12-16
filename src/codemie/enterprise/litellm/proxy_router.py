@@ -14,20 +14,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
-from functools import lru_cache
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from http import HTTPStatus
+from typing import TYPE_CHECKING, Any, NamedTuple
+from collections.abc import Awaitable, Callable, Mapping
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
 from packaging.version import InvalidVersion, Version
 from starlette.datastructures import Headers
-from starlette.responses import StreamingResponse
+from starlette.responses import JSONResponse, StreamingResponse
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.core.header_decoding import decode_attribution_header
 from codemie.service.monitoring.base_monitoring_service import limit_string, send_log_metric
@@ -52,6 +54,7 @@ from codemie.core.constants import (
     BRANCH,
     REPOSITORY,
     PROJECT,
+    SPEND_ATTRIBUTION_PROJECT,
     INTEGRATION,
     HEADER_CODEMIE_CLI,
     HEADER_CODEMIE_CLIENT,
@@ -67,8 +70,20 @@ from codemie.core.constants import (
 )
 from codemie.core.dependecies import litellm_context
 from codemie.core.utils import calculate_token_cost
+from codemie.enterprise.litellm.end_user_fields import is_form_media_type, strip_end_user_fields
 from codemie.rest_api.security.authentication import BEARER_AUTHORIZATION_HEADER, authenticate
-from codemie.rest_api.security.user import User
+from codemie.rest_api.security.user import User, same_project_name
+from codemie.service.budget.attribution_resolver import (
+    AssetKind,
+    AttributionDecision,
+    ChargeOutcome,
+    FundingCheckAborted,
+    aresolve_attribution,
+    charge_outcome,
+    attribution_input_for_user,
+    member_projects,
+    member_spelling,
+)
 from codemie.enterprise.litellm.dependencies import check_user_budget
 from codemie.service.budget.budget_enums import BudgetCategory as CoreBudgetCategory
 from codemie.service.spend.spend_logs_metadata import (
@@ -76,20 +91,22 @@ from codemie.service.spend.spend_logs_metadata import (
     spend_logs_metadata_header,
 )
 from codemie.service.spend.traffic_class import TrafficOrigin
-from codemie.service.budget.budget_resolution_service import (
-    BudgetScope,
-    ResolvedBudgetContext,
-    _resolution_cache,
-    budget_resolution_service,
-)
+from codemie.service.budget.budget_resolution_service import budget_resolution_service
 from codemie.service.budget.budget_service import budget_service
+from codemie.service.budget.service_account_budget_guard import guard_personal_charge
 from codemie.service.llm_service.llm_service import llm_service
 from codemie.service.monitoring.llm_proxy_monitoring_service import LLMProxyMonitoringService
 from codemie.service.monitoring.routing_monitoring_service import RoutingMonitoringService
 
 from .client import get_llm_proxy_client
 from .budget_categories import BudgetCategory
-from .credentials import ResolvedLiteLLMUserCredentials, resolve_litellm_user_credentials
+from .credentials import (
+    IntegrationHeaderError,
+    IntegrationHeaderRejection,
+    ResolvedLiteLLMUserCredentials,
+    resolve_integration_credentials,
+    resolve_litellm_user_credentials,
+)
 from .dependencies import (
     get_category_budget_id,
     get_premium_username,
@@ -99,7 +116,6 @@ from .dependencies import (
 from .llm_factory import generate_litellm_headers_from_context, resolve_mirrored_budget_id
 from .project_member_runtime_sync import ensure_project_member_runtime_ready
 from .runtime_budget_selection import RuntimeBudgetMode, select_runtime_budget_mode
-from codemie.repository.project_budget_repository import project_budget_assignment_repository
 
 # Import proxy utils from loader (with enterprise package availability check)
 from ..loader import parse_usage_from_response
@@ -108,7 +124,7 @@ from codemie.core.proxy_routing_headers import (
     _routing_info_to_headers,
 )
 from codemie.core.routing_info import RoutingInfo
-from codemie.core.routing_costs import with_counterfactual_costs
+from codemie.core.routing_costs import compute_original_cost, is_top_tier, with_counterfactual_costs
 from codemie.core.router_proxy_session import RouterProxySession
 
 
@@ -119,11 +135,18 @@ LITELLM_CACHE_KEY_HEADER = "x-litellm-cache-key"
 # does, this header carries the model that was actually billed downstream.
 ROUTED_MODEL_HEADER = "x-litellm-router-routed-model"
 UNKNOWN = "unknown"
+#: Recovery hint closing every 426 unsupported-CLI-version message.
+CLI_UPGRADE_HINT = "Run: codemie self-update"
 
 #: Key under which the resolved budget category travels on `request_info` to the header builder.
 SPEND_ATTRIBUTION_CATEGORY = "spend_attribution_category"
-#: Key under which the project routing charged travels on `request_info` to the header builder.
-SPEND_ATTRIBUTION_PROJECT = "spend_attribution_project"
+#: Key under which the budget scope that paid for the call travels on `request_info`. Recorded at the three
+#: attribution exits and never derived from `SPEND_ATTRIBUTION_PROJECT`: the personal-credentials bypass sets
+#: that one to the session's project although the user's own key pays. Absent where no exit set it.
+SPEND_SCOPE = "spend_scope"
+SPEND_SCOPE_USER = "user"
+SPEND_SCOPE_PROJECT = "project"
+SPEND_SCOPE_PREMIUM = "premium"
 
 # HTTP headers that should NOT be forwarded between proxies (hop-by-hop headers)
 # See: https://datatracker.ietf.org/doc/html/rfc2616#section-13.5.1
@@ -132,6 +155,10 @@ SPEND_ATTRIBUTION_PROJECT = "spend_attribution_project"
 #: either: correlation rides in the spend-logs metadata header, and LiteLLM ignores this one for the
 #: row key on success (measured 2026-08-24).
 LITELLM_CALL_ID_HEADER = "x-litellm-call-id"
+
+#: The 502 detail when a caller that refuses redirects gets a 3xx from LiteLLM.
+UPSTREAM_REDIRECT_REFUSED = "LLM proxy upstream answered with a redirect"
+LITELLM_END_USER_ID_HEADER = "x-litellm-end-user-id"
 
 PROXY_HOP_BY_HOP_HEADERS = {
     "connection",
@@ -164,6 +191,7 @@ PROXY_HOP_BY_HOP_HEADERS = {
     # inbound value; `_apply_spend_logs_metadata_header` then sets the one CodeMie vouches for.
     SPEND_LOGS_METADATA_HEADER.lower(),
     LITELLM_CALL_ID_HEADER,
+    LITELLM_END_USER_ID_HEADER,
 }
 
 # Hop-by-hop headers that must NOT be forwarded from upstream responses to clients.
@@ -230,11 +258,28 @@ def _sanitize_local_response_headers(headers: dict) -> dict:
 # Gemini-style /v1/models/{model}:action variants, which carry a path segment
 # after ``models`` and must pass straight through.
 _MODELS_LIST_ENDPOINTS: frozenset[str] = frozenset({"v1/models", "models"})
+_UNBILLED_ENDPOINTS: frozenset[str] = _MODELS_LIST_ENDPOINTS | {
+    "v1/health",
+    "health",
+    "v1/messages/count_tokens",
+    "messages/count_tokens",
+}
+_GEMINI_COUNT_ACTION_SUFFIX = ":counttokens"
+
+
+def _route_key(endpoint: str) -> str:
+    return endpoint.split("?", 1)[0].strip("/").lower()
 
 
 def _is_models_list_endpoint(endpoint: str) -> bool:
     """Return True for the plain model-listing endpoint (GET /v1/models)."""
-    return endpoint.split("?", 1)[0].strip("/").lower() in _MODELS_LIST_ENDPOINTS
+    return _route_key(endpoint) in _MODELS_LIST_ENDPOINTS
+
+
+def _charges_budget(endpoint: str) -> bool:
+    """False for model listing, health checks and token counting: no budget is charged for them."""
+    route = _route_key(endpoint)
+    return route not in _UNBILLED_ENDPOINTS and not route.endswith(_GEMINI_COUNT_ACTION_SUFFIX)
 
 
 def _build_router_model_entry(
@@ -385,6 +430,10 @@ def _apply_spend_logs_metadata_header(headers: dict, request_info: dict | None, 
     premium or platform budget paid for was lost to the CLI split. Every other proxied call is
     `proxy`, so no row of a known kind on this path lands NULL by design.
 
+    **The repository, branch and client are the client's own report**, from the CLI headers. They
+    say where and with what the work happened, not who pays, so a forged value is wrong evidence,
+    never wrong money.
+
     **The run id is minted here** because one inbound proxied request is exactly one outbound LLM
     call. Minting it is not cosmetic: without it every attempt row carries a NULL run id and each
     counts as its own request, inflating request volume for precisely the calls the provider
@@ -415,17 +464,25 @@ def _apply_spend_logs_metadata_header(headers: dict, request_info: dict | None, 
             category=category,
             project=_proxy_attribution_project(request_info, user),
             origin=(TrafficOrigin.CLI if _is_cli_request(request_info) else TrafficOrigin.PROXY).value,
+            repository=request_info.get(REPOSITORY) or None,
+            branch=request_info.get(BRANCH) or None,
+            client=_reported_client(request_info),
         )
     )
 
 
-def _proxy_attribution_project(request_info: dict, user: User | None) -> str | None:
-    """The project budget routing charged this proxied call to, or None.
+def _reported_client(request_info: dict) -> str | None:
+    """The client the CLI named, or None. `unknown` is both this module's placeholder for a missing
+    header and the word the CLI itself sends for an agent with no client type."""
+    client = request_info.get(CLIENT_TYPE)
+    return None if not client or client == UNKNOWN else client
 
-    Routing records it on `request_info[SPEND_ATTRIBUTION_PROJECT]`. A call that fell back to the
-    personal budget records None even though it named a project: LiteLLM charged the person, so
-    naming the project too would count one call in two budgets. `request_info[PROJECT]` is not read
-    here, because it still holds the named project for credential and runtime lookups.
+
+def _proxy_attribution_project(request_info: dict, user: User | None) -> str | None:
+    """The project this proxied call's row names, or None: the one that paid, else the one a member named.
+
+    Routing records it on `request_info[SPEND_ATTRIBUTION_PROJECT]`. `request_info[PROJECT]` is not read
+    here, because it holds the personal project when the personal budget pays.
 
     On the own-credentials bypass the recorded project is the request's own, and that falls back to
     the caller's **username** when no project header was sent, while a header naming the caller's
@@ -492,7 +549,7 @@ def _check_cli_version(request: Request) -> None:
             detail=(
                 f"Unsupported CodeMie CLI version '{cli_header}'. "
                 f"Please upgrade to CodeMie CLI {min_version_str} or higher. "
-                f"Run: npm install -g @codemieai/code"
+                f"{CLI_UPGRADE_HINT}"
             ),
         )
 
@@ -503,7 +560,7 @@ def _check_cli_version(request: Request) -> None:
             detail=(
                 f"Unsupported CodeMie CLI version '{cli_version}'. "
                 f"Please upgrade to CodeMie CLI {min_version_str} or higher. "
-                f"Run: npm install -g @codemieai/code"
+                f"{CLI_UPGRADE_HINT}"
             ),
         )
 
@@ -511,22 +568,17 @@ def _check_cli_version(request: Request) -> None:
 def _validate_project_header(headers: Headers | httpx.Headers | dict, user: User | None = None) -> None:
     """Validate project header is present and non-empty.
 
-    Background consumers (identified by HEADER_CODEMIE_INTEGRATION) are exempt.
-    Requests with a default-project fallback or a valid username fallback are also allowed.
+    Requests with a default-project fallback or a valid username fallback are allowed.
 
     Args:
         headers: Request headers
         user: Authenticated user (optional)
 
     Raises:
-        ProjectRequiredException: If project header is missing or empty for non-exempt requests
+        ProjectRequiredException: If project header is missing or empty
     """
     from codemie.core.models import Application
-    from codemie.core.project_validator import ProjectRequiredException, is_background_consumer, require_valid_project
-
-    # Exempt integration/background requests
-    if is_background_consumer(dict(headers)):
-        return
+    from codemie.core.project_validator import ProjectRequiredException, require_valid_project
 
     project = headers.get(HEADER_CODEMIE_CLI_PROJECT)
 
@@ -549,6 +601,11 @@ def _validate_project_header(headers: Headers | httpx.Headers | dict, user: User
         )
 
 
+# The project named by the CLI header, kept only until attribution decides whether the user may charge it.
+# Never emitted: a project the user is not a member of must not appear in analytics (EPMCDME-16625 D3).
+CLI_REQUESTED_PROJECT = "cli_requested_project"
+
+
 async def _authorize_project_header(headers: Headers | httpx.Headers | dict, request_info: dict, user: User) -> None:
     """Reject a request whose explicit project header names a project the caller cannot use.
 
@@ -557,7 +614,9 @@ async def _authorize_project_header(headers: Headers | httpx.Headers | dict, req
     and username fallbacks come from the caller's own memberships. There is no exemption for the
     integration header, because the client chooses its value.
     On success `request_info[PROJECT]` is set to the stored project name so the exact-match budget
-    lookup is not missed on letter case.
+    lookup is not missed on letter case - for members only. An admin or maintainer may name a project
+    they are not a member of, but its header is ignored for billing (EPMCDME-16625 D3), so it must not
+    reach the credentials lookup either, or the call runs on that project's key (AR-2).
 
     Raises:
         ExtendedHTTPException: 403 when the project does not exist or the caller has no access to it.
@@ -570,9 +629,9 @@ async def _authorize_project_header(headers: Headers | httpx.Headers | dict, req
         return
 
     async with get_async_session() as session:
-        application = await application_repository.aget_active_by_name_case_insensitive(session, project)
+        application = await application_repository.aget_active_project_for_read(session, project)
         allowed = application is not None and user.has_access_to_application(application.name)
-        if allowed and config.ENABLE_USER_MANAGEMENT and not user.is_admin_or_maintainer:
+        if allowed and not user.is_admin_or_maintainer:
             # The auth cache holds project lists for 30s and is not cleared on every removal path,
             # so confirm the membership row still exists.
             membership = await user_project_repository.aget_by_user_and_project(session, user.id, application.name)
@@ -589,7 +648,64 @@ async def _authorize_project_header(headers: Headers | httpx.Headers | dict, req
             "or ask a project admin to add you.",
         )
 
-    request_info[PROJECT] = application.name
+    if member_spelling(application.name, member_projects(user)) is not None:
+        request_info[PROJECT] = application.name
+
+
+async def _resolve_integration_credentials(request_info: dict, user: User) -> ResolvedLiteLLMUserCredentials | None:
+    from sqlalchemy.exc import SQLAlchemyError
+
+    integration_id = request_info.get(INTEGRATION)
+    if not integration_id or not integration_id.strip():
+        return None
+
+    project_name = request_info.get(PROJECT) if request_info.get(CLI_REQUESTED_PROJECT) else None
+    try:
+        return await asyncio.to_thread(
+            resolve_integration_credentials, integration_id, user_id=user.id, project_name=project_name
+        )
+    except IntegrationHeaderError as e:
+        logger.warning(
+            f"proxy_integration_access_denied: user_id={user.id!r} project_name={project_name!r} "
+            f"reason={e.rejection} integration_id={integration_id[:200]!r}"
+        )
+        raise _integration_rejected(e, project_name) from None
+    except SQLAlchemyError as e:
+        logger.warning(
+            f"proxy_integration_check_unavailable: user_id={user.id!r} "
+            f"integration_id={integration_id[:200]!r} exception_type={type(e).__name__}"
+        )
+        raise ExtendedHTTPException(
+            code=503,
+            message="Integration check is temporarily unavailable",
+            details="The integration in the request could not be checked because the database is unavailable.",
+            help="Retry the request in a moment.",
+        ) from None
+
+
+def _integration_rejected(error: IntegrationHeaderError, project_name: str | None) -> ExtendedHTTPException:
+    if error.rejection is IntegrationHeaderRejection.PROJECT_MISMATCH:
+        return ExtendedHTTPException(
+            code=403,
+            message="The integration belongs to another project",
+            details=f"Your integration belongs to project {error.integration_project!r}, "
+            f"but the request runs under project {project_name!r}.",
+            help="Send the integration's project in the X-CodeMie-Project header (you must be a member of it), "
+            "or use a global integration.",
+        )
+    if error.rejection in (IntegrationHeaderRejection.EMPTY_KEY, IntegrationHeaderRejection.DECRYPT_FAILED):
+        return ExtendedHTTPException(
+            code=400,
+            message="The key of your LiteLLM integration is missing or unreadable",
+            details="The integration in the request is yours, but its API key cannot be used.",
+            help="Retry the request, and re-save the integration with its API key if the error persists.",
+        )
+    return ExtendedHTTPException(
+        code=403,
+        message="Access to the integration is denied",
+        details="The integration in the request does not exist or you cannot use it.",
+        help="Use your own LiteLLM integration for this project, or remove codeMieIntegration from your CLI profile.",
+    )
 
 
 def _extract_request_info(headers: Headers | httpx.Headers | dict, user: User | None = None) -> dict:
@@ -597,11 +713,14 @@ def _extract_request_info(headers: Headers | httpx.Headers | dict, user: User | 
 
     Note: Project header is validated by _validate_project_header before this function.
     """
-    project = (
-        headers.get(HEADER_CODEMIE_CLI_PROJECT)
-        or (user.default_project if user else None)
-        or (user.username if user else "")
+    requested_project = headers.get(HEADER_CODEMIE_CLI_PROJECT) or None
+    # Credential lookup, the personal-key bypass and analytics read PROJECT before attribution runs, so it
+    # never names a project the user is not a member of (EPMCDME-16625 D3); the raw header is kept only for
+    # attribution to log it as ignored.
+    header_project = (
+        member_spelling(requested_project, member_projects(user)) if user is not None else requested_project
     )
+    project = header_project or (user.default_project if user else None) or (user.username if user else "")
     return {
         CLIENT_TYPE: headers.get(HEADER_CODEMIE_CLIENT, UNKNOWN),
         SESSION_ID: headers.get(HEADER_CODEMIE_SESSION_ID, str(uuid.uuid4())),
@@ -613,8 +732,49 @@ def _extract_request_info(headers: Headers | httpx.Headers | dict, user: User | 
         BRANCH: decode_attribution_header(headers.get(HEADER_CODEMIE_CLI_BRANCH, "")) or "",
         REPOSITORY: decode_attribution_header(headers.get(HEADER_CODEMIE_CLI_REPOSITORY, "")) or "",
         PROJECT: project,
+        CLI_REQUESTED_PROJECT: requested_project,
         INTEGRATION: headers.get(HEADER_CODEMIE_INTEGRATION) or None,
     }
+
+
+@dataclass(frozen=True)
+class ProxyCaller:
+    """Who a proxied call runs as and how it is attributed, as a route's caller dependency resolved it.
+
+    `request_info` is this request's own dict: the proxy core fills in the model and attribution results.
+    `strip_headers` are lowercase inbound header names this route never forwards downstream, and
+    `strip_prefixes` lowercase name prefixes it never forwards. `strip_body_fields` are top-level JSON body
+    keys it never forwards, and when set a non-empty body that is not a JSON object is refused with a 400 (its fields
+    could not be stripped); the default (every user route) leaves the body byte-identical. `extra_headers` are set
+    downstream last, over anything inbound or context-derived; the default (every user route) adds none.
+    `refuse_redirects`, when set, turns an upstream 3xx into a 502 so the caller never follows LiteLLM's
+    redirect to another host; the default (every user route) relays it. `on_error_response`, when set, is
+    awaited with `(status, body, request_info)` before a non-streaming error response (status >= 400) is
+    returned; it only reads, and the response goes back unchanged. The default (every user route) is none.
+    `no_retry_on_budget`, when set, makes a non-streaming budget refusal (status >= 400, `error.type ==
+    "budget_exceeded"`) carry `x-should-retry: false`, replacing any forwarded value, so the caller's client does
+    not retry it; status and body are untouched. The default (every user route) adds none.
+    """
+
+    user: User
+    request_info: dict[str, Any]
+    strip_headers: frozenset[str] = frozenset()
+    strip_prefixes: tuple[str, ...] = ()
+    strip_body_fields: frozenset[str] = frozenset()
+    extra_headers: Mapping[str, str] = field(default_factory=dict)
+    refuse_redirects: bool = False
+    on_error_response: Callable[[int, bytes, dict[str, Any]], Awaitable[None]] | None = None
+    no_retry_on_budget: bool = False
+
+
+async def user_proxy_caller(request: Request, user: User = Depends(authenticate)) -> ProxyCaller:
+    """Caller dependency of the user routes: attribution from the CodeMie request headers, as before."""
+    _check_cli_version(request)
+    # Rejects requests without a valid project, exempts background consumers
+    _validate_project_header(request.headers, user)
+    request_info = _extract_request_info(request.headers, user)
+    await _authorize_project_header(request.headers, request_info, user)
+    return ProxyCaller(user=user, request_info=request_info)
 
 
 async def _read_request_body(request: Request) -> tuple[bytes, dict]:
@@ -632,6 +792,45 @@ async def _read_request_body(request: Request) -> tuple[bytes, dict]:
     except Exception as e:
         logger.debug(f"Failed to parse request body: {e}")
     return body_bytes, body_json
+
+
+NON_JSON_OBJECT_BODY = "Request body must be a JSON object"
+
+
+def _is_json_object_body(body_bytes: bytes, body_json: Any) -> bool:
+    """True for an empty body or one that parses as a JSON object (`_read_request_body` maps a parse failure to {})."""
+    if not body_bytes.strip():
+        return True
+    if not isinstance(body_json, dict):
+        return False
+    if body_json:
+        return True
+    try:
+        return isinstance(json.loads(body_bytes), dict)
+    except ValueError:
+        return False
+
+
+def _strip_body_fields(body_bytes: bytes, body_json: Any, fields: frozenset[str]) -> tuple[bytes, Any]:
+    """Drop `fields` from a JSON-object body; the bytes are re-serialized only when a key was dropped.
+
+    With `fields` set, a non-empty body that is not a JSON object (multipart, text, a JSON array, unparseable bytes)
+    is refused with a 400: its fields cannot be stripped, so it is never forwarded. Logs the dropped key names, never
+    values.
+    """
+    if not fields:
+        return body_bytes, body_json
+    if not _is_json_object_body(body_bytes, body_json):
+        logger.info("LLM proxy refused a caller body that is not a JSON object")
+        raise HTTPException(status_code=400, detail=NON_JSON_OBJECT_BODY)
+    if not isinstance(body_json, dict):
+        return body_bytes, body_json
+    dropped = sorted(fields.intersection(body_json))
+    if not dropped:
+        return body_bytes, body_json
+    cleaned = {key: value for key, value in body_json.items() if key not in fields}
+    logger.info(f"LLM proxy dropped caller body fields: fields={dropped}")
+    return json.dumps(cleaned).encode(), cleaned
 
 
 def _extract_model(
@@ -677,82 +876,29 @@ class BudgetAvailability:
     project_scopes: set[BudgetCategory] = field(default_factory=set)
 
 
-def _get_cached_project_budget_scopes(project_name: str | None, user_id: str) -> set[BudgetCategory] | None:
-    if not project_name:
-        return set()
-
-    categories = (BudgetCategory.PLATFORM, BudgetCategory.CLI, BudgetCategory.PREMIUM_MODELS)
-    if not all((project_name, category.value, user_id) in _resolution_cache for category in categories):
-        return None
-
-    scopes = {
-        category for category in categories if _resolution_cache[(project_name, category.value, user_id)] is not None
-    }
-    logger.debug(
-        f"budget_event=project_budget_availability_cache_hit component=proxy_router "
-        f"user_id={user_id!r} project_name={project_name!r} project_scopes={sorted(scope.value for scope in scopes)!r}"
-    )
-    return scopes
-
-
 async def _probe_project_budget_scopes(project_name: str | None, user_id: str) -> set[BudgetCategory]:
-    if not project_name:
-        return set()
+    """Delegates to the shared funded probe so web and CLI use one definition (EPMCDME-16625)."""
+    from codemie.service.budget.budget_resolution_service import probe_project_budget_scopes
 
-    cached_scopes = _get_cached_project_budget_scopes(project_name, user_id)
-    if cached_scopes is not None:
-        return cached_scopes
-
-    categories = [
-        BudgetCategory.PLATFORM.value,
-        BudgetCategory.CLI.value,
-        BudgetCategory.PREMIUM_MODELS.value,
-    ]
-    async with get_async_session() as session:
-        rows = await project_budget_assignment_repository.get_project_budget_categories_batch(
-            session=session,
-            project_name=project_name,
-            user_id=user_id,
-            categories=categories,
-        )
-
-    scopes: set[BudgetCategory] = set()
-    for category in (BudgetCategory.PLATFORM, BudgetCategory.CLI, BudgetCategory.PREMIUM_MODELS):
-        cache_key = (project_name, category.value, user_id)
-        resolved_or_context = rows.get(category) or rows.get(category.value)
-        if resolved_or_context is None:
-            _resolution_cache[cache_key] = None
-            continue
-
-        scopes.add(category)
-        if isinstance(resolved_or_context, ResolvedBudgetContext):
-            _resolution_cache[cache_key] = resolved_or_context
-            continue
-
-        _resolution_cache[cache_key] = ResolvedBudgetContext(
-            scope=BudgetScope.PROJECT,
-            project_name=project_name,
-            budget_category=CoreBudgetCategory(category.value),
-            budget_id=resolved_or_context.budget_id,
-            effective_budget_id=resolved_or_context.effective_budget_id,
-            shared_budget_id=resolved_or_context.shared_budget_id,
-            override_budget_id=resolved_or_context.override_budget_id,
-            member_allocation_id=resolved_or_context.allocation_id,
-            provider_metadata=resolved_or_context.budget_provider_metadata,
-            member_provider_metadata=resolved_or_context.member_provider_metadata,
-        )
-
-    logger.debug(
-        f"budget_event=project_budget_availability_probed component=proxy_router "
-        f"user_id={user_id!r} project_name={project_name!r} project_scopes={sorted(scope.value for scope in scopes)!r}"
-    )
-    return scopes
+    # The shared probe speaks the core enum; this router compares against the LiteLLM one.
+    return {BudgetCategory(scope.value) for scope in await probe_project_budget_scopes(project_name, user_id)}
 
 
-async def _resolve_budget_availability(user: User, request_info: dict) -> BudgetAvailability:
+async def _resolve_budget_availability(
+    user: User,
+    request_info: dict,
+    *,
+    include_project: bool = True,
+    user_budget_ids: dict[str, str | None] | None = None,
+) -> BudgetAvailability:
+    """The user's budget ids and the project's funded categories; pass ``user_budget_ids`` already read once for
+    the request, so a failing lookup is not waited for again on every attribution step (final review AR-6)."""
+    project = (request_info.get(PROJECT) or None) if include_project else None
+    if user_budget_ids is None:
+        user_budget_ids = await budget_service.get_all_category_budget_ids_for_request(user.id)
     return BudgetAvailability(
-        user_budget_ids=await budget_service.get_all_category_budget_ids_for_request(user.id),
-        project_scopes=await _probe_project_budget_scopes(request_info.get(PROJECT) or None, user.id),
+        user_budget_ids=user_budget_ids,
+        project_scopes=await _probe_project_budget_scopes(project, user.id),
     )
 
 
@@ -765,19 +911,144 @@ def _flag_personal_budget_fallback(
 ) -> None:
     """Record that a named project had no budget for this user, so spend goes to personal/default.
 
-    Monitoring reads the flag to attribute the usage to the personal identity with the original
-    project kept as budget_fallback_from (EPMCDME-15111 AC6/AC10). request_info[PROJECT] is left
+    Monitoring reads the flag: usage that names no project is reported under the personal project, with the
+    original project kept as budget_fallback_from (EPMCDME-15111 AC6/AC10). request_info[PROJECT] is left
     untouched because credential and runtime lookups still key on it.
     """
     project = request_info.get(PROJECT)
     funded = bool(availability.project_scopes) if project_budget_used is None else project_budget_used
-    if funded or not project or project in {user.username, user.email}:
+    if funded or not project or any(same_project_name(project, name) for name in (user.username, user.email)):
         return
-    request_info[MetricsAttributes.BUDGET_FALLBACK_FROM] = project
+    # Attribution may already have moved the charge from the requested project to the default project;
+    # keep the originally targeted project and record that the personal budget paid in the end.
+    outcome = charge_outcome([request_info.get(MetricsAttributes.BUDGET_FALLBACK_FROM) or project], None)
+    _write_charge_outcome(request_info, outcome)
     logger.info(
         f"budget_event=budget_attribution_fallback component=proxy_router user_id={user.id!r} "
-        f"username={user.username!r} fallback_from_project={project!r} charged_scope='personal'"
+        f"username={user.username!r} fallback_from_project={outcome.fallback_from!r} runtime_project={project!r} "
+        f"charged_scope='personal'"
     )
+
+
+def _write_charge_outcome(request_info: dict, outcome: ChargeOutcome) -> None:
+    """Record a charge outcome on request_info, where proxy metrics read it.
+
+    No fallback also drops the funding-unknown mark: it qualifies a fallback, as on the web path, so a target that
+    paid after a failed check is not flagged.
+    """
+    if outcome.fallback_kind is None:
+        request_info.pop(MetricsAttributes.BUDGET_FALLBACK_FROM, None)
+        request_info.pop(MetricsAttributes.BUDGET_FALLBACK_KIND, None)
+        request_info.pop(MetricsAttributes.BUDGET_FUNDING_UNKNOWN, None)
+        return
+    request_info[MetricsAttributes.BUDGET_FALLBACK_FROM] = outcome.fallback_from
+    request_info[MetricsAttributes.BUDGET_FALLBACK_KIND] = outcome.fallback_kind.value
+
+
+def _budget_check_unavailable(user: User, reason: Exception) -> ExtendedHTTPException:
+    """The 503 a CLI request gets when its budget cannot be checked because the database pool is exhausted."""
+    logger.warning(
+        f"budget_event=funded_check_aborted component=proxy_router user_id={user.id!r} "
+        f"username={user.username!r} reason={reason}"
+    )
+    return ExtendedHTTPException(
+        code=503,
+        message="Budget check is temporarily unavailable",
+        details="The budget for this request could not be checked because the service is overloaded.",
+        help="Retry the request in a moment.",
+    )
+
+
+async def _runtime_step_availability(
+    user: User, request_info: dict, *, include_project: bool, user_budget_ids: dict[str, str | None]
+) -> BudgetAvailability:
+    """Availability for one step of the runtime walk; a pool checkout timeout fails as the decision walk does."""
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    try:
+        return await _resolve_budget_availability(
+            user, request_info, include_project=include_project, user_budget_ids=user_budget_ids
+        )
+    except PoolTimeoutError as e:
+        raise _budget_check_unavailable(user, e) from e
+
+
+async def _project_funds_request(
+    user: User, request_info: dict, project: str, user_budget_ids: dict[str, str | None] | None = None
+) -> bool:
+    """Whether the project pays for this request: funded in the category the request will actually use.
+
+    A pool checkout timeout stops the walk instead of counting as unknown funding: every later step would wait for
+    the same pool again, so the request fails at once (final review AR-6).
+    """
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+    probe_info = {**request_info, PROJECT: project}
+    try:
+        availability = await _resolve_budget_availability(user, probe_info, user_budget_ids=user_budget_ids)
+    except PoolTimeoutError as e:
+        raise FundingCheckAborted(f"database pool exhausted while checking project {project!r}") from e
+    category, _username, _budget_id, _model = _resolve_tracking_identity(
+        user=user, request_info=probe_info, availability=availability
+    )
+    return category in availability.project_scopes
+
+
+async def _apply_budget_attribution(
+    user: User, request_info: dict, user_budget_ids: dict[str, str | None] | None = None
+) -> AttributionDecision:
+    """Pick the project this CLI/IDE request is charged to: target -> default project -> personal (EPMCDME-16625).
+
+    The header project is honoured only for its members; otherwise it is ignored, logged and kept out of
+    analytics. request_info[PROJECT] becomes the charged project (the personal project when the personal budget pays).
+    """
+    requested = request_info.pop(CLI_REQUESTED_PROJECT, None)
+    attribution_input = attribution_input_for_user(user, kind=AssetKind.CLI, cli_project=requested)
+
+    async def is_funded(project: str) -> bool:
+        return await _project_funds_request(user, request_info, project, user_budget_ids)
+
+    try:
+        decision = await aresolve_attribution(attribution_input, is_funded)
+    except FundingCheckAborted as e:
+        raise _budget_check_unavailable(user, e) from e
+    if decision.ignored_cli_project:
+        logger.info(
+            f"budget_event=cli_project_header_ignored component=proxy_router user_id={user.id!r} "
+            f"username={user.username!r} ignored_project={decision.ignored_cli_project!r} reason=not_a_member"
+        )
+    # When the personal budget pays, name it as the web path does: its email-named personal project, which metrics
+    # show when no project was named. The LiteLLM customer stays the username.
+    request_info[PROJECT] = decision.charged_project or user.email or user.username
+    if decision.funding_unknown and decision.fallback_kind is not None:
+        # Sent with metrics so fallbacks decided while funding was unreadable can be filtered (final review AR-2).
+        request_info[MetricsAttributes.BUDGET_FUNDING_UNKNOWN] = True
+    if decision.fallback_kind is not None:
+        request_info[MetricsAttributes.BUDGET_FALLBACK_FROM] = decision.targeted_project
+        request_info[MetricsAttributes.BUDGET_FALLBACK_KIND] = decision.fallback_kind.value
+        logger.info(
+            f"budget_event=budget_attribution_fallback component=proxy_router user_id={user.id!r} "
+            f"username={user.username!r} fallback_from_project={decision.targeted_project!r} "
+            f"charged_scope={decision.fallback_kind.value!r} charged_project={decision.charged_project!r} "
+            f"funding_unknown={decision.funding_unknown}"
+        )
+    return decision
+
+
+def _runtime_steps(decision: AttributionDecision) -> list[str]:
+    """Projects the stream may charge, in order: the charged project, then the walk's later project steps (AR-1).
+
+    When a funded check failed, every project step is checked again from the target, as model construction does on
+    web, so a passing database error does not move the charge to the personal budget.
+    """
+    if decision.funding_unknown:
+        return list(decision.candidates)
+    charged = decision.charged_project
+    if charged is None:
+        return []
+    if charged in decision.candidates:
+        return list(decision.candidates[decision.candidates.index(charged) :])
+    return [charged]
 
 
 def _resolve_tracking_identity(
@@ -917,8 +1188,158 @@ def _resolve_non_premium_tracking_identity(
     )
 
 
+def _reject_form_body_for_own_key(
+    headers: Headers, user: User, user_credentials: ResolvedLiteLLMUserCredentials | None
+) -> None:
+    if user_credentials is None or not user_credentials.is_personal:
+        return
+    form_content_type = next((value for value in headers.getlist("content-type") if is_form_media_type(value)), None)
+    if form_content_type is None:
+        return
+    media_type = form_content_type.partition(";")[0].strip()
+    logger.warning(f"proxy_own_key_form_body_rejected: user_id={user.id!r} media_type={media_type!r}")
+    raise ExtendedHTTPException(
+        code=400,
+        message="Form request bodies are not supported with a personal LiteLLM key",
+        details="Requests that use your own LiteLLM integration must send a JSON body.",
+        help="Send the request body as application/json.",
+    )
+
+
 async def _resolve_bypass_mode_stream(body_bytes: bytes):
-    return _stream_body_bytes(body_bytes)
+    return _stream_body_bytes(strip_end_user_fields(body_bytes))
+
+
+async def _resolve_step_runtime(step: str | None, *, user: User, category: BudgetCategory, request_info: dict):
+    """The project budget runtime for one step of the walk; the personal step (None) has none."""
+    if step is None:
+        return None
+    return await _resolve_project_budget_runtime(user=user, category=category, request_info=request_info)
+
+
+def _record_personal_fallback_origin(request_info: dict, decision: AttributionDecision) -> None:
+    """Every project step was tried; the personal fallback names where the request was aimed first."""
+    if not request_info.get(MetricsAttributes.BUDGET_FALLBACK_FROM):
+        request_info[MetricsAttributes.BUDGET_FALLBACK_FROM] = decision.targeted_project
+
+
+def _record_paying_step(user: User, request_info: dict, decision: AttributionDecision, *, paying_step: str) -> None:
+    """Correct the fallback fields when the runtime walk paid at another step than the decision (AR-1).
+
+    The decision's own step keeps what attribution recorded; any other step is named by charge_outcome.
+    """
+    if paying_step == decision.charged_project:
+        return
+    outcome = charge_outcome(decision.candidates, paying_step)
+    _write_charge_outcome(request_info, outcome)
+    if outcome.fallback_kind is not None:
+        logger.info(
+            f"budget_event=budget_attribution_fallback component=proxy_router user_id={user.id!r} "
+            f"username={user.username!r} fallback_from_project={outcome.fallback_from!r} "
+            f"runtime_project={decision.charged_project!r} charged_scope={outcome.fallback_kind.value!r} "
+            f"charged_project={paying_step!r}"
+        )
+
+
+async def _guard_personal_charge_for_cli(
+    *, user: User, request_info: dict, decision: AttributionDecision, user_budget_ids: dict[str, str | None]
+) -> None:
+    """Reject a personal charge the service-account budget guard does not allow for this CLI request."""
+
+    def resolve_category(categories):
+        availability = BudgetAvailability(user_budget_ids=user_budget_ids, project_scopes=categories)
+        return _resolve_tracking_identity(user=user, request_info=request_info, availability=availability)[0]
+
+    await guard_personal_charge(
+        user_id=user.id,
+        project=decision.candidates[0] if decision.candidates else None,
+        project_named=decision.named_project is not None,
+        personal_project=None if decision.candidates else decision.targeted_project,
+        resolve_category=resolve_category,
+        component="proxy_router",
+    )
+
+
+class _AttributionStep(NamedTuple):
+    """What one step of the budget walk resolved: its tracking identity and, for a project step, its runtime."""
+
+    availability: BudgetAvailability
+    category: BudgetCategory
+    username: str
+    tracking_budget_id: str | None
+    llm_model: str
+    project_name: str | None
+    project_runtime: Any
+
+
+async def _resolve_attribution_step(
+    user: User, request_info: dict, step: str | None, user_budget_ids: dict
+) -> _AttributionStep:
+    """Resolve one step of the walk (a project, or None for the personal step), recording it on `request_info`."""
+    if step is not None:
+        request_info[PROJECT] = step
+    availability = await _runtime_step_availability(
+        user, request_info, include_project=step is not None, user_budget_ids=user_budget_ids
+    )
+    category, username, tracking_budget_id, llm_model = _resolve_tracking_identity(
+        user=user,
+        request_info=request_info,
+        availability=availability,
+    )
+    # Carried to the header builder on `request_info` so the attribution header names the category this
+    # routing chose rather than deriving it a second time - a second derivation is a second answer the
+    # first time either branch changes. Recorded before the project-budget branch returns: a project's
+    # call left without it would carry no identity at all, and its row would depend on the customer key
+    # being parseable to be attributed.
+    request_info[SPEND_ATTRIBUTION_CATEGORY] = category.value
+
+    project_runtime = await _resolve_step_runtime(step, user=user, category=category, request_info=request_info)
+    project_name = request_info.get(PROJECT) or None
+    return _AttributionStep(
+        availability, category, username, tracking_budget_id, llm_model, project_name, project_runtime
+    )
+
+
+def _personal_spend_scope(category: BudgetCategory, username: str | None) -> str | None:
+    """The spend scope of a call the person's own customer pays for.
+
+    Scope user only when a customer id will be applied (`_create_global_budget_body_stream` sets one for a
+    non-blank username); without one no personal budget is named, so the scope is unknown.
+    """
+    if category == BudgetCategory.PREMIUM_MODELS:
+        return SPEND_SCOPE_PREMIUM
+    return SPEND_SCOPE_USER if username and username.strip() else None
+
+
+async def _user_credentials_stream(
+    body_bytes: bytes, user: User, request_info: dict, user_credentials: ResolvedLiteLLMUserCredentials | None
+):
+    """Bypass stream for personal credentials; None when budget resolution runs (logged for others)."""
+    if user_credentials is None:
+        return None
+    if user_credentials.is_personal:
+        logger.info(
+            f"budget_event=runtime_mode_selected component=proxy_router user_id={user.id!r} "
+            f"username={user.username!r} project_name={request_info.get(PROJECT)!r} "
+            f"mode={RuntimeBudgetMode.USER_CREDENTIALS_BYPASS.value!r} "
+            f"reason=user_credentials setting_alias={user_credentials.alias!r}"
+        )
+        # **Enforcement is bypassed; attribution is not.** The row still names who made the call, so
+        # `attr_user_id` is populated rather than left NULL forever - a NULL there makes the
+        # project-member holder blind to this traffic and leaves the rest depending on the alias set.
+        # Classified by traffic kind, since no budget is selected on this path to agree with.
+        request_info[SPEND_ATTRIBUTION_CATEGORY] = _classify_proxy_traffic(user, request_info).value
+        request_info[SPEND_ATTRIBUTION_PROJECT] = request_info.get(PROJECT) or None
+        request_info[SPEND_SCOPE] = SPEND_SCOPE_USER
+        return await _resolve_bypass_mode_stream(body_bytes)
+
+    logger.info(
+        f"budget_event=runtime_mode_selected component=proxy_router user_id={user.id!r} "
+        f"username={user.username!r} project_name={request_info.get(PROJECT)!r} "
+        f"mode=budget_resolution alias={user_credentials.alias!r} "
+        f"reason=non_personal_credentials_bypass_skipped"
+    )
+    return None
 
 
 async def _resolve_budget_attribution_stream(
@@ -926,6 +1347,7 @@ async def _resolve_budget_attribution_stream(
     user: User,
     request_info: dict,
     user_credentials: ResolvedLiteLLMUserCredentials | None = None,
+    charges_budget: bool = True,
 ):
     """
     Create the request body stream and record the LiteLLM customer id for budget attribution.
@@ -944,63 +1366,44 @@ async def _resolve_budget_attribution_stream(
     Returns:
         AsyncGenerator: Body stream with the request body unchanged
     """
-    if user_credentials is not None and user_credentials.is_personal:
-        logger.info(
-            f"budget_event=runtime_mode_selected component=proxy_router user_id={user.id!r} "
-            f"username={user.username!r} project_name={request_info.get(PROJECT)!r} "
-            f"mode={RuntimeBudgetMode.USER_CREDENTIALS_BYPASS.value!r} "
-            f"reason=user_credentials setting_alias={user_credentials.alias!r}"
+    bypass = await _user_credentials_stream(body_bytes, user, request_info, user_credentials)
+    if bypass is not None:
+        return bypass
+
+    # Read once per request: on a database failure the lookup is not cached, and each step would wait for it again.
+    user_budget_ids = await budget_service.get_all_category_budget_ids_for_request(user.id)
+    decision = await _apply_budget_attribution(user, request_info, user_budget_ids)
+    # When attribution chose the personal budget there is no project budget to resolve: request_info[PROJECT] then
+    # names the personal project only for analytics, and must never be probed or provisioned as a project budget.
+    steps = _runtime_steps(decision)
+    for step in steps or [None]:
+        resolved = await _resolve_attribution_step(user, request_info, step, user_budget_ids)
+        availability, category, username, tracking_budget_id, llm_model, project_name, project_runtime = resolved
+        if project_runtime is not None:
+            _record_paying_step(user, request_info, decision, paying_step=step)
+            request_info[SPEND_ATTRIBUTION_PROJECT] = project_name
+            request_info[SPEND_SCOPE] = (
+                SPEND_SCOPE_PREMIUM if category == BudgetCategory.PREMIUM_MODELS else SPEND_SCOPE_PROJECT
+            )
+            return await _create_project_runtime_body_stream(
+                body_bytes=body_bytes,
+                user=user,
+                request_info=request_info,
+                category=category,
+                llm_model=llm_model,
+                project_name=project_name,
+                project_runtime=project_runtime,
+            )
+
+    if charges_budget:
+        await _guard_personal_charge_for_cli(
+            user=user, request_info=request_info, decision=decision, user_budget_ids=user_budget_ids
         )
-        # **Enforcement is bypassed; attribution is not.** The row still names who made the call, so
-        # `attr_user_id` is populated rather than left NULL forever - a NULL there makes the
-        # project-member holder blind to this traffic and leaves the rest depending on the alias set.
-        # Classified by traffic kind, since no budget is selected on this path to agree with.
-        request_info[SPEND_ATTRIBUTION_CATEGORY] = _classify_proxy_traffic(user, request_info).value
-        request_info[SPEND_ATTRIBUTION_PROJECT] = request_info.get(PROJECT) or None
-        return await _resolve_bypass_mode_stream(body_bytes)
-
-    if user_credentials is not None:
-        logger.info(
-            f"budget_event=runtime_mode_selected component=proxy_router user_id={user.id!r} "
-            f"username={user.username!r} project_name={request_info.get(PROJECT)!r} "
-            f"mode=budget_resolution alias={user_credentials.alias!r} "
-            f"reason=non_personal_credentials_bypass_skipped"
-        )
-
-    availability = await _resolve_budget_availability(user, request_info)
-    category, username, tracking_budget_id, llm_model = _resolve_tracking_identity(
-        user=user,
-        request_info=request_info,
-        availability=availability,
-    )
-    # Carried to the header builder on `request_info` so the attribution header names the category this
-    # routing chose rather than deriving it a second time - a second derivation is a second answer the
-    # first time either branch changes. Recorded before the project-budget branch returns: a project's
-    # call left without it would carry no identity at all, and its row would depend on the customer key
-    # being parseable to be attributed.
-    request_info[SPEND_ATTRIBUTION_CATEGORY] = category.value
-
-    project_runtime = await _resolve_project_budget_runtime(
-        user=user,
-        category=category,
-        request_info=request_info,
-    )
-    project_name = request_info.get(PROJECT) or None
-    if project_runtime is not None:
-        request_info[SPEND_ATTRIBUTION_PROJECT] = project_name
-        return await _create_project_runtime_body_stream(
-            body_bytes=body_bytes,
-            user=user,
-            request_info=request_info,
-            category=category,
-            llm_model=llm_model,
-            project_name=project_name,
-            project_runtime=project_runtime,
-        )
-
-    # No project runtime was selected for the actual category. An allocation in some
-    # other category does not make this request project-funded, so the row names no project.
-    request_info[SPEND_ATTRIBUTION_PROJECT] = None
+    if steps:
+        _record_personal_fallback_origin(request_info, decision)
+    # The person's own customer pays; the row names the project only as where the call was made.
+    request_info[SPEND_ATTRIBUTION_PROJECT] = decision.named_project
+    request_info[SPEND_SCOPE] = _personal_spend_scope(category, username)
     _flag_personal_budget_fallback(user, request_info, availability, project_budget_used=False)
     return await _create_global_budget_body_stream(
         body_bytes=body_bytes,
@@ -1086,7 +1489,7 @@ async def _create_global_budget_body_stream(
         f"budget_id={budget_id!r} model={llm_model!r}"
     )
 
-    customer = check_user_budget(username=username, budget_id=budget_id, user_id=user.id)
+    customer = await asyncio.to_thread(check_user_budget, username=username, budget_id=budget_id, user_id=user.id)
     await budget_service.track_proxy_budget_assignment_for_request(
         user_id=user.id,
         category=category,
@@ -1174,18 +1577,30 @@ def _prepare_proxy_headers(
     request_info: dict | None = None,
     user_credentials: ResolvedLiteLLMUserCredentials | None = None,
     user: User | None = None,
+    strip_headers: frozenset[str] = frozenset(),
+    strip_prefixes: tuple[str, ...] = (),
+    extra_headers: Mapping[str, str] | None = None,
 ) -> dict | Response:
     """
     Prepare headers for proxying (uses codemie services).
 
     Args:
         request: FastAPI request
+        strip_headers: Further lowercase header names the caller's route never forwards
+        strip_prefixes: Lowercase header-name prefixes the caller's route never forwards
+        extra_headers: Headers the caller's route sets downstream, after stripping and context headers
 
     Returns:
         dict | Response: Headers or error response
     """
     # Extract and filter hop-by-hop headers
-    headers = {k: v for k, v in request.headers.items() if k.lower() not in PROXY_HOP_BY_HOP_HEADERS}
+    headers = {
+        k: v
+        for k, v in request.headers.items()
+        if k.lower() not in PROXY_HOP_BY_HOP_HEADERS
+        and k.lower() not in strip_headers
+        and not k.lower().startswith(strip_prefixes)
+    }
 
     auth_error = _apply_proxy_auth_header(headers, request_info, user_credentials)
     if auth_error is not None:
@@ -1193,45 +1608,12 @@ def _prepare_proxy_headers(
     _apply_budget_provider_headers(headers, request_info)
     _apply_context_headers(headers)
     _apply_spend_logs_metadata_header(headers, request_info, user)
+    if extra_headers:
+        replaced = {name.lower() for name in extra_headers}
+        headers = {k: v for k, v in headers.items() if k.lower() not in replaced}
+        headers.update(extra_headers)
 
     return headers
-
-
-@lru_cache(maxsize=128)
-def _get_integration_api_key(integration_id: str) -> str:
-    """
-    Get decrypted API key from integration (uses codemie SettingsService).
-
-    Args:
-        integration_id: Integration ID
-
-    Returns:
-        str: Decrypted API key
-
-    Raises:
-        HTTPException: If integration not found
-    """
-    # Lazy import to avoid dependency issues
-    from codemie.rest_api.models.settings import CredentialTypes, LiteLLMCredentials
-    from codemie.service.settings.settings import SettingsService
-
-    try:
-        credentials = SettingsService.get_credentials(
-            credential_type=CredentialTypes.LITE_LLM,
-            integration_id=integration_id,
-            required_fields=SettingsService.LITELLM_FIELDS,
-            credential_class=LiteLLMCredentials,
-        )
-
-        if not credentials:
-            raise HTTPException(status_code=404, detail=f"LLM Proxy integration '{integration_id}' not found")
-
-        return credentials.api_key
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to retrieve API key for '{integration_id}': {str(e)}")
 
 
 async def _parse_usage_with_cost(
@@ -1457,9 +1839,10 @@ def _apply_proxy_counterfactual_costs(proxy_routing: RoutingInfo, usage_data: di
     Original cost includes both the routed model call and the classifier call.
 
     An unsettled call cost is priced locally for these figures only: the ledger settles the call's
-    own spend later, but this routing event is emitted now and Elasticsearch has no later pass, so
-    leaving the actual blank would drop the original cost, the estimated max and the savings from every
-    routed call. A response that carried no usage at all prices nothing and stamps nothing.
+    own spend later, but this routing event is emitted now and the spend backfill
+    (`service/spend_backfill`) corrects its money fields from the ledger only later, so until then the
+    event needs a priced actual cost to show an original cost, an estimated max and savings for routed
+    calls. A response that carried no usage at all prices nothing and stamps nothing.
     """
     if not (proxy_routing.counterfactual_model and proxy_routing.routed_model):
         return proxy_routing
@@ -1480,7 +1863,7 @@ def _apply_proxy_counterfactual_costs(proxy_routing: RoutingInfo, usage_data: di
         if cache_hit:
             proxy_routing = proxy_routing.model_copy(update={"classifier_cost_usd": 0.0})
             estimated_max_usd = 0.0
-        elif proxy_routing.tier == "complex":
+        elif is_top_tier(proxy_routing.tier):
             # Already at top tier; use actual spend, not re-pricing, to avoid
             # catalog-vs-proxy rounding showing up as fake savings.
             estimated_max_usd = money_spent
@@ -1494,7 +1877,9 @@ def _apply_proxy_counterfactual_costs(proxy_routing: RoutingInfo, usage_data: di
                 cached_tokens=usage_data["cached_tokens"],
                 cache_creation_tokens=usage_data.get("cache_creation_tokens", 0),
             )
-        actual_cost_usd = (0.0 if cache_hit else money_spent) + (proxy_routing.classifier_cost_usd or 0.0)
+        actual_cost_usd = compute_original_cost(
+            0.0 if cache_hit else money_spent, proxy_routing.classifier_cost_usd or 0.0
+        )
         return with_counterfactual_costs(
             proxy_routing,
             actual_cost_usd=actual_cost_usd,
@@ -1523,9 +1908,12 @@ def _queue_routing_metric(
         routing=proxy_routing,
         conversation_id=session_id,
         assistant_id=request_info.get("assistant_id"),
-        project=request_info.get("project", ""),
+        project=LLMProxyMonitoringService.reported_project(request_info, user) or "",
         request_id=request_id,
         endpoint=endpoint,
+        llm_run_id=request_info.get(MetricsAttributes.RUN_ID),
+        budget_fallback_from=request_info.get(MetricsAttributes.BUDGET_FALLBACK_FROM),
+        budget_fallback_kind=request_info.get(MetricsAttributes.BUDGET_FALLBACK_KIND),
     )
 
 
@@ -1602,7 +1990,7 @@ async def _finalize_stream_usage_tracking(
     )
 
 
-async def _streaming_response_with_usage_tracking(
+async def _streaming_response_with_usage_tracking(  # noqa: PLR0913  # collaborators injected explicitly
     downstream_response: httpx.Response,
     user: "User",
     endpoint: str,
@@ -1753,6 +2141,25 @@ async def _passthrough_stream(downstream_response: httpx.Response, request_info:
             )
 
 
+def _budget_exceeded_error(body: bytes) -> dict[str, Any] | None:
+    """Return the ``error`` object of a LiteLLM ``budget_exceeded`` body, or ``None`` for anything else."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    error = data.get("error")
+    if not isinstance(error, dict) or error.get("type") != "budget_exceeded":
+        return None
+    return error
+
+
+def is_budget_exceeded(body: bytes) -> bool:
+    """True when *body* is a LiteLLM budget refusal (JSON ``error.type == "budget_exceeded"``). Never raises."""
+    return _budget_exceeded_error(body) is not None
+
+
 def _build_premium_budget_error_body(body_bytes: bytes) -> bytes | None:
     """Check whether *body_bytes* is a LiteLLM budget-exceeded error for a premium user.
 
@@ -1770,16 +2177,8 @@ def _build_premium_budget_error_body(body_bytes: bytes) -> bytes | None:
     if not budget_name:
         return None
 
-    try:
-        error_data = json.loads(body_bytes)
-    except ValueError:
-        return None
-
-    error = error_data.get("error", {})
-    if not isinstance(error, dict):
-        return None
-
-    if error.get("type") != "budget_exceeded":
+    error = _budget_exceeded_error(body_bytes)
+    if error is None:
         return None
 
     # The end_user injected into LiteLLM for premium models is "{username}_{budget_name}".
@@ -1997,12 +2396,46 @@ async def _build_proxy_response(
     )
 
 
-async def _proxy_to_llm_proxy(
+def _downstream_url(request_info: dict, endpoint: str) -> httpx.URL:
+    """The upstream URL: under the budget provider's base URL when one was selected, else the client's own base."""
+    provider_base_url = request_info.get("budget_provider_base_url")
+    if provider_base_url:
+        return httpx.URL(f"{str(provider_base_url).rstrip('/')}/{endpoint.lstrip('/')}")
+    return httpx.URL(path=endpoint)
+
+
+def _check_proxy_request_allowed(
     request: Request,
     user: User,
+    request_info: dict,
+    integration_credentials: ResolvedLiteLLMUserCredentials | None,
+    endpoint: str,
+) -> ResolvedLiteLLMUserCredentials | None:
+    """Pre-send checks in order: LiteLLM enabled (else 400), user credentials resolved, then the form-body rule."""
+    if not is_litellm_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail=f"LLM Proxy endpoint {endpoint} not available. LLM_PROXY_ENABLED={config.LLM_PROXY_ENABLED}",
+        )
+
+    user_credentials = integration_credentials or resolve_litellm_user_credentials(
+        user_id=user.id,
+        username=user.username,
+        project_name=request_info.get(PROJECT),
+        llm_model=request_info.get(LLM_MODEL),
+    )
+    _reject_form_body_for_own_key(request.headers, user, user_credentials)
+    return user_credentials
+
+
+async def _proxy_to_llm_proxy(  # noqa: PLR0913  # collaborators injected explicitly
+    request: Request,
+    caller: ProxyCaller | None = None,
+    *,
     endpoint: str,
     background_tasks: BackgroundTasks,
     path_params: dict | None = None,
+    user: User | None = None,
 ):
     """
     Main proxy orchestrator (thin coordination layer).
@@ -2011,27 +2444,25 @@ async def _proxy_to_llm_proxy(
 
     Args:
         request: FastAPI request
-        user: Authenticated user
+        caller: The route's resolved caller (user, request info, headers to strip)
         endpoint: Target endpoint path
         background_tasks: FastAPI background tasks
         path_params: URL path parameters extracted by FastAPI (e.g. {"model_name": "gemini-3-flash"})
+        user: Shortcut for the user routes: without `caller`, the user caller is resolved from it
 
     Returns:
         StreamingResponse: Proxied response
     """
     start_time = datetime.now()
 
-    # Check CLI version
-    _check_cli_version(request)
-
-    # Validate project header (rejects requests without valid project, exempts background consumers)
-    _validate_project_header(request.headers, user)
-
-    # Extract request info (uses codemie constants)
-    request_info = _extract_request_info(request.headers, user)
-    await _authorize_project_header(request.headers, request_info, user)
+    if caller is None:
+        caller = await user_proxy_caller(request, user)
+    user = caller.user
+    request_info = caller.request_info
+    integration_credentials = await _resolve_integration_credentials(request_info, user)
 
     body_bytes, request_body = await _read_request_body(request)
+    body_bytes, request_body = _strip_body_fields(body_bytes, request_body, caller.strip_body_fields)
     request_info[LLM_MODEL] = _extract_model(request_body, request_info, path_params) or UNKNOWN
 
     # Router-based model routing: score conversation history and pick model tier.
@@ -2040,20 +2471,7 @@ async def _proxy_to_llm_proxy(
     if router_session.decision is not None:
         request_info[LLM_MODEL] = router_session.decision.model
 
-    # Check if proxy enabled
-    if not is_litellm_enabled():
-        raise HTTPException(
-            status_code=400,
-            detail=f"LLM Proxy endpoint {endpoint} not available. LLM_PROXY_ENABLED={config.LLM_PROXY_ENABLED}",
-        )
-
-    user_credentials = resolve_litellm_user_credentials(
-        user_id=user.id,
-        username=user.username,
-        project_name=request_info.get(PROJECT),
-        llm_model=request_info.get(LLM_MODEL),
-        integration_id=request_info.get(INTEGRATION),
-    )
+    user_credentials = _check_proxy_request_allowed(request, user, request_info, integration_credentials, endpoint)
 
     # Create body stream
     body_stream = await _resolve_budget_attribution_stream(
@@ -2061,6 +2479,7 @@ async def _proxy_to_llm_proxy(
         user=user,
         request_info=request_info,
         user_credentials=user_credentials,
+        charges_budget=_charges_budget(endpoint),
     )
 
     # Extract IDs for logging
@@ -2074,16 +2493,20 @@ async def _proxy_to_llm_proxy(
     )
 
     # Prepare headers (uses codemie services)
-    headers = _prepare_proxy_headers(request, request_info, user_credentials=user_credentials, user=user)
+    headers = _prepare_proxy_headers(
+        request,
+        request_info,
+        user_credentials=user_credentials,
+        user=user,
+        strip_headers=caller.strip_headers,
+        strip_prefixes=caller.strip_prefixes,
+        extra_headers=caller.extra_headers,
+    )
     if isinstance(headers, Response):
         return headers
 
     # Proxy request
-    provider_base_url = request_info.get("budget_provider_base_url")
-    if provider_base_url:
-        url = httpx.URL(f"{str(provider_base_url).rstrip('/')}/{endpoint.lstrip('/')}")
-    else:
-        url = httpx.URL(path=endpoint)
+    url = _downstream_url(request_info, endpoint)
 
     downstream_result = await _send_downstream_request(
         request=request,
@@ -2103,6 +2526,10 @@ async def _proxy_to_llm_proxy(
         return downstream_result
     downstream_response = downstream_result
     response_status = downstream_response.status_code
+    if caller.refuse_redirects and HTTPStatus.MULTIPLE_CHOICES <= response_status < HTTPStatus.BAD_REQUEST:
+        await downstream_response.aclose()
+        logger.warning(f"LLM proxy upstream redirect refused: status={response_status}, endpoint={endpoint}")
+        return JSONResponse({"detail": UPSTREAM_REDIRECT_REFUSED}, status_code=HTTPStatus.BAD_GATEWAY)
 
     # Strip hop-by-hop headers and LiteLLM internal headers before forwarding the upstream response.
     # Starlette's StreamingResponse manages its own transfer framing, so
@@ -2125,7 +2552,7 @@ async def _proxy_to_llm_proxy(
     # above by _should_forward_response_header).
     response_headers.update(_routing_info_to_headers(router_session.routing_info(downstream_response.headers)))
 
-    return await _build_proxy_response(
+    response = await _build_proxy_response(
         downstream_response=downstream_response,
         response_headers=response_headers,
         response_status=response_status,
@@ -2138,9 +2565,24 @@ async def _proxy_to_llm_proxy(
         session_id=session_id,
         request_id=request_id,
     )
+    # Streams are never inspected; a read error body is small and already in memory.
+    if (
+        caller.on_error_response is not None
+        and not isinstance(response, StreamingResponse)
+        and response.status_code >= HTTPStatus.BAD_REQUEST
+    ):
+        await caller.on_error_response(response.status_code, response.body, request_info)
+    if (
+        caller.no_retry_on_budget
+        and not isinstance(response, StreamingResponse)
+        and response.status_code >= HTTPStatus.BAD_REQUEST
+        and is_budget_exceeded(response.body)
+    ):
+        response.headers["x-should-retry"] = "false"
+    return response
 
 
-def _create_proxy_endpoint(endpoint: str):
+def _create_proxy_endpoint(endpoint: str, caller_dependency: Callable[..., Any] = user_proxy_caller):
     """
     Factory to create proxy endpoint handler with dynamic path parameters.
 
@@ -2153,6 +2595,7 @@ def _create_proxy_endpoint(endpoint: str):
 
     Args:
         endpoint: Endpoint path from server config (may contain path parameters like {model_name})
+        caller_dependency: FastAPI dependency returning the route's ProxyCaller
 
     Returns:
         Async function that handles the proxy request with proper FastAPI signature
@@ -2167,10 +2610,10 @@ def _create_proxy_endpoint(endpoint: str):
         async def proxy_handler(
             request: Request,
             background_tasks: BackgroundTasks,
-            user: User = Depends(authenticate),
+            caller: ProxyCaller = Depends(caller_dependency),  # noqa: B008  # FastAPI dependency injection
         ):
             return await _proxy_to_llm_proxy(
-                request=request, user=user, endpoint=endpoint, background_tasks=background_tasks
+                request=request, caller=caller, endpoint=endpoint, background_tasks=background_tasks
             )
 
         return proxy_handler
@@ -2192,7 +2635,7 @@ async def proxy_handler(
     request: Request,
     background_tasks: BackgroundTasks,
     {param_annotations},
-    user: User = Depends(authenticate)
+    caller: ProxyCaller = Depends(caller_dependency)
 ):
     forward_path = endpoint_template
     param_values = {{{', '.join([f"'{p}': {p}" for p in path_params])}}}
@@ -2200,7 +2643,7 @@ async def proxy_handler(
         forward_path = forward_path.replace(f"{{{{{{param_name}}}}}}", param_value)
 
     return await _proxy_to_llm_proxy(
-        request=request, user=user, endpoint=forward_path,
+        request=request, caller=caller, endpoint=forward_path,
         background_tasks=background_tasks, path_params=param_values,
     )
 """
@@ -2208,15 +2651,48 @@ async def proxy_handler(
     namespace = {
         'Request': Request,
         'BackgroundTasks': BackgroundTasks,
-        'User': User,
+        'ProxyCaller': ProxyCaller,
         'Depends': Depends,
-        'authenticate': authenticate,
+        'caller_dependency': caller_dependency,
         '_proxy_to_llm_proxy': _proxy_to_llm_proxy,
         'endpoint_template': endpoint,
     }
 
     exec(func_code, namespace)
     return namespace['proxy_handler']
+
+
+def add_proxy_routes(router: APIRouter, caller_dependency: Callable[..., Any]) -> None:
+    """Add every configured LiteLLM proxy endpoint to `router`, each resolving its caller with `caller_dependency`.
+
+    The dependency returns a ProxyCaller; it alone decides the user and attribution of the call. A failing
+    endpoint config is logged and skipped so the others still register.
+    """
+    for endpoint_config in config.LITE_LLM_PROXY_ENDPOINTS:
+        try:
+            if isinstance(endpoint_config, dict):
+                endpoint_path = endpoint_config.get("path")
+                http_methods = endpoint_config.get("methods", ["POST"])
+                if not endpoint_path:
+                    logger.error(f"Endpoint config missing 'path': {endpoint_config}")
+                    continue
+            else:
+                logger.error(f"Invalid endpoint config: {endpoint_config}")
+                continue
+
+            safe_name = endpoint_path.replace('/', '_').replace('{', '').replace('}', '').replace(':', '_')
+
+            router.add_api_route(
+                path=endpoint_path,
+                endpoint=_create_proxy_endpoint(endpoint=endpoint_path, caller_dependency=caller_dependency),
+                methods=http_methods,
+                name=f"llm_proxy{safe_name}",
+            )
+
+            logger.debug(f"Registered LLM proxy endpoint: {', '.join(http_methods)} {endpoint_path}")
+
+        except Exception as e:
+            logger.error(f"Failed to register endpoint '{endpoint_config}': {e}")
 
 
 def register_proxy_endpoints():
@@ -2234,30 +2710,4 @@ def register_proxy_endpoints():
         return
 
     logger.info("Registering LiteLLM proxy endpoints")
-
-    # Register all proxy endpoints from configuration
-    for endpoint_config in config.LITE_LLM_PROXY_ENDPOINTS:
-        try:
-            if isinstance(endpoint_config, dict):
-                endpoint_path = endpoint_config.get("path")
-                http_methods = endpoint_config.get("methods", ["POST"])
-                if not endpoint_path:
-                    logger.error(f"Endpoint config missing 'path': {endpoint_config}")
-                    continue
-            else:
-                logger.error(f"Invalid endpoint config: {endpoint_config}")
-                continue
-
-            safe_name = endpoint_path.replace('/', '_').replace('{', '').replace('}', '').replace(':', '_')
-
-            proxy_router.add_api_route(
-                path=endpoint_path,
-                endpoint=_create_proxy_endpoint(endpoint=endpoint_path),
-                methods=http_methods,
-                name=f"llm_proxy{safe_name}",
-            )
-
-            logger.debug(f"Registered LLM proxy endpoint: {', '.join(http_methods)} {endpoint_path}")
-
-        except Exception as e:
-            logger.error(f"Failed to register endpoint '{endpoint_config}': {e}")
+    add_proxy_routes(proxy_router, user_proxy_caller)

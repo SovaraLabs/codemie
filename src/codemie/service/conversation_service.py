@@ -18,9 +18,11 @@ import contextvars
 import copy
 import html
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, BinaryIO, List, Mapping, TYPE_CHECKING, Optional, NoReturn
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, BinaryIO, List, Mapping, TYPE_CHECKING, NoReturn
 
 from codemie_tools.base.utils import get_encoding
 from fastapi import BackgroundTasks, status
@@ -33,9 +35,17 @@ from codemie.chains.base import Thought
 from codemie.clients.postgres import get_session
 from codemie.configs import config, logger
 from codemie.core.ability import Ability, Action
+from codemie.core.constants import ChatRole
+from codemie.core.dependecies import get_current_project
 from codemie.core.event_loop import run_coroutine_blocking
 from codemie.core.exceptions import ExtendedHTTPException
-from codemie.core.models import AssistantChatRequest, UpdateConversationRequest, UpdateAiMessageRequest, TokensUsage
+from codemie.core.models import (
+    AssistantChatRequest,
+    UpdateConversationRequest,
+    UpdateAiMessageRequest,
+    TokensUsage,
+    VirtualIdeChatRequest,
+)
 from codemie.rest_api.utils.client_context import ClientSource
 from codemie.rest_api.models.base import ConversationStatus
 from codemie.rest_api.models.conversation import (
@@ -44,7 +54,9 @@ from codemie.rest_api.models.conversation import (
     ConversationMetrics,
     ConversationFinishResponse,
     ConversationFinishResult,
+    ConversationHistoryEntry,
     GeneratedMessage,
+    HistoryRef,
     UserMark,
     UpsertHistoryRequest,
     ConversationListItem,
@@ -64,15 +76,17 @@ from codemie.rest_api.security.user import User
 from codemie.service.agent_workspace_service import AgentWorkspaceService
 from codemie.service.assistant.assistant_repository import AssistantRepository, AssistantScope
 from codemie.service.chat_naming_service import ChatNamingService
-from codemie.service.conversation.history_materializer import materialize_workflow_conversation
-from codemie.service.llm_service.llm_service import LLMService
+from codemie.service.conversation.history_materializer import materialize
+from codemie.service.conversation.history_write_guard import update_unless_fenced
+from codemie.service.llm_service.llm_service import LLMService, llm_service
 from codemie.service.monitoring.conversation_monitoring_service import ConversationMonitoringService
+from codemie.service.monitoring.headroom_monitoring_service import HeadroomMonitoringService
 from codemie.service.monitoring.routing_monitoring_service import RoutingMonitoringService
 from codemie.service.spend.coverage import SpendDimension, SpendResult, TimeRange
 from codemie.service.spend.hydration import Hydrated, hydrate_request_cost
-from codemie.service.spend.ledger import ComposedScope, DimensionScope, UserTerm
+from codemie.service.spend.ledger import ComposedScope, DimensionScope, LedgerUsage, UsageSoFar, UsageState, UserTerm
 from codemie.service.spend.rendering import RenderedSpend, render_composed_spend, render_spend, spend_fields
-from codemie.service.spend.spend_service import spend_service
+from codemie.service.spend.spend_service import MarkRead, spend_service
 
 if TYPE_CHECKING:
     from codemie.service.stt_service import SttResult
@@ -80,6 +94,68 @@ if TYPE_CHECKING:
     from codemie.service.request_summary_manager import LLMRun
 else:
     Assistant = Any
+
+
+def _tombstone(conversation: Conversation, removed: list[GeneratedMessage]) -> None:
+    """Add the references of the removed reference entries to `history_tombstones` (once each).
+
+    Committed in one UPDATE before the history without them is saved (`update()` leaves the column out), so a writer
+    of the kind sees the tombstone before the entry is gone and a save from an older read never drops it.
+    """
+    refs = [message.history_ref.model_dump() for message in removed if message.history_ref is not None]
+    if not refs:
+        return
+    tombstones = Conversation.add_history_tombstones(conversation.id, refs)
+    if tombstones is not None:
+        conversation.history_tombstones = tombstones
+
+
+def with_entry_keys(history: Sequence[GeneratedMessage]) -> list[ConversationHistoryEntry]:
+    """``history`` (a page or the whole) as response entries, each with the key its live frames carry in
+    ``history_ref`` (contract 7.2), so a client matches frames to an entry by one rule for every kind.
+
+    - A reference entry (a CodeMinion's): its stored ``history_ref``.
+    - An assistant exchange: ``assistant_ref`` of its answer's ``history_key``, else its ``request_id``, the key the
+      turn's frames carry, on the answer and on its question. A resumed turn saves under its own request id and keeps
+      the paused entry's key in ``history_key``, so the entry keeps one key across the resume. The n-th question at
+      a ``history_index`` pairs with the n-th answer there (variants in order; a reversed page reverses both). An
+      answer saved without a request id (before it was recorded, or imported) has no key: no turn that streams frames
+      saves one, since every request has an id. A question whose answer is not on this page has no key.
+    """
+    answers = _answer_keys(history)
+    questions: dict[int | None, int] = {}
+    answered: dict[int | None, int] = {}
+    entries: list[ConversationHistoryEntry] = []
+    for message in history:
+        if message.history_ref is not None:
+            key = message.history_ref
+        else:
+            seen = questions if message.role == ChatRole.USER else answered
+            key = _nth_key(answers.get(message.history_index, []), seen, message.history_index)
+        entries.append(ConversationHistoryEntry.of(message, key))
+    return entries
+
+
+def _answer_keys(history: Sequence[GeneratedMessage]) -> dict[int | None, list[HistoryRef | None]]:
+    """The key of each assistant answer without a stored reference, in order, per ``history_index``."""
+    from codemie.service.conversation.feed_sources import assistant_ref  # noqa: PLC0415 - avoids an import cycle
+
+    answers: dict[int | None, list[HistoryRef | None]] = {}
+    for message in history:
+        if message.history_ref is None and message.role == ChatRole.ASSISTANT:
+            ref = message.history_key or message.request_id
+            key = HistoryRef(**assistant_ref(ref, "")) if ref else None
+            answers.setdefault(message.history_index, []).append(key)
+    return answers
+
+
+def _nth_key(
+    keys: list[HistoryRef | None], seen: dict[int | None, int], history_index: int | None
+) -> HistoryRef | None:
+    """The next unused key at ``history_index`` (counted in ``seen``), None when the answers ran out."""
+    nth = seen.get(history_index, 0)
+    seen[history_index] = nth + 1
+    return keys[nth] if nth < len(keys) else None
 
 
 def _guard_finished(conversation: Conversation) -> None:
@@ -122,8 +198,8 @@ _CLIENT_TYPE_TO_IMPORT_SOURCE: dict[str, str] = {
 async def _composed_per_dimension_value(
     dimension: SpendDimension,
     values: List[str],
-    user_term: Optional[UserTerm],
-    project: Optional[str],
+    user_term: UserTerm | None,
+    project: str | None,
     project_owners: tuple[str, ...],
     period: TimeRange,
 ) -> dict[str, SpendResult]:
@@ -146,9 +222,9 @@ def _spend_per_dimension_value(
     dimension: SpendDimension,
     values: List[str],
     *,
-    user_term: Optional[UserTerm],
-    project: Optional[str],
-    period: Optional[TimeRange],
+    user_term: UserTerm | None,
+    project: str | None,
+    period: TimeRange | None,
     project_owners: tuple[str, ...] = (),
 ) -> List[RenderedSpend]:
     """Each value's own figure, read with the report's **whole** scope carried on every one of them.
@@ -183,7 +259,7 @@ def _spend_per_dimension_value(
     return [render_composed_spend(results.get(value)) for value in values]
 
 
-def _average_cost(figure: Optional[float], item_count: int) -> Optional[float]:
+def _average_cost(figure: float | None, item_count: int) -> float | None:
     """The per-item cost, or **nothing at all** where no such cost exists.
 
     Two absences used to arrive as `0.0`, and on a report a zero is a claim: *this dimension costs
@@ -208,15 +284,15 @@ class SpendingGroupBreakdown(BaseModel):
     dimension_type: str  # "assistant" or "workflow"
     dimension_id: str
     dimension_name: str
-    money_spent: Optional[float] = None
+    money_spent: float | None = None
     input_tokens: int
     output_tokens: int
-    conversation_count: Optional[int] = None  # For assistants
-    workflow_execution_count: Optional[int] = None  # For workflows
-    average_cost_per_item: Optional[float] = None
+    conversation_count: int | None = None  # For assistants
+    workflow_execution_count: int | None = None  # For workflows
+    average_cost_per_item: float | None = None
     spend_unavailable: bool = False
     spend_partial: bool = False
-    spend_missing_amount: Optional[float] = None
+    spend_missing_amount: float | None = None
 
 
 class SpendingAnalyticsResult(BaseModel):
@@ -262,14 +338,16 @@ class UpsertChatHistoryParams:
     user: User
     assistant_response: str = ""
     time_elapsed: float = 0.0
-    tokens_usage: Optional[TokensUsage] = None
+    tokens_usage: TokensUsage | None = None
     thoughts: List[Thought] = field(default_factory=list)
     status: ConversationStatus = ConversationStatus.SUCCESS
     user_message_received_at: datetime | None = None
     a2ui_envelopes: list[dict] | None = None
-    request_id: Optional[str] = None
+    request_id: str | None = None
+    #: The GET key of the entry when it is not `request_id` (a resumed turn's paused entry); see `GeneratedMessage`.
+    history_key: str | None = None
     background_tasks: BackgroundTasks | None = None
-    llm_runs: Optional[List["LLMRun"]] = None
+    llm_runs: List["LLMRun"] | None = None
     in_progress: bool = False
     client_source: ClientSource | None = None
     # The model the agent runs on (agent.llm_model); falls back to the request pick, then the assistant's own model.
@@ -281,6 +359,49 @@ class UpsertChatHistoryParams:
             self.tokens_usage = TokensUsage(input_tokens=0, output_tokens=0, money_spent=0.0)
         if self.thoughts is None:
             self.thoughts = []
+
+
+def _summed_ledger_usage(usages: Sequence[LedgerUsage]) -> LedgerUsage:
+    """Token sums across ledger usages; a cache figure stays None only when every usage left it None."""
+
+    def cache(values: list[int | None]) -> int | None:
+        known = [value for value in values if value is not None]
+        return sum(known) if known else None
+
+    return LedgerUsage(
+        input_tokens=sum(usage.input_tokens for usage in usages),
+        output_tokens=sum(usage.output_tokens for usage in usages),
+        cache_read_input_tokens=cache([usage.cache_read_input_tokens for usage in usages]),
+        cache_creation_input_tokens=cache([usage.cache_creation_input_tokens for usage in usages]),
+    )
+
+
+def _summed_turns(parts: Sequence[Hydrated], money_spent: float | None) -> Hydrated:
+    """One entry's money from the hydrations of its turn ids, each counted once: settled (the sum) when every id
+    settled, unchanged while one is still pending, else presented unavailable with the settled part."""
+    if all(part.settled_now for part in parts):
+        usages = [part.usage for part in parts]
+        usage = _summed_ledger_usage(usages) if all(u is not None for u in usages) else None
+        return Hydrated.settled(sum((Decimal(str(part.money_spent)) for part in parts), Decimal(0)), usage)
+    if any(part.pending for part in parts):
+        return Hydrated.unchanged(money_spent, pending=True, unavailable=False)
+    return Hydrated.presented_unavailable(sum(part.money_spent or 0.0 for part in parts if part.settled_now))
+
+
+def _summed_usage_so_far(answers: Sequence[UsageSoFar | None]) -> UsageSoFar | None:
+    """One entry's provisional usage from the answers for its request ids: unavailable when one is, the rows summed
+    otherwise, None when no id has rows."""
+    if any(answer is not None and answer.state is UsageState.UNAVAILABLE for answer in answers):
+        return UsageSoFar.unavailable()
+    rows = [answer for answer in answers if answer is not None and answer.state is UsageState.ROWS]
+    if not rows:
+        return None
+    if len(rows) == 1:
+        return rows[0]
+    return UsageSoFar.rows(
+        sum((answer.figure for answer in rows), Decimal(0)),
+        _summed_ledger_usage([answer.usage for answer in rows]),
+    )
 
 
 class ConversationService:
@@ -351,12 +472,19 @@ class ConversationService:
     def _resolve_history_index(request: AssistantChatRequest, conversation: Conversation) -> int:
         if request.history_index is not None:
             return request.history_index
+        return Conversation.next_history_index(conversation.history)
 
-        max_index = -1
-        for message in conversation.history:
-            if message.history_index is not None and message.history_index > max_index:
-                max_index = message.history_index
-        return max_index + 1
+    @staticmethod
+    def _apply_virtual_ide_model_retention(
+        request: AssistantChatRequest, conversation: Conversation, llm_model: str | None
+    ) -> None:
+        """Retain the resolved model selection on the conversation for CLI/IDE turns."""
+        if not isinstance(request, VirtualIdeChatRequest):
+            return
+        conversation.llm_model = llm_model or conversation.llm_model
+        if conversation.llm_model:
+            conversation.legacy_ide_model_selection_pending = False
+        conversation.image_generation_model = request.image_generation_model or conversation.image_generation_model
 
     @staticmethod
     def _schedule_naming_background_task(
@@ -392,8 +520,8 @@ class ConversationService:
         assistant: Assistant,
         conversation,
         tokens_usage: TokensUsage,
-        llm_runs: Optional[List["LLMRun"]],
-        request_id: Optional[str],
+        llm_runs: List["LLMRun"] | None,
+        request_id: str | None,
     ) -> None:
         """Emit one routing metric per LLM run, or a single collapsed one as a fallback.
 
@@ -412,7 +540,7 @@ class ConversationService:
                     routing=run.routing,
                     conversation_id=conversation.conversation_id,
                     assistant_id=str(assistant.id),
-                    project=str(assistant.project or ""),
+                    project=get_current_project(fallback=assistant.project),
                     request_id=request_id,
                     llm_run_id=run.run_id,
                 )
@@ -424,13 +552,33 @@ class ConversationService:
                 routing=tokens_usage.routing,
                 conversation_id=conversation.conversation_id,
                 assistant_id=str(assistant.id),
-                project=str(assistant.project or ""),
+                project=get_current_project(fallback=assistant.project),
                 request_id=request_id,
             )
 
+    @classmethod
+    def _emit_headroom_metric(
+        cls,
+        *,
+        user: User,
+        assistant: Assistant,
+        conversation: Conversation,
+        tokens_usage: TokensUsage,
+        request_id: str | None,
+    ) -> None:
+        """Emit the request-level Headroom saving once per completed turn (no-op without savings)."""
+        HeadroomMonitoringService.send_compaction_metric(
+            user=user,
+            savings=tokens_usage.headroom,
+            conversation_id=conversation.conversation_id,
+            assistant_id=str(assistant.id),
+            project=get_current_project(fallback=assistant.project),
+            request_id=request_id,
+        )
+
     @staticmethod
     def _resolve_upsert_params(
-        params: Optional[UpsertChatHistoryParams],
+        params: UpsertChatHistoryParams | None,
         kwargs: dict,
     ) -> UpsertChatHistoryParams:
         if params is None:
@@ -462,38 +610,19 @@ class ConversationService:
         status: ConversationStatus,
         schedule_naming: bool,
     ) -> None:
-        # Rejected requests also reach completion through error-history persistence.
-        # Their usage records must not expose attributes from an unreadable conversation.
-        run_attributes = params.attributes
-        if Ability(params.user).can(Action.READ, conversation):
-            run_attributes = conversation.attributes
-
-        ConversationMonitoringService.send_conversation_metric(
-            params.user,
-            params.assistant,
-            params.tokens_usage,
-            params.time_elapsed,
-            conversation.conversation_id,
-            llm_model,
-            status,
-            request_id=params.request_id,
-            client_source=params.client_source,
-            run_attributes=run_attributes,
-        )
-        cls._emit_routing_metrics(
+        cls.send_turn_end_metrics(
             user=params.user,
             assistant=params.assistant,
             conversation=conversation,
             tokens_usage=params.tokens_usage,
-            llm_runs=params.llm_runs,
+            time_elapsed=params.time_elapsed,
+            llm_model=llm_model,
+            status=status,
             request_id=params.request_id,
-        )
-        cls._upsert_conversation_metrics(
+            client_source=params.client_source,
+            attributes=params.attributes,
+            llm_runs=params.llm_runs,
             conversation_id=params.request.conversation_id,
-            user=params.user,
-            assistant_id=params.assistant.id,
-            conversation=conversation,
-            project=params.assistant.project,
         )
         if schedule_naming:
             cls._schedule_naming_background_task(
@@ -504,9 +633,100 @@ class ConversationService:
             )
 
     @classmethod
+    def send_turn_end_metrics(  # noqa: PLR0913 - keyword-only: what a completed turn reports
+        cls,
+        *,
+        user: User,
+        assistant: Assistant,
+        conversation: Conversation,
+        tokens_usage: TokensUsage,
+        time_elapsed: float | None,
+        llm_model: str,
+        status: ConversationStatus,
+        request_id: str | None,
+        client_source: Any = None,
+        attributes: Any = None,
+        llm_runs: Any = None,
+        conversation_id: str | None = None,
+    ) -> None:
+        """What a completed turn reports: the conversation, routing and Headroom metrics, then the upserted
+        `ConversationMetrics` row recomputed from `conversation` (`conversation_id` defaults to the conversation's).
+        A saved turn and a CodeMinion turn end both report through here."""
+        # Rejected requests also reach completion through error-history persistence.
+        # Their usage records must not expose attributes from an unreadable conversation.
+        run_attributes = attributes
+        if Ability(user).can(Action.READ, conversation):
+            run_attributes = conversation.attributes
+
+        ConversationMonitoringService.send_conversation_metric(
+            user,
+            assistant,
+            tokens_usage,
+            time_elapsed,
+            conversation.conversation_id,
+            llm_model,
+            status,
+            request_id=request_id,
+            client_source=client_source,
+            run_attributes=run_attributes,
+        )
+        cls._emit_routing_metrics(
+            user=user,
+            assistant=assistant,
+            conversation=conversation,
+            tokens_usage=tokens_usage,
+            llm_runs=llm_runs,
+            request_id=request_id,
+        )
+        cls._emit_headroom_metric(
+            user=user,
+            assistant=assistant,
+            conversation=conversation,
+            tokens_usage=tokens_usage,
+            request_id=request_id,
+        )
+        cls._upsert_conversation_metrics(
+            conversation_id=conversation_id or conversation.conversation_id,
+            user=user,
+            assistant_id=assistant.id,
+            conversation=conversation,
+            project=assistant.project,
+        )
+
+    @staticmethod
+    def turn_generated_file_names(
+        conversation_id: str | None,
+        user_id: str,
+        request_id: str | None,
+        workspace_service: AgentWorkspaceService | None = None,
+    ) -> list[str]:
+        """Files the turn's tools published into the workspace; a lookup failure must not lose the turn."""
+        if not (conversation_id and request_id):
+            return []
+        try:
+            workspace_service = workspace_service or AgentWorkspaceService()
+            return workspace_service.turn_artifact_tokens(conversation_id, user_id, request_id)
+        except Exception:
+            logger.exception(f"Could not list the files published in turn {request_id}")
+            return []
+
+    @staticmethod
+    def _latest_pair_is_empty_answer_failure(conversation: Conversation, history_index: int) -> bool:
+        """A retry at the index of an empty-answer failure replaces that pair instead of appending (EPMCDME-17344)."""
+        return history_index in conversation.empty_answer_failure_indexes()
+
+    @classmethod
+    def _turn_generated_file_names(
+        cls, workspace_service: AgentWorkspaceService, params: UpsertChatHistoryParams
+    ) -> list[str]:
+        return cls.turn_generated_file_names(
+            params.request.conversation_id, params.user.id, params.request_id, workspace_service
+        )
+
+    @classmethod
     def upsert_chat_history(
         cls,
-        params: Optional[UpsertChatHistoryParams] = None,
+        params: UpsertChatHistoryParams | None = None,
         **kwargs,
     ) -> None:
         """Upsert chat history for a completed or in-progress turn."""
@@ -527,11 +747,16 @@ class ConversationService:
         if params.attributes and (should_create_conversation or not conversation.history):
             conversation.attributes = params.attributes
 
+        cls._apply_virtual_ide_model_retention(request, conversation, llm_model)
+
         request.history_index = cls._resolve_history_index(request, conversation)
         history_index = request.history_index
 
-        replace_latest_variant = request.has_persisted_history_variant()
+        replace_latest_variant = request.has_persisted_history_variant() or cls._latest_pair_is_empty_answer_failure(
+            conversation, history_index
+        )
         status = cls._resolve_turn_status(conversation, params.status, in_progress)
+        workspace_service = AgentWorkspaceService()
 
         conversation.update_chat_history(
             ChatTurnData(
@@ -545,6 +770,8 @@ class ConversationService:
                 time_elapsed=params.time_elapsed,
                 input_tokens=params.tokens_usage.input_tokens,
                 output_tokens=params.tokens_usage.output_tokens,
+                cache_read_input_tokens=params.tokens_usage.cached_tokens,
+                cache_creation_input_tokens=params.tokens_usage.cache_creation_tokens,
                 money_spent=params.tokens_usage.money_spent,
                 # The same object already carries the qualification that
                 # `send_conversation_metric` below consults; the persisted turn must not be the
@@ -553,6 +780,7 @@ class ConversationService:
                 money_spent_pending=params.tokens_usage.money_spent_pending or in_progress,
                 money_spent_unavailable=params.tokens_usage.money_spent_unavailable,
                 request_id=params.request_id,
+                history_key=params.history_key,
                 user_message_received_at=params.user_message_received_at,
                 a2ui_envelopes=params.a2ui_envelopes,
                 # getattr: the request-side A2UI intake fields arrive with the
@@ -561,6 +789,8 @@ class ConversationService:
                 a2ui_data_model=getattr(request, "a2ui_data_model", None),
                 in_progress=in_progress,
                 status=status,
+                generated_file_names=cls._turn_generated_file_names(workspace_service, params),
+                headroom=params.tokens_usage.headroom,
             ),
             project=assistant.project,
             replace_latest_variant=replace_latest_variant,
@@ -569,10 +799,10 @@ class ConversationService:
 
         if should_create_conversation:
             conversation.save()
-        else:
-            conversation.update()
+        elif not update_unless_fenced(conversation, params.request_id, in_progress=in_progress):
+            return
 
-        AgentWorkspaceService().sync_uploaded_files(
+        workspace_service.sync_uploaded_files(
             conversation_id=request.conversation_id,
             file_urls=request.file_names or [],
             user=user,
@@ -590,14 +820,14 @@ class ConversationService:
         request.mark_history_variant_persisted()
 
     @classmethod
-    def resolve_chat_import_source(cls, client_type: Optional[str], cli_header: Optional[str]) -> Optional[str]:
+    def resolve_chat_import_source(cls, client_type: str | None, cli_header: str | None) -> str | None:
         if client_type:
             return _CLIENT_TYPE_TO_IMPORT_SOURCE.get(client_type) or ("claude_code" if cli_header else None)
         return "claude_code" if cli_header else None
 
     @classmethod
     def upsert_conversation_with_history(
-        cls, conversation_id: str, request: UpsertHistoryRequest, user: User, import_source: Optional[str] = None
+        cls, conversation_id: str, request: UpsertHistoryRequest, user: User, import_source: str | None = None
     ) -> dict[str, Any]:
         """
         Upsert conversation with history (idempotent operation).
@@ -767,7 +997,7 @@ class ConversationService:
 
     @classmethod
     def _create_conversation_with_history(
-        cls, conversation_id: str, user: User, request: UpsertHistoryRequest, import_source: Optional[str] = None
+        cls, conversation_id: str, user: User, request: UpsertHistoryRequest, import_source: str | None = None
     ) -> Conversation:
         """
         Create a new conversation with provided history.
@@ -842,21 +1072,61 @@ class ConversationService:
         if not metrics.money_spent_pending:
             return metrics
 
-        outcomes = [(message, await cls._hydrate_turn(message)) for message in cls._pending_turns(conversation)]
-        settled = cls._settle_turns(outcomes)
-        if settled:
-            cls._write_settled_turns(conversation.id, settled)
+        outcomes, not_final_ledger_turns = await cls._settle_from_ledger(conversation)
+        if any(hydrated.settled_now for _, hydrated in outcomes):
             metrics.calculate_metrics(conversation)
             metrics.save()
         cls._present_unavailable_turns(outcomes)
-        # Recomputed in memory only: the presented flags are for this response, not for the row.
+        if not_final_ledger_turns:
+            provisional = await spend_service.usage_so_far(
+                [request_id for message in not_final_ledger_turns for request_id in message.billed_request_ids()]
+            )
+            cls._present_provisional_turns(not_final_ledger_turns, provisional)
+        # Recomputed in memory only: the presented figures and flags are for this response, not for the row.
         metrics.calculate_metrics(conversation)
         return metrics
+
+    @classmethod
+    async def settle_pending_turns(cls, conversation: Conversation) -> None:
+        """Settle, in memory, the pending turns of `conversation` the ledger has final figures for; turns without a
+        history reference are also written back. Nothing is presented and no metrics row is touched: the caller
+        recomputes its row from `conversation` (the CodeMinion turn-end step, so the row keeps settled reference
+        turns settled)."""
+        await cls._settle_from_ledger(conversation)
+
+    @classmethod
+    async def _settle_from_ledger(
+        cls, conversation: Conversation
+    ) -> tuple[list[tuple[GeneratedMessage, Hydrated]], list[GeneratedMessage]]:
+        """Settle the pending turns the ledger can answer for: onto the messages, and into the stored history for
+        those without a `history_ref`. A reference entry persists reference fields only (its money comes from the
+        ledger on every read), so writing it would store nothing and a read would lock the row for no write.
+        Returns the hydration outcomes and the ledger turns not final yet."""
+        pending = cls._pending_turns(conversation)
+        ledger_turns = [message for message in pending if message.input_tokens is None]
+        final_ledger_turns: list[GeneratedMessage] = []
+        not_final_ledger_turns: list[GeneratedMessage] = []
+        if ledger_turns:
+            mark_read = await spend_service.copied_through()
+            now = datetime.now(UTC)
+            cls._warn_if_feed_row_stale(mark_read, now)
+            for message in ledger_turns:
+                bucket = final_ledger_turns if cls._is_final(message, mark_read, now) else not_final_ledger_turns
+                bucket.append(message)
+        final_ids = {id(message) for message in final_ledger_turns}
+        to_settle = [message for message in pending if message.input_tokens is not None or id(message) in final_ids]
+
+        outcomes = [(message, await cls._hydrate_turn(message)) for message in to_settle]
+        settled, usage = cls._settle_turns(outcomes)
+        if settled:
+            cls._write_settled_turns(conversation.id, settled, usage)
+        return outcomes, not_final_ledger_turns
 
     @staticmethod
     def _pending_turns(conversation: Conversation) -> list[GeneratedMessage]:
         """Pending turns the ledger may settle; one still generating is left to the upsert completing it,
-        since a ledger answer now would settle a partial cost or write over the turn mid-generation."""
+        since a ledger answer now would settle a partial cost or write over the turn mid-generation.
+        """
         return [
             message
             for message in conversation.history
@@ -867,32 +1137,93 @@ class ConversationService:
         ]
 
     @staticmethod
-    async def _hydrate_turn(message: GeneratedMessage) -> Hydrated:
-        return await hydrate_request_cost(
-            request_id=message.request_id,
-            money_spent=message.money_spent,
-            pending=bool(message.money_spent_pending),
-            unavailable=bool(message.money_spent_unavailable),
-        )
+    def _is_final(message: GeneratedMessage, mark_read: MarkRead, now: datetime) -> bool:
+        """Whether a turn saved with unset tokens has all its ledger rows copied, so settling it fixes the full sum.
+
+        A present `feed` row decides alone: the turn is final once the uploader has run a settle margin past
+        it and its watermark is within the lag of the turn; a stuck row never makes it final, however old.
+        With no row the turn waits out the ingest allowance; a mark that could not be read settles nothing.
+        A naive `date` is UTC.
+        """
+        if message.date is None:
+            return True
+        date = message.date if message.date.tzinfo is not None else message.date.replace(tzinfo=UTC)
+        if mark_read.state == "present" and mark_read.mark is not None:
+            margin = timedelta(seconds=config.SPEND_LEDGER_TURN_SETTLE_MARGIN_S)
+            lag = timedelta(seconds=config.SPEND_LEDGER_TURN_WATERMARK_LAG_S)
+            return mark_read.mark.updated_at >= date + margin and mark_read.mark.watermark >= date - lag
+        if mark_read.state == "absent":
+            return (now - date).total_seconds() >= config.SPEND_LEDGER_TURN_INGEST_ALLOWANCE_S
+        return False
 
     @staticmethod
-    def _settle_turns(outcomes: list[tuple[GeneratedMessage, Hydrated]]) -> dict[str, float]:
-        """Write the figures the ledger settled onto their turns; returns them by request id."""
+    def _warn_if_feed_row_stale(mark_read: MarkRead, now: datetime) -> None:
+        if mark_read.state != "present" or mark_read.mark is None:
+            return
+        age_s = (now - mark_read.mark.updated_at).total_seconds()
+        if age_s > 3 * config.SPEND_LEDGER_TURN_SETTLE_MARGIN_S:
+            logger.warning(
+                f"Spend uploader feed row is stale: updated_at={mark_read.mark.updated_at.isoformat()}, "
+                f"{int(age_s)} s old; external agent turns stay provisional until it moves"
+            )
+
+    @staticmethod
+    async def _hydrate_turn(message: GeneratedMessage) -> Hydrated:
+        """The entry's money from the ledger; an entry billed for several turns (a CodeMinion entry's `turn_ids`)
+        settles each turn id once and is the sum of them: settled when every id is, pending while one is."""
+        pending = bool(message.money_spent_pending)
+        unavailable = bool(message.money_spent_unavailable)
+        request_ids = message.billed_request_ids()
+        if len(request_ids) <= 1 or not pending or unavailable:
+            return await hydrate_request_cost(
+                request_id=message.request_id,
+                money_spent=message.money_spent,
+                pending=pending,
+                unavailable=unavailable,
+            )
+        parts = [
+            await hydrate_request_cost(request_id=request_id, money_spent=0.0, pending=True, unavailable=False)
+            for request_id in request_ids
+        ]
+        return _summed_turns(parts, message.money_spent)
+
+    @staticmethod
+    def _settle_turns(
+        outcomes: list[tuple[GeneratedMessage, Hydrated]],
+    ) -> tuple[dict[str, float], dict[str, LedgerUsage]]:
+        """Write the figures the ledger settled onto their turns; returns the money and the token sums by request id
+        of the settled turns to store (none of a `history_ref` entry, which persists reference fields only).
+
+        Tokens are filled only on a turn whose tokens are unset: a measured count is never overwritten.
+        """
         settled = [(message, hydrated) for message, hydrated in outcomes if hydrated.settled_now]
+        usage: dict[str, LedgerUsage] = {}
         for message, hydrated in settled:
+            if hydrated.usage is not None and message.input_tokens is None:
+                message.input_tokens = hydrated.usage.input_tokens
+                message.output_tokens = hydrated.usage.output_tokens
+                message.cache_read_input_tokens = hydrated.usage.cache_read_input_tokens
+                message.cache_creation_input_tokens = hydrated.usage.cache_creation_input_tokens
+                if message.history_ref is None:
+                    usage[message.request_id] = hydrated.usage
             message.money_spent = hydrated.money_spent
             message.money_spent_pending = False
             message.money_spent_unavailable = False
-        return {message.request_id: message.money_spent for message, _ in settled}
+        stored = {message.request_id: message.money_spent for message, _ in settled if message.history_ref is None}
+        return stored, usage
 
     @staticmethod
-    def _write_settled_turns(conversation_id: str, settled: Mapping[str, float]) -> None:
+    def _write_settled_turns(
+        conversation_id: str, settled: Mapping[str, float], usage: Mapping[str, LedgerUsage] | None = None
+    ) -> None:
         """Persist settled figures onto the stored history, re-read under a row lock.
 
         Saving the history loaded before the ledger read would overwrite a turn a chat request saved
         meanwhile. `update_date` is left alone: a read settling a cost is not usage, and bumping it would
-        reorder the recency-sorted conversation list.
+        reorder the recency-sorted conversation list. Token sums go only onto a stored turn whose tokens
+        are still unset.
         """
+        usage = usage or {}
         with get_session() as session:
             history = session.exec(
                 select(Conversation.history).where(Conversation.id == conversation_id).with_for_update()
@@ -901,10 +1232,17 @@ class ConversationService:
             for message in history or []:
                 if (
                     isinstance(message, GeneratedMessage)
+                    and message.history_ref is None
                     and message.money_spent_pending
                     and not message.in_progress
                     and message.request_id in settled
                 ):
+                    if message.request_id in usage and message.input_tokens is None:
+                        ledger_usage = usage[message.request_id]
+                        message.input_tokens = ledger_usage.input_tokens
+                        message.output_tokens = ledger_usage.output_tokens
+                        message.cache_read_input_tokens = ledger_usage.cache_read_input_tokens
+                        message.cache_creation_input_tokens = ledger_usage.cache_creation_input_tokens
                     message.money_spent = settled[message.request_id]
                     message.money_spent_pending = False
                     message.money_spent_unavailable = False
@@ -922,6 +1260,26 @@ class ConversationService:
             if not hydrated.settled_now and hydrated.unavailable:
                 message.money_spent_pending = False
                 message.money_spent_unavailable = True
+
+    @staticmethod
+    def _present_provisional_turns(not_final: list[GeneratedMessage], answers: Mapping[str, UsageSoFar]) -> None:
+        """Show, for this read only, the ledger rows copied so far for turns the copy mark has not passed.
+
+        The money stays pending: the figure may still grow. Nothing here is stored.
+        """
+        for message in not_final:
+            answer = _summed_usage_so_far([answers.get(request_id) for request_id in message.billed_request_ids()])
+            if answer is None or answer.state is UsageState.NO_ROWS:
+                continue
+            if answer.state is UsageState.UNAVAILABLE or answer.usage is None or answer.figure is None:
+                message.money_spent_pending = False
+                message.money_spent_unavailable = True
+                continue
+            message.money_spent = float(answer.figure)
+            message.input_tokens = answer.usage.input_tokens
+            message.output_tokens = answer.usage.output_tokens
+            message.cache_read_input_tokens = answer.usage.cache_read_input_tokens
+            message.cache_creation_input_tokens = answer.usage.cache_creation_input_tokens
 
     @classmethod
     def _handle_conversation_folder(cls, folder: str, user_id: str) -> None:
@@ -1114,6 +1472,7 @@ class ConversationService:
         folder: str = None,
         mcp_server_single_usage: bool = False,
         is_workflow_conversation: bool = False,
+        name: str | None = None,
     ):
         conversation_id = str(uuid.uuid4())
         initial_image_settings = {"enable_image_generation": None, "image_generation_model": None}
@@ -1131,7 +1490,7 @@ class ConversationService:
         conversation = Conversation(
             id=conversation_id,
             conversation_id=conversation_id,
-            conversation_name='',
+            conversation_name=name or '',
             user_id=user.id,
             user_name=user.name,
             history=[],
@@ -1197,14 +1556,31 @@ class ConversationService:
         ]
 
     @classmethod
+    def user_conversation_ids(cls, user_id: str) -> list[str]:
+        """The ids of every conversation of ``user_id``, read before a delete of all of them."""
+        with get_session() as session:
+            return list(session.exec(select(Conversation.id).where(Conversation.user_id == user_id)).all())
+
+    @classmethod
     def delete_assistant_folder(
         cls,
         user: User,
         assistant_id: str,
         remove_conversations: bool,
     ) -> AssistantFolderDeleteResponse:
+        return cls.delete_assistant_folder_rows(user, assistant_id, remove_conversations)[0]
+
+    @classmethod
+    def delete_assistant_folder_rows(
+        cls,
+        user: User,
+        assistant_id: str,
+        remove_conversations: bool,
+    ) -> tuple[AssistantFolderDeleteResponse, list[str]]:
+        """``delete_assistant_folder`` plus the row ids (``Conversation.id``) of the deleted chats, which the
+        conversation delete hook takes; the response carries the business ids."""
         if not remove_conversations:
-            return AssistantFolderDeleteResponse(deleted_conversation_ids=[], folder_deleted=False)
+            return AssistantFolderDeleteResponse(deleted_conversation_ids=[], folder_deleted=False), []
 
         with get_session() as session:
             conversations_to_delete = list(
@@ -1243,10 +1619,11 @@ class ConversationService:
 
             session.commit()
 
-        return AssistantFolderDeleteResponse(
+        response = AssistantFolderDeleteResponse(
             deleted_conversation_ids=conversation_business_ids,
             folder_deleted=bool(conversation_ids),
         )
+        return response, conversation_ids
 
     @classmethod
     def build_new_conversation(
@@ -1339,7 +1716,8 @@ class ConversationService:
         )
 
     @classmethod
-    def delete_conversation_folder(cls, user: User, folder: str, remove_conversations: bool = False):
+    def delete_conversation_folder(cls, user: User, folder: str, remove_conversations: bool = False) -> list[str]:
+        """Delete the folder; return the row ids (``Conversation.id``) of the chats removed with it (for the hook)."""
         folder_conversations = (
             Conversation.get_all_by_fields(
                 {
@@ -1350,16 +1728,19 @@ class ConversationService:
             or []
         )
 
+        removed_row_ids: list[str] = []
         if remove_conversations:
             for conversation in folder_conversations:
                 Conversation.delete_by_id(conversation.id)
                 SharedConversation.delete_by_conversation(conversation.id)
+                removed_row_ids.append(conversation.id)
         else:
             for conversation in folder_conversations:
                 conversation.folder = ""
                 conversation.update(refresh=True)
 
         ConversationFolder.delete_by_folder(folder, user.id)
+        return removed_row_ids
 
     @classmethod
     def update_conversation_folder(cls, user: User, folder: str, new_folder: str):
@@ -1448,10 +1829,16 @@ class ConversationService:
         if request.name:
             conversation.conversation_name = request.name
         if 'llm_model' in fields_set:
+            llm_service.assert_model_selectable(request.llm_model, previous_model_name=conversation.llm_model)
             conversation.llm_model = request.llm_model
+            conversation.legacy_ide_model_selection_pending = False
         if 'enable_image_generation' in fields_set:
             conversation.enable_image_generation = request.enable_image_generation
         if 'image_generation_model' in fields_set:
+            if request.image_generation_model:
+                llm_service.assert_model_selectable(
+                    request.image_generation_model, previous_model_name=conversation.image_generation_model
+                )
             conversation.image_generation_model = request.image_generation_model
         if request.pinned is not None:
             conversation.pinned = request.pinned
@@ -1475,12 +1862,17 @@ class ConversationService:
 
     @classmethod
     def remove_conversation_history_index(cls, conversation: Conversation, history_index: int):
+        """Remove the exchange at `history_index` and renumber the later ones. A removed reference entry leaves its
+        reference in `history_tombstones`, so the writer of its kind never puts it back."""
         _guard_finished(conversation)
+        _tombstone(conversation, [m for m in conversation.history if m.history_index == history_index])
         conversation.history = [
             history_message
             for history_message in conversation.history
             if history_message.history_index is not history_index
         ]
+        if not conversation.history:
+            conversation.legacy_ide_model_selection_pending = False
         for history_message in conversation.history:
             current_index = history_message.history_index
             history_message.history_index = current_index if current_index < history_index else current_index - 1
@@ -1494,7 +1886,9 @@ class ConversationService:
         from codemie.core.workflow_models.workflow_execution import WorkflowExecution  # noqa: PLC0415 — deferred to break circular import
 
         _guard_finished(conversation)
+        _tombstone(conversation, conversation.history)
         conversation.history = []
+        conversation.legacy_ide_model_selection_pending = False
         conversation.update_conversation_assistants()
         # Persist the emptied history before deleting workflow executions.
         # Two-transaction split is deliberate: update() opens its own session, and
@@ -1554,10 +1948,10 @@ class ConversationService:
     @classmethod
     def get_conversation_metrics_with_filters(
         cls,
-        user_name: Optional[str] = None,
-        assistant_ids: Optional[List[str]] = None,
-        project: Optional[str] = None,
-        since_date: Optional[datetime] = None,
+        user_name: str | None = None,
+        assistant_ids: List[str] | None = None,
+        project: str | None = None,
+        since_date: datetime | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> ConversationMetricsResult:
@@ -1625,10 +2019,10 @@ class ConversationService:
     @classmethod
     def get_raw_conversations_with_filters(
         cls,
-        user_name: Optional[str] = None,
-        assistant_ids: Optional[List[str]] = None,
-        project: Optional[str] = None,
-        since_date: Optional[datetime] = None,
+        user_name: str | None = None,
+        assistant_ids: List[str] | None = None,
+        project: str | None = None,
+        since_date: datetime | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[int, List[Conversation]]:
@@ -1682,13 +2076,13 @@ class ConversationService:
     @classmethod
     def get_spending_analytics(
         cls,
-        assistant_id: Optional[str] = None,
-        project: Optional[str] = None,
-        since_date: Optional[datetime] = None,
+        assistant_id: str | None = None,
+        project: str | None = None,
+        since_date: datetime | None = None,
         include_breakdown: bool = False,
         *,
-        user_term: Optional[UserTerm] = None,
-        period: Optional[TimeRange] = None,
+        user_term: UserTerm | None = None,
+        period: TimeRange | None = None,
         project_owners: tuple[str, ...] = (),
     ) -> SpendingAnalyticsResult:
         """
@@ -1745,10 +2139,10 @@ class ConversationService:
     @classmethod
     def _get_conversation_metrics_data(
         cls,
-        user_id: Optional[str] = None,
-        assistant_id: Optional[str] = None,
-        project: Optional[str] = None,
-        since_date: Optional[datetime] = None,
+        user_id: str | None = None,
+        assistant_id: str | None = None,
+        project: str | None = None,
+        since_date: datetime | None = None,
     ) -> dict:
         """
         Get aggregated activity data from ConversationMetrics.
@@ -1805,12 +2199,12 @@ class ConversationService:
     @classmethod
     def _get_assistant_spending_breakdown(
         cls,
-        assistant_id: Optional[str] = None,
-        project: Optional[str] = None,
-        since_date: Optional[datetime] = None,
+        assistant_id: str | None = None,
+        project: str | None = None,
+        since_date: datetime | None = None,
         *,
-        user_term: Optional[UserTerm] = None,
-        period: Optional[TimeRange] = None,
+        user_term: UserTerm | None = None,
+        period: TimeRange | None = None,
         project_owners: tuple[str, ...] = (),
     ) -> List[SpendingGroupBreakdown]:
         """
@@ -1937,7 +2331,7 @@ class ConversationService:
             return {}
 
     @classmethod
-    def _create_assistant_spending_breakdown(
+    def _create_assistant_spending_breakdown(  # noqa: PLR0913 - explicit collaborators and keyword options, no natural parameter object
         cls,
         assistant_id: str,
         assistant_name: str,
@@ -1978,9 +2372,9 @@ class ConversationService:
     @classmethod
     def get_conversation_analytics_with_metrics(
         cls,
-        user_name: Optional[str] = None,
-        project: Optional[str] = None,
-        since_date: Optional[datetime] = None,
+        user_name: str | None = None,
+        project: str | None = None,
+        since_date: datetime | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[int, List[tuple]]:
@@ -2056,7 +2450,7 @@ class ConversationService:
         user_id: str,
         page: int,
         per_page: int,
-        is_finished: Optional[bool] = None,
+        is_finished: bool | None = None,
     ) -> List[ConversationListItem]:
         """DB-level paginated list of user conversations.
 
@@ -2148,7 +2542,7 @@ class ConversationService:
         conversation_id: str,
         page: int,
         per_page: int,
-        sort_order: Optional[SortOrder] = None,
+        sort_order: SortOrder | None = None,
     ) -> tuple[Conversation | None, int, datetime | None, datetime | None]:
         """
         Retrieves a DB-level paginated and optionally sorted slice of conversation history.
@@ -2206,9 +2600,6 @@ class ConversationService:
         raw_messages = [row[0] if hasattr(row, "__getitem__") else row for row in rows]
         messages = [GeneratedMessage.model_validate(m) for m in raw_messages]
 
-        initial_assistant_id = meta_row.initial_assistant_id
-        materialized = materialize_workflow_conversation(messages, initial_assistant_id)
-
         # Exclude synthetic aggregation columns before model instantiation.
         conv_kwargs = {
             k: v
@@ -2216,7 +2607,8 @@ class ConversationService:
             if k not in ('total_count', 'very_first_msg_at', 'very_last_msg_at')
         }
 
-        conversation = Conversation(**conv_kwargs, history=materialized.history)
+        conversation = Conversation(**conv_kwargs, history=messages)
+        conversation.history = materialize(messages, conversation)
 
         return (
             conversation,

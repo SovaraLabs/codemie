@@ -382,6 +382,59 @@ class TestRejectionsWriteNothing:
         assert (exc.value.code, exc.value.details) == (403, MANAGE_PROJECTS_DENIED)
         _assert_nothing_written(flow)
 
+    @pytest.mark.parametrize("operation", ["set", "adjust"])
+    @pytest.mark.parametrize(
+        ("existing", "project", "id_"),
+        [
+            pytest.param(None, None, "missing-project", id="creates-project"),
+            pytest.param(_app(), {"admin_emails": ["a@epam.com"]}, "admins", id="assigns-admins"),
+        ],
+    )
+    async def test_idp_managed_mode_refuses_new_projects_and_project_admins(
+        self, flow, actor, operation, existing, project, id_
+    ):
+        flow.apps.get_by_name_case_insensitive.return_value = existing
+
+        with patch(f"{MODULE}.config") as config:
+            config.IDP_MANAGED_ENABLED = True
+            with pytest.raises(ExtendedHTTPException) as exc:
+                await WRITES[operation](actor, {P: 1.0}, project=project)
+
+        assert (exc.value.code, exc.value.message) == (403, "User management is controlled by the identity provider.")
+        _assert_nothing_written(flow)
+
+    @pytest.mark.parametrize("operation", ["set", "adjust"])
+    async def test_idp_managed_mode_keeps_budgets_and_cost_centers_of_existing_projects(self, flow, actor, operation):
+        _with_active_group(flow)
+
+        with patch(f"{MODULE}.config") as config:
+            config.IDP_MANAGED_ENABLED = True
+            result = await WRITES[operation](actor, {P: 300.0}, project={"cost_center": "nbs-cmpa"})
+
+        flow.service.update_project_budget_group.assert_awaited_once()
+        assert result.created_project is False
+
+    @pytest.mark.parametrize("operation", ["set", "adjust"])
+    async def test_idp_managed_mode_off_still_creates_projects_and_admins(self, flow, actor, operation):
+        flow.apps.get_by_name_case_insensitive.return_value = None
+        flow.create_project.return_value = _app()
+
+        with patch(f"{MODULE}.config") as config:
+            config.IDP_MANAGED_ENABLED = False
+            result = await WRITES[operation](actor, {P: 1.0}, project={"admin_emails": ["a@epam.com"]})
+
+        assert result.created_project is True
+
+    async def test_idp_managed_mode_does_not_hide_a_missing_permission(self, flow, actor):
+        flow.apps.get_by_name_case_insensitive.return_value = None
+
+        with patch(f"{MODULE}.config") as config:
+            config.IDP_MANAGED_ENABLED = True
+            with pytest.raises(ExtendedHTTPException) as exc:
+                await _set(actor, {P: 1.0}, client=_client(BUDGET_ONLY))
+
+        assert (exc.value.code, exc.value.details) == (403, MANAGE_PROJECTS_DENIED)
+
     async def test_invalid_project_name_on_missing_project(self, flow, actor):
         flow.apps.get_by_name_case_insensitive.return_value = None
 
@@ -488,7 +541,7 @@ class TestAllowedWithoutManageProjects:
 
         await _cancel(actor, client=_client(BUDGET_ONLY))
 
-        flow.service.delete_project_budget_group.assert_awaited_once_with(flow.session, group_id="g-1", actor_id="sa-1")
+        flow.service.delete_project_budget_group.assert_awaited_once_with(flow.session, group_id="g-1", actor=actor)
 
 
 @pytest.mark.anyio
@@ -523,7 +576,7 @@ class TestSetAndAdjust:
             600.0,
             "30d",
         )
-        assert flow.service.create_project_budget_group.call_args.kwargs == {"actor_id": "sa-1"}
+        assert flow.service.create_project_budget_group.call_args.kwargs == {"actor": actor}
         flow.service.get_project_budget_group.assert_awaited_once_with(flow.session, "g-new")
         assert result == ProvisioningBudgetResult(
             project_name="epm-aimf",
@@ -561,7 +614,7 @@ class TestSetAndAdjust:
         flow.service.create_project_budget_group.assert_not_awaited()
         update = flow.service.update_project_budget_group
         update.assert_awaited_once()
-        assert (update.call_args.kwargs["group_id"], update.call_args.kwargs["actor_id"]) == ("g-1", "sa-1")
+        assert (update.call_args.kwargs["group_id"], update.call_args.kwargs["actor"]) == ("g-1", actor)
         data = update.call_args.kwargs["data"]
         assert (data.name, data.budget_duration, data.description) == (None, None, None)
         assert data.total_amount == expected_total
@@ -659,7 +712,7 @@ class TestCancel:
 
         assert await _cancel(actor) is None
 
-        flow.service.delete_project_budget_group.assert_awaited_once_with(flow.session, group_id="g-1", actor_id="sa-1")
+        flow.service.delete_project_budget_group.assert_awaited_once_with(flow.session, group_id="g-1", actor=actor)
         flow.session.commit.assert_awaited_once()
         flow.sync.commit.assert_not_called()
 

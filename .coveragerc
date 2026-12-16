@@ -10,6 +10,8 @@ core = sysmon
 include =
   src/codemie/*
   src/codemie_tools/*
+  src/codemie_acs/*
 omit =
   */templates/*
   */codemie/clients/provider/*
+  */codemie/service/codeminions/sandbox/substrate/ateapi/*

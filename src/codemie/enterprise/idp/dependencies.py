@@ -57,6 +57,8 @@ def _wrap_enterprise_idp(enterprise_provider_class, provider_name: str):
     class EnterpriseIdpWrapper(BaseIdp):
         """Adapter: wraps enterprise IDP provider as BaseIdp."""
 
+        validates_token = True
+
         def __init__(self):
             self._provider = enterprise_provider_class()
 

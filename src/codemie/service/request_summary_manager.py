@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from codemie.configs import logger
 from codemie.core.models import UserEntity, TokensUsage
+from codemie.core.headroom_savings import HeadroomSavings
 from codemie.core.routing_info import RoutingInfo
 
 
@@ -30,6 +31,7 @@ class LLMRun(BaseModel):
     input_tokens: int
     output_tokens: int
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
     # AD-28 rule 1: `None` means *not settled* - not specifically pending. Which unsettled
     # state that is gets decided once, from ledger readiness, at presentation (`calculate`
     # below) - a second boolean here would be a second place to derive the same state.
@@ -44,6 +46,7 @@ class LLMRun(BaseModel):
 class RequestSummary(BaseModel):
     request_id: str
     llm_runs: List[LLMRun] = []
+    headroom_events: list[HeadroomSavings] = []
     project_name: Optional[str] = None
     user: Optional[UserEntity] = None
     tokens_usage: Optional[TokensUsage] = None
@@ -52,6 +55,7 @@ class RequestSummary(BaseModel):
         total_input_tokens = sum(run.input_tokens for run in self.llm_runs)
         total_output_tokens = sum(run.output_tokens for run in self.llm_runs)
         total_cached_tokens = sum(run.cached_tokens for run in self.llm_runs)
+        total_cache_creation_tokens = sum(run.cache_creation_tokens for run in self.llm_runs)
 
         # AD-28 rule 2: a run costs `None` while unsettled, so summing every run
         # unconditionally raises TypeError on the first one. Sum only the settled runs -
@@ -69,10 +73,13 @@ class RequestSummary(BaseModel):
         # behaviour and the spec requirement.
         routing = functools.reduce(lambda a, b: b.merged_over(a), per_run_routings, RoutingInfo())
 
+        headroom = functools.reduce(lambda a, b: a.merged(b), self.headroom_events) if self.headroom_events else None
+
         self.tokens_usage = TokensUsage(
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
             cached_tokens=total_cached_tokens,
+            cache_creation_tokens=total_cache_creation_tokens,
             money_spent=total_money_spent,
             cached_tokens_money_spent=total_cached_tokens_money_spent,
             cached_tokens_creation_money_spent=total_cached_tokens_creation_money_spent,
@@ -85,6 +92,7 @@ class RequestSummary(BaseModel):
             # today - a streamed chat call whose cost has not landed (AD-22) - pending open
             # question: wire `money_spent_unavailable` once a synchronous readiness read exists.
             money_spent_pending=any_run_unsettled,
+            headroom=headroom,
         )
 
         logger.debug(
@@ -131,6 +139,12 @@ class RequestSummaryManager:
                 break
         else:
             existing_runs.append(llm_run)
+
+    def add_headroom(self, request_id: str, savings: HeadroomSavings):
+        """Record one Headroom compression event for the request; events are summed in `calculate()`."""
+        if request_id not in self.request_summaries:
+            self.create_request_summary(request_id)
+        self.request_summaries[request_id].headroom_events.append(savings)
 
     def get_summary(self, request_id: str) -> RequestSummary | None:
         summary = self.request_summaries.get(request_id, None)

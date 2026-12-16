@@ -13,7 +13,7 @@
 # limitations under the License.
 
 
-"""Seven SQLModel entities for static hosted applications (EPMCDME-16001)."""
+"""Nine SQLModel entities for static hosted applications (EPMCDME-16001)."""
 
 from __future__ import annotations
 
@@ -113,6 +113,7 @@ class HostedApplications(SQLModel, ability.Owned, table=True):
             postgresql_using='gin',
             postgresql_ops={'search_text': 'gin_trgm_ops'},
         ),
+        Index('ix_hosted_applications_categories', 'categories', postgresql_using='gin'),
     )
 
     id: UUID = Field(sa_column=Column(PGUUID(as_uuid=True), nullable=False, primary_key=True))
@@ -134,6 +135,12 @@ class HostedApplications(SQLModel, ability.Owned, table=True):
     updated_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
     deleted_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
     purged_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+    # 0-3 shared-platform category ids (codemie.rest_api.models.category); same JSONB/GIN shape as workflows.
+    # No explicit ``::jsonb`` cast: PostgreSQL normalizes the stored default to ``'[]'::jsonb`` regardless (so
+    # parity with the migration still holds), while the plain literal also compiles on SQLite-backed unit tests.
+    categories: list[str] = Field(
+        default_factory=list, sa_column=Column(JSONB, nullable=False, server_default=text("'[]'"))
+    )
 
     def is_owned_by(self, user) -> bool:
         return access.is_owned_by(self.created_by.id if self.created_by else None, user)
@@ -171,6 +178,13 @@ class HostedApplicationVersions(SQLModel, table=True):
         CheckConstraint('expanded_bytes BETWEEN 0 AND 524288000'),
         CheckConstraint('file_count BETWEEN 0 AND 5000'),
         CheckConstraint(POSITIVE_REVISION),
+        # The automatic cover pointer: all three columns set, or all three empty.
+        CheckConstraint(
+            '(preview_key IS NULL) = (preview_size IS NULL) AND (preview_key IS NULL) = (preview_sha256 IS NULL)',
+            name='hosted_application_versions_preview_all_or_none',
+        ),
+        CheckConstraint('octet_length(preview_sha256) = 32', name='hosted_application_versions_preview_sha256_length'),
+        CheckConstraint('preview_size BETWEEN 1 AND 1048576', name='hosted_application_versions_preview_size_range'),
         UniqueConstraint('app_id', 'id'),
         UniqueConstraint('app_id', 'sequence'),
         ForeignKeyConstraint(['app_id'], [APPLICATION_ID], ondelete='RESTRICT'),
@@ -262,6 +276,10 @@ class HostedApplicationVersions(SQLModel, table=True):
     routing_mode: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     expanded_bytes: int = Field(default=None, sa_column=Column(BigInteger, nullable=False, server_default=text('0')))
     file_count: int = Field(default=None, sa_column=Column(Integer, nullable=False, server_default=text('0')))
+    # The automatic cover: its object key, size and SHA-256 (32 raw bytes). All three are set, or none.
+    preview_key: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    preview_size: int | None = Field(default=None, sa_column=Column(Integer, nullable=True))
+    preview_sha256: bytes | None = Field(default=None, sa_column=Column(LargeBinary, nullable=True))
     revision: int = Field(default=None, sa_column=Column(BigInteger, nullable=False, server_default=text('1')))
     created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
     accepted_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
@@ -571,6 +589,20 @@ class HostedApplicationViewSessions(SQLModel, table=True):
     revoked_at: datetime | None = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
 
 
+class HostedApplicationUserInteractions(SQLModel, table=True):
+    """One application and one user: when last the user opened the published app; no first-open date."""
+
+    __tablename__ = 'hosted_application_user_interactions'
+    __table_args__ = (
+        CheckConstraint('char_length(user_id) BETWEEN 1 AND 255'),
+        ForeignKeyConstraint(['app_id'], [APPLICATION_ID], ondelete='CASCADE'),
+    )
+
+    app_id: UUID = Field(sa_column=Column(PGUUID(as_uuid=True), nullable=False, primary_key=True))
+    user_id: str = Field(sa_column=Column(Text, nullable=False, primary_key=True))
+    last_opened_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
 HOSTED_APP_MODELS = (
     HostedApplicationUserState,
     HostedApplications,
@@ -579,4 +611,5 @@ HOSTED_APP_MODELS = (
     HostedApplicationJobs,
     HostedApplicationOperations,
     HostedApplicationViewSessions,
+    HostedApplicationUserInteractions,
 )

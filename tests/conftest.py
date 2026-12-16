@@ -46,6 +46,12 @@ for _missing_pkg in (
 # is imported and Config() is instantiated (pydantic-settings reads env at init time).
 load_dotenv(Path(__file__).parent / ".env.test", override=True)
 
+# The single wiring point of the CodeMinion bridge, as rest_api/main.py calls it: tests that build assistants without
+# importing the app still see the CodeMinion kind registered.
+from codemie.service.codeminions_chat.registration import register as _register_codeminions_chat  # noqa: E402
+
+_register_codeminions_chat()
+
 
 _ENTERPRISE_TESTS_DIR = Path(__file__).parent / "enterprise"
 
@@ -140,7 +146,14 @@ def mock_database_engine():
     per test session (scope="session"). It ensures that no actual database connections
     are made during test execution, even when modules are imported.
     """
-    with patch("codemie.clients.postgres.PostgresClient.get_engine") as mock_get_engine:
+    with (
+        patch("codemie.clients.postgres.PostgresClient.get_engine") as mock_get_engine,
+        # The schedule advisory lock takes its connection from a dedicated engine, not from get_engine
+        patch(
+            "codemie.service.settings.scheduler_settings_service._get_lock_engine",
+            side_effect=lambda: mock_get_engine.return_value,
+        ),
+    ):
         # Return a mock engine that won't try to connect to a real database
         mock_engine = MagicMock()
         mock_engine.__enter__ = MagicMock(return_value=mock_engine)

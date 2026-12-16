@@ -24,26 +24,30 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import pytest
 
+from codemie.rest_api.routers.projects._list_query import ProjectListQuery
 from codemie.configs import config
 from codemie.rest_api.security.user import User
 from codemie.service.spend.coverage import SpendResult
 
 # Differs from the route default (50) so a handler that ignores the query parameter is caught.
 NON_DEFAULT_ROWS_LIMIT = 37
+PROJECT_INSTANCE_ID = UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c")
 
 
 def _user(user_id: str, *, is_admin: bool = False, **fields) -> User:
     """A real user; ``User`` would otherwise make everybody an admin under the test environment."""
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id=user_id, username=user_id, email=f"{user_id}@example.com", is_admin=is_admin, **fields)
 
 
 def _project(name: str, **fields) -> dict:
     return {
         "name": name,
+        "project_instance_id": PROJECT_INSTANCE_ID,
         "description": "",
         "project_type": "shared",
         "created_by": "owner-1",
@@ -132,11 +136,9 @@ async def _get_project_detail(project: dict, user: User, include_spending: bool 
     from codemie.rest_api.routers.projects.crud import get_project_detail
 
     with (
-        patch("codemie.rest_api.routers.projects._common.config") as mock_config,
         patch("codemie.rest_api.routers.projects.crud._get_project_detail_sync", return_value=project),
         patch("codemie.rest_api.routers.projects.crud.SettingsService.get_enforce_member_spend_limits"),
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         return await get_project_detail(
             request=MagicMock(method="GET", url=SimpleNamespace(path=f"/v1/projects/{project['name']}")),
             project_name=project["name"],
@@ -150,21 +152,22 @@ async def _list_projects(projects: list[dict], user: User):
     from codemie.rest_api.routers.projects.crud import list_projects
 
     with (
-        patch("codemie.rest_api.routers.projects._common.config") as mock_config,
         patch("codemie.rest_api.routers.projects.crud._list_projects_sync", return_value=(projects, len(projects))),
     ):
-        mock_config.ENABLE_USER_MANAGEMENT = True
         return await list_projects(
-            search=None,
-            page=0,
-            per_page=20,
-            include_counters=True,
-            include_spending=True,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            sort_by=None,
-            sort_order="asc",
+            query=ProjectListQuery(
+                search=None,
+                page=0,
+                per_page=20,
+                include_counters=True,
+                include_spending=True,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                sort_by=None,
+                sort_order="asc",
+            ),
             user=user,
         )
 

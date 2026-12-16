@@ -79,6 +79,16 @@ def _get_key_spending_columns() -> list[dict]:
             "format": "percentage",
             "description": "",
         },
+        {
+            "id": "is_shared_limit",
+            "label": "Shared Limit",
+            "type": "boolean",
+            "format": None,
+            "description": (
+                "Whether budget_limit is the project's whole pooled budget, shared by every member, "
+                "rather than a cap specific to this user"
+            ),
+        },
     ]
 
 
@@ -120,7 +130,9 @@ def _spend_annotation(spending: dict, figure: float | None) -> dict[str, object]
     return {name: spending.get(name, derived[name]) for name in _ANNOTATION_FIELDS}
 
 
-def _build_spending_row(label: str, spending: dict, is_default: bool = False) -> dict[str, Any]:
+def _build_spending_row(
+    label: str, spending: dict, is_default: bool = False, is_shared_limit: bool = False
+) -> dict[str, Any]:
     """Build one spending table row, **without inventing any figure it was not given**.
 
     Two absences used to be filled in with numbers, and both read as facts on a screen:
@@ -160,6 +172,7 @@ def _build_spending_row(label: str, spending: dict, is_default: bool = False) ->
         "total": consumed_percent,
         **_spend_annotation(spending, current),
         "is_default": is_default,
+        "is_shared_limit": is_shared_limit,
     }
 
 
@@ -198,10 +211,16 @@ def _expand_project_rows(
                     if f"{category.value}_{field}" in project
                 },
             }
-            if f"{category.value}_percent_spend" in project:
+            is_shared_limit = f"{category.value}_percent_spend" in project
+            if is_shared_limit:
                 spending["percent_spend"] = project[f"{category.value}_percent_spend"]
             rows.append(
-                _build_spending_row(_category_label(project["project_name"], category.value), spending, is_default)
+                _build_spending_row(
+                    _category_label(project["project_name"], category.value),
+                    spending,
+                    is_default,
+                    is_shared_limit=is_shared_limit,
+                )
             )
     return rows
 
@@ -237,7 +256,7 @@ def _build_budget_usage_rows(
             "budget_reset_at": budget.budget_reset_at,
             **spend_row_fields(spend_result),
         }
-        rows.append(_build_spending_row(label, spending, is_default))
+        rows.append(_build_spending_row(label, spending, is_default, is_shared_limit=False))
 
     return _get_key_spending_columns(), rows
 
@@ -285,7 +304,7 @@ class BudgetUsageService:
         try:
             project_rows = _expand_project_rows(
                 await member_spend_service.get_user_project_rows(
-                    subject_user_id, effective_limits=True, with_reset=True
+                    subject_user_id, effective_limits=True, with_reset=True, exclude_expired=True
                 ),
                 default_project,
             )
@@ -302,11 +321,10 @@ class BudgetUsageService:
             # this person's pre-rollout rows cannot be identified, which the port labels on the figure.
             # An empty set would instead claim they have no fallback identities.
             aliases = (await resolve_identity(session, subject_user_id)).aliases
-        refreshed = await daily_budget_reset_reconciliation_service.refresh_overdue(budgets_map.values())
-        if refreshed:
-            # Re-read rather than refreshed: the rows left with their closed session (EPMCDME-15537).
-            async with get_async_session() as session:
-                budgets_map.update(await budget_repository.get_by_ids(session, list(refreshed)))
+        await daily_budget_reset_reconciliation_service.refresh_overdue(budgets_map.values())
+        # Must follow refresh_overdue: an overdue budget is renewed there and so is not expired.
+        async with get_async_session() as session:
+            budgets_map = await budget_repository.get_by_ids(session, list(budgets_map), exclude_expired=True)
         spend_map = await self._consumed_per_budget(subject_user_id, assignments, budgets_map, aliases)
 
         columns, personal_rows = _build_budget_usage_rows(

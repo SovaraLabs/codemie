@@ -54,6 +54,10 @@ extraEnv:
     value: "gcp"
   - name: TRIGGER_ENGINE_ENABLED
     value: "false"
+  - name: WORKFLOW_CONTRACT_LINKING_ENABLED
+    value: "false"
+  - name: WORKFLOW_CONTRACT_RUNTIME_CHECKS_ENABLED
+    value: "false"
   - name: SUBWORKFLOW_MAX_NESTING_DEPTH
     value: "1"
   - name: SUBWORKFLOW_POOL_ENABLED
@@ -159,8 +163,8 @@ extraEnv:
   # Hosted applications (EPMCDME-16001) are off until the customer-config feature
   # features:hostedApplications is on (FEATURE_HOSTED_APPLICATIONS overrides it). They also need a
   # separate content domain with wildcard DNS/TLS, the validator pod, a shared RWX volume mounted through
-  # extraVolumes/extraVolumeMounts, and user management (ENABLE_USER_MANAGEMENT=true; any IDP_PROVIDER
-  # works). Runbook and objects: hosted-applications/README.md and kubernetes.yaml
+  # extraVolumes/extraVolumeMounts, and any IDP_PROVIDER
+  # (user management is always on). Runbook and objects: hosted-applications/README.md and kubernetes.yaml
   # - name: FEATURE_HOSTED_APPLICATIONS
   #   value: "true"
   # - name: HOSTED_APPS_CONTENT_DOMAIN
@@ -199,6 +203,8 @@ customEnv:
     value: "https://elasticsearch-master.codemie-elastic-dev.svc.cluster.local:9200"
   - name: 'KEYCLOAK_LOGOUT_URL'
     value: ''
+  - name: IDP_MANAGED_ENABLED
+    value: "false"
   - name: LOG_LEVEL
     value: 'debug'
   - name: NATS_PLUGIN_KEY_CHECK_ENABLED
@@ -240,6 +246,22 @@ customEnv:
   #   value: "kata-vm-isolation"
   # - name: CODE_EXECUTOR_TOLERATIONS
   #   value: '[{"key":"runtime","operator":"Equal","value":"kata-vm-isolation","effect":"NoSchedule"}]'
+
+  # Annotations for Code Executor sandbox Job pods (applied to every Job).
+  # Applied verbatim to the Job pod template and acted on by cluster controllers, so only the Datadog
+  # library-version annotation is covered here. The injected init container and tracer start count
+  # against each run's pod-start budget; a library image unreachable from the executor namespace
+  # leaves the pod Pending for the whole ~90 s budget while holding a pool slot.
+  # Deployment prerequisite: the Datadog admission controller may also require an opt-in pod label such as
+  # `admission.datadoghq.com/enabled: "true"`, or `mutateUnlabelled` / namespace-wide injection configured
+  # on the cluster. This setting sets annotations only, never labels.
+  # Takes effect for Jobs created after the API pods restart. Independent from the top-level
+  # `podAnnotations` value below, which does not reach executor Job pods.
+  # The executed script itself does not get Datadog tracing even with the annotation set: the
+  # executor wrapper runs the script with a cleared environment and an explicit allow-list, so the
+  # init container's injected variables (PYTHONPATH/LD_PRELOAD, DD_*) never reach the user process.
+  # - name: CODE_EXECUTOR_POD_ANNOTATIONS
+  #   value: '{"admission.datadoghq.com/python-lib.version":"v4.15.2"}'
 
 features:
   tools:
@@ -288,6 +310,8 @@ features:
             value: "3310"
           - name: CLAMD_CONFIGURATION
             value: "/etc/clamav/clamd.conf"
+          - name: VALIDATOR_PREVIEW_CAPTURE
+            value: "true"
         # -- Mount the service account token into the validator pod
         automountServiceAccountToken: false
         # -- Inject Service environment variables into the validator pod
@@ -336,7 +360,7 @@ features:
             memory: 512Mi
           limits:
             cpu: "1"
-            memory: 2Gi
+            memory: 3Gi
         # -- Extra volume mounts for the validator container
         volumeMounts:
           - name: work
@@ -345,7 +369,7 @@ features:
         volumes:
           - name: work
             emptyDir:
-              sizeLimit: 2Gi
+              sizeLimit: 3Gi
       clamd:
         image:
           # -- Repository of the ClamAV image
@@ -449,6 +473,47 @@ features:
         annotations: {}
         # -- Ingress TLS configuration
         tls: []
+      # HTTPRoute for the content domain, created in the release namespace. Use it instead of the Ingress
+      # (set ingress.enabled to false). TLS terminates on the Gateway listener, so the Gateway needs a
+      # listener and wildcard certificate for the content domain
+      httpRoute:
+        # -- Create the hosted applications content HTTPRoute
+        enabled: false
+        # -- Wildcard hostname of the content domain, e.g. "*.apps-content.example.net". Required when the route is enabled
+        hostname: ""
+        # -- Gateway to attach the HTTPRoute to. Each empty field falls back to gatewayAPI.gateway; set sectionName
+        # to the listener that serves the content domain
+        gateway:
+          name: ""
+          namespace: ""
+          sectionName: ""
+        # -- Additional labels to assign to the route
+        labels: {}
+        # -- HTTPRoute annotations
+        annotations: {}
+        # -- Route timeouts. Content responses may take up to 130 seconds
+        timeouts:
+          request: 140s
+          backendRequest: 135s
+        # -- Envoy Gateway SecurityPolicy that protects the route. Not set by default: content hosts must not sit
+        # behind an authentication proxy
+        securityPolicy:
+          # -- SecurityPolicy name. The route is labeled with it, the policy selects routes by that label
+          name: ""
+          # -- Namespace of the SecurityPolicy. When it differs from the release namespace a ReferenceGrant is created
+          namespace: ""
+        # -- Envoy Gateway EnvoyExtensionPolicy applied to the route
+        extensionPolicy:
+          # -- EnvoyExtensionPolicy name
+          name: ""
+          # -- Namespace of the EnvoyExtensionPolicy. When it differs from the release namespace a ReferenceGrant is created
+          namespace: ""
+        # -- Envoy Gateway BackendTrafficPolicy settings. The policy is created only when requestSize is set
+        trafficPolicy:
+          # -- Request body size limit in Mi (value * 1024 * 1024). Empty keeps the gateway default
+          requestSize: ""
+        # -- Envoy Gateway HTTPRouteFilter regex path rewrites, one filter per item
+        rewriteRules: []
       networkPolicy:
         # -- Create NetworkPolicies for the validator pod and clamd egress, plus a default-deny ingress policy when
         # the hosted applications namespace differs from the release namespace. The policy that admits only the
@@ -483,7 +548,7 @@ serviceAccount:
   # -- Toggle automatic mounting of the service account token.
   automountServiceAccountToken: true
 
-# -- Annotations to be added to AI/Run API pods
+# -- Annotations to be added to AI/Run API, ds-pool and proxy-pool pods. Does not reach Code Executor Job pods; see `CODE_EXECUTOR_POD_ANNOTATIONS`
 podAnnotations: {}
 
 # -- Labels to be added to AI/Run UI pods.
@@ -516,6 +581,125 @@ metrics:
   enabled: false
   # -- The port the metrics server listens on
   port: 9091
+
+gatewayAPI:
+  # -- Enable Gateway API usage
+  enabled: false
+  # -- The list of hostnames to serve requests for by HTTPRoute by default
+  hostnames: []
+  # -- Gateway to attach HTTPRoute to by default
+  gateway:
+    # -- Gateway name
+    name: codemie
+    # -- Gateway namespace
+    namespace: envoy-gateway-system
+    # -- Section name of the gateway listener
+    sectionName: https
+
+  routes:
+    # -- AI/Run API main route
+    main:
+      enabled: true
+      # -- The list of hostnames to serve requests for by HTTPRoute. Default list if not set.
+      hostnames: []
+      # -- Gateway reference. Default gateway if not set
+      gateway: {}
+      # -- Additional labels to assign to route
+      labels: {}
+      # -- HTTPRoute annotations
+      annotations: {}
+      # -- SecurityPolicy to use for route protection
+      securityPolicy:
+        # -- SecurityPolicy name
+        name: codemie-oidc
+        # -- Namespace name where SecurityPolicy deployed to create ReferenceGrant
+        namespace: security
+      extensionPolicy:
+        # -- EnvoyExtensionPolicy name
+        name: "rewrite-authorization-header"
+        # -- Namespace name where EnvoyExtensionPolicy deployed to create ReferenceGrant. Default - current namespace.
+        namespace: ""
+      # -- Traffic Policy settings to apply to route
+      trafficPolicy:
+        # -- Request size limit in Mi (value * 1024 * 1024)
+        requestSize: 900
+      # -- rules for HTTPRoute
+      rules:
+        - matches:
+            - path:
+                type: PathPrefix
+                value: "/code-assistant-api/"
+          filters:
+            - type: URLRewrite
+              urlRewrite:
+                path:
+                  type: ReplacePrefixMatch
+                  replacePrefixMatch: "/"
+          timeouts:
+            # -- Timeout for request in total
+            request: 605s
+            # -- Timeout for waiting response from backend
+            backendRequest: 600s
+
+    ## AI/Run API HTTPRoute configuration for Swagger
+    swagger:
+      enabled: true
+      rules:
+        - matches:
+            - path:
+                type: Exact
+                value: "/code-assistant-api/openapi.json"
+          filters:
+            - type: URLRewrite
+              urlRewrite:
+                path:
+                  type: ReplaceFullPath
+                  replaceFullPath: "/openapi.json"
+
+    ## AI/Run API HTTPRoute configuration for Webhooks
+    webhooks:
+      enabled: true
+      rules:
+        - matches:
+            - path:
+                type: PathPrefix
+                value: "/code-assistant-api/v1/webhooks/"
+          filters:
+            - type: URLRewrite
+              urlRewrite:
+                path:
+                  type: ReplacePrefixMatch
+                  replacePrefixMatch: "/v1/webhooks/"
+
+    ## AI/Run API HTTPRoute configuration for Callbacks index
+    callbacks-index:
+      enabled: true
+      rules:
+        - matches:
+            - path:
+                type: PathPrefix
+                value: "/code-assistant-api/v1/callbacks/index/"
+          filters:
+            - type: URLRewrite
+              urlRewrite:
+                path:
+                  type: ReplacePrefixMatch
+                  replacePrefixMatch: "/v1/callbacks/index/"
+
+    ## AI/Run API HTTPRoute configuration for OAuth Metadata
+    oauth-metadata:
+      enabled: true
+      rules:
+        - matches:
+            - path:
+                type: Exact
+                value: "/code-assistant-api/oauth/client-metadata.json"
+          filters:
+            - type: URLRewrite
+              urlRewrite:
+                path:
+                  type: ReplaceFullPath
+                  replaceFullPath: "/oauth/client-metadata.json"
 
 ## AI/Run API ingress configuration
 ingress:
@@ -640,6 +824,71 @@ dsPool:
     # -- Path routed to the ds-pool service (/v1/application/*/index* endpoints)
     path: "/code-assistant-api/v1/application/(.*)/index(.*)"
 
+  routes:
+    main:
+      enabled: false
+      securityPolicy:
+        # -- SecurityPolicy name
+        name: codemie-oidc
+        # -- Namespace name where SecurityPolicy deployed to create ReferenceGrant
+        namespace: security
+      extensionPolicy:
+        # -- EnvoyExtensionPolicy name
+        name: "rewrite-authorization-header"
+        # -- Namespace name where EnvoyExtensionPolicy deployed to create ReferenceGrant. Default - current namespace.
+        namespace: ""
+      # -- Traffic Policy settings to apply to route
+      trafficPolicy:
+        # -- Request size limit in Mi (value * 1024 * 1024)
+        requestSize: 900
+      # -- Rules to direct traffic to this route
+      rules:
+        - matches:
+            - path:
+                type: PathPrefix
+                value: "/code-assistant-api/v1/index/"
+          filters:
+            - type: URLRewrite
+              urlRewrite:
+                path:
+                  type: ReplacePrefixMatch
+                  replacePrefixMatch: "/v1/index/"
+          timeouts:
+            # -- Timeout for request in total
+            request: 605s
+            # -- Timeout for waiting response from backend
+            backendRequest: 600s
+    app:
+      enabled: false
+      securityPolicy:
+        # -- SecurityPolicy name
+        name: codemie-oidc
+        # -- Namespace name where SecurityPolicy deployed to create ReferenceGrant
+        namespace: security
+      extensionPolicy:
+        # -- EnvoyExtensionPolicy name
+        name: "rewrite-authorization-header"
+        # -- Namespace name where EnvoyExtensionPolicy deployed to create ReferenceGrant. Default - current namespace.
+        namespace: ""
+      # -- Traffic Policy settings to apply to route
+      trafficPolicy:
+        # -- Request size limit in Mi (value * 1024 * 1024)
+        requestSize: 900
+      # -- Rules to direct traffic to this route
+      rules:
+        - matches:
+            - path:
+                type: RegularExpression
+                value: '^/code-assistant-api/v1/application/(.*)/index(.*)$'
+          timeouts:
+            # -- Timeout for request in total
+            request: 605s
+            # -- Timeout for waiting response from backend
+            backendRequest: 600s
+      rewriteRules:
+        - pattern: '^/code-assistant-api/v1/application/(.*)/index(.*)$'
+          substitution: '/v1/application/\1/index/\2'
+
   ## HPA for the ds-pool workload
   hpa:
     # -- Enable the HorizontalPodAutoscaler for the ds-pool rollout/deployment
@@ -754,6 +1003,111 @@ proxyPool:
       - path: "/v1beta/models/(.*):generateContent"
       - path: "/v1beta/models/(.*):streamGenerateContent"
 
+  routes:
+    main:
+      enabled: false
+      # -- Enable default SecurityPolicy for route by default
+      securityPolicy:
+        # -- SecurityPolicy name
+        name: codemie-oidc
+        # -- Namespace name where SecurityPolicy deployed to create ReferenceGrant
+        namespace: security
+      extensionPolicy:
+        # -- EnvoyExtensionPolicy name
+        name: "rewrite-authorization-header"
+        # -- Namespace name where EnvoyExtensionPolicy deployed to create ReferenceGrant. Default - current namespace.
+        namespace: ""
+      # -- Traffic Policy settings to apply to route
+      trafficPolicy:
+        # -- Request size limit in Mi (value * 1024 * 1024)
+        requestSize: 900
+      rules:
+        - matches:
+            # Chat & Completions (OpenAI-compatible)
+            - path:
+                type: Exact
+                value: "/v1/chat/completions"
+            - path:
+                type: Exact
+                value: "/chat/completions"
+            - path:
+                type: Exact
+                value: "/v1/completions"
+            - path:
+                type: Exact
+                value: "/completions"
+            # Messages (Claude/Anthropic API)
+            - path:
+                type: Exact
+                value: "/v1/messages"
+            - path:
+                type: Exact
+                value: "/messages"
+            - path:
+                type: Exact
+                value: "/v1/messages/count_tokens"
+            - path:
+                type: Exact
+                value: "/messages/count_tokens"
+            # Responses (Codex CLI)
+            - path:
+                type: Exact
+                value: "/v1/responses"
+            - path:
+                type: Exact
+                value: "/responses"
+            # Embeddings
+            - path:
+                type: Exact
+                value: "/v1/embeddings"
+            - path:
+                type: Exact
+                value: "/embeddings"
+            # Health & Models
+            - path:
+                type: Exact
+                value: "/v1/health"
+            - path:
+                type: Exact
+                value: "/health"
+            - path:
+                type: Exact
+                value: "/v1/models"
+            - path:
+                type: Exact
+                value: "/models"
+            # Google/Gemini API endpoints
+            - path:
+                type: RegularExpression
+                value: "/v1/models/(.*):generateContent"
+            - path:
+                type: RegularExpression
+                value: "/models/(.*):generateContent"
+            - path:
+                type: RegularExpression
+                value: "/v1/models/(.*):streamGenerateContent"
+            - path:
+                type: RegularExpression
+                value: "/models/(.*):streamGenerateContent"
+            - path:
+                type: RegularExpression
+                value: "/v1/models/(.*):countTokens"
+            - path:
+                type: RegularExpression
+                value: "/models/(.*):countTokens"
+            # v1beta Gemini endpoints
+            - path:
+                type: RegularExpression
+                value: "/v1beta/models/(.*):generateContent"
+            - path:
+                type: RegularExpression
+                value: "/v1beta/models/(.*):streamGenerateContent"
+          timeouts:
+            # -- Timeout for request in total
+            request: 605s
+            # -- Timeout for waiting response from backend
+            backendRequest: 600s
+
   ## HPA for the proxy-pool workload
   hpa:
     # -- Enable the HorizontalPodAutoscaler for the proxy-pool rollout/deployment
@@ -825,7 +1179,7 @@ livenessProbe:
 
 readinessProbe:
   httpGet:
-    path: /v1/healthcheck
+    path: /v1/healthcheck/ready
     port: 8080
   # -- Minimum consecutive failures for the probe to be considered failed after having succeeded
   failureThreshold: 3

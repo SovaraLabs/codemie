@@ -14,18 +14,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
 import json
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from fastapi import Request, status
 from starlette.responses import StreamingResponse
 
 from codemie.configs import config, logger
 from codemie.core.ability import Ability, Action
-from codemie.core.exceptions import ExtendedHTTPException
-from codemie.rest_api.models.assistant import Assistant
+from codemie.core.exceptions import ExtendedHTTPException, ValidationException
+from codemie.rest_api.models.assistant import Assistant, MCPServerDetails
 from codemie.rest_api.models.conversation import Conversation
+from codemie.rest_api.models.skill import Skill
+from codemie.service.assistant.mcp_secrets import find_masked_fields, masked_secrets_error, restore_masked_secrets
+from codemie.service.filter.mcp_config_ids import normalize_mcp_config_ids
 
 if TYPE_CHECKING:
     from codemie.core.models import AssistantChatRequest
@@ -53,6 +60,22 @@ consumer_executor = ThreadPoolExecutor(
     max_workers=config.THREAD_POOL_MAX_WORKERS,
     thread_name_prefix="consumer",
 )
+# The assistant chat routes run their blocking handlers here, not on the event loop's default executor and not
+# on assistant_executor: the setup thread builds models and hands work on to assistant_executor, so sharing
+# it could starve the hand-off.
+assistant_chat_executor = ThreadPoolExecutor(
+    max_workers=config.ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS,
+    thread_name_prefix="assistant-chat",
+)
+
+
+async def run_in_assistant_chat_executor[T](fn: Callable[..., T], /, *args: Any) -> T:
+    """Run a blocking assistant chat handler on assistant_chat_executor, keeping the caller's contextvars."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        assistant_chat_executor,
+        functools.partial(contextvars.copy_context().run, fn, *args),
+    )
 
 
 def raise_access_denied(action: str) -> NoReturn:
@@ -117,6 +140,16 @@ def get_assistant_by_id_or_raise(assistant_id: str) -> Assistant:
     return assistant
 
 
+def own_conversation_for_write(conversation_id: str, user: User) -> tuple[Conversation | None, bool]:
+    """The ownership rule of a turn in a conversation (``/send`` and the legacy routes' turn admission): the
+    conversation's owner reference (``find_owner_ref``, no history) when ``user`` owns it, else ``None`` (missing or
+    foreign); and whether ``user`` may WRITE it."""
+    conversation = Conversation.find_owner_ref(conversation_id)
+    if conversation is None or not conversation.is_owned_by(user):
+        return None, False
+    return conversation, Ability(user).can(Action.WRITE, conversation)
+
+
 def check_user_can_access_assistant(user: User, assistant: Assistant, action_name: str, action_type: Action) -> None:
     """
     Checks if a user has permission to perform an action on an assistant
@@ -124,6 +157,66 @@ def check_user_can_access_assistant(user: User, assistant: Assistant, action_nam
     # A named grant (READ only) is read by Ability itself when no other role admits the user.
     if not Ability(user).can(action_type, assistant):
         raise_access_denied(action_name)
+
+
+def get_skill_by_id_or_raise(skill_id: str) -> Skill:
+    """
+    Retrieves a skill by ID or raises a standardized exception if not found
+    """
+    skill = Skill.find_by_id(skill_id)
+    if not skill:
+        raise ExtendedHTTPException(
+            code=status.HTTP_404_NOT_FOUND,
+            message="Skill not found",
+            details=f"No skill found with the id '{skill_id}'.",
+            help="Please check the skill id and ensure it is correct. ",
+        )
+    return skill
+
+
+def check_user_can_access_skill(user: User, skill: Skill, action_type: Action) -> None:
+    """
+    Checks if a user has permission to perform an action on a skill
+    """
+    if not Ability(user).can(action_type, skill):
+        raise_forbidden(action_type.value)
+
+
+def _mcp_owner_with_write_access(assistant_id: str | None, skill_id: str | None, user: User) -> Assistant | Skill:
+    if skill_id:
+        skill = get_skill_by_id_or_raise(skill_id)
+        check_user_can_access_skill(user, skill, Action.WRITE)
+        return skill
+
+    assistant = get_assistant_by_id_or_raise(assistant_id)
+    check_user_can_access_assistant(user, assistant, "update", Action.WRITE)
+    return assistant
+
+
+def resolve_mcp_server_for_call(
+    mcp_server: MCPServerDetails, assistant_id: str | None, user: User, skill_id: str | None = None
+) -> MCPServerDetails:
+    """
+    Returns the MCP server to contact for a test or tools-list call, with masked secrets restored from the
+    stored server of the assistant or skill that owns it. The result is a copy for the call only; nothing is
+    persisted.
+    """
+    if assistant_id and skill_id:
+        raise ExtendedHTTPException(
+            code=status.HTTP_400_BAD_REQUEST,
+            message="Specify either assistant_id or skill_id, not both",
+            details="The MCP server can be resolved against one stored assistant or one stored skill.",
+            help="Send only the id of the entity that owns the MCP server.",
+        )
+
+    if not assistant_id and not skill_id:
+        offenders = find_masked_fields([mcp_server])
+        if offenders:
+            raise masked_secrets_error(offenders)
+        return mcp_server
+
+    owner = _mcp_owner_with_write_access(assistant_id, skill_id, user)
+    return restore_masked_secrets([mcp_server], owner.mcp_servers)[0]
 
 
 def validate_run_attributes_and_raise(request: AssistantChatRequest, user: User) -> None:
@@ -278,3 +371,16 @@ def _serve_workflow_stream(workflow: "WorkflowExecutor", generator_queue: Thread
             )
             yield f"{final_message.model_dump_json()}\n"
             break
+
+
+def normalize_mcp_config_ids_or_400(value) -> list[str] | None:
+    """Normalise the ``mcp_config_ids`` list filter; a bad shape or too many ids is a 400."""
+    try:
+        return normalize_mcp_config_ids(value)
+    except ValidationException as exc:
+        raise ExtendedHTTPException(
+            code=status.HTTP_400_BAD_REQUEST,
+            message="Invalid mcp_config_ids format",
+            details="mcp_config_ids must be a list of strings",
+            help="Check the mcp_config_ids filter format",
+        ) from exc

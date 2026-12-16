@@ -8,7 +8,7 @@
 |---|---|
 | Every route lives under `/v1/provisioning`, in a resource sub-router of `routers/provisioning/` included by the parent router | `routers/provisioning/__init__.py` (`router.include_router(...)`) |
 | The parent router applies `authenticate` then `provisioning_clients_only`; its routes are also the clients' allowlist, so a route added under it is reachable by clients and a client gets 403 anywhere else | `security/provisioning_access.py` (`provisioning_clients_only`, `set_provisioning_routes`, `enforce_provisioning_scope`) |
-| The router is mounted only when `PROVISIONING_API_ENABLED` and `ENABLE_USER_MANAGEMENT` are both true | `mount_provisioning_api` |
+| The router is mounted only when `PROVISIONING_API_ENABLED` is true | `mount_provisioning_api` |
 
 ## Client Registry
 
@@ -34,6 +34,7 @@ A client that creates projects with budgets needs both management permissions. A
 | A route declares exactly one permission: `Depends(RequirePermission(...))` | `routers/provisioning/budgets.py`; pinned by `test_every_provisioning_route_declares_one_permission_after_guards` in `tests/codemie/rest_api/routers/test_provisioning_router.py` |
 | A permission the target state triggers is checked with `require_permission(client, permission, actor_user_id)` in the service's check phase, before anything is written. Never add a second dependency or a second 403 path | `ProvisioningBudgetService._check_project` requires `manage-projects` when the project is missing or the `project` block names a cost center or admins |
 | The route's 403 description names every condition that can produce it | `_WRITE_RESPONSES` in `budgets.py` |
+| With `IDP_MANAGED_ENABLED` on, the identity provider owns projects and their membership: a call that would create a project or assign project admins is refused in the check phase with the lock's 403 (`idp_lock_error()`), after the permission check and before any write. Budgets and cost centers of existing projects work as before; with the switch off nothing changes. A new endpoint that creates projects or changes membership must make the same refusal | `refuse_idp_owned_changes` in `provisioning_budget_service.py` |
 
 ## Paths, Bodies And Methods
 

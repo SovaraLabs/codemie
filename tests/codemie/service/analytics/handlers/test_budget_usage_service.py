@@ -23,7 +23,18 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
 
+from codemie.repository.application_repository import application_repository
+from codemie.repository.budget_repository import budget_repository
+from codemie.repository.project_budget_repository import (
+    project_budget_assignment_repository,
+    project_member_budget_assignment_repository,
+)
+from codemie.repository.spend_logs_model import LiteLLMSpendLog
+from codemie.repository.spend_logs_repository import SpendLogsRepository
+from codemie.repository.user_project_repository import user_project_repository
 from codemie.service.analytics.handlers.budget_usage_service import (
     BudgetUsageService,
     _budget_category,
@@ -37,6 +48,7 @@ from codemie.service.budget.budget_enums import BudgetCategory
 from codemie.service.spend.coverage import Portion, SpendDimension, SpendResult, TimeRange
 from codemie.service.spend.identity_bridge import ResolvedIdentity
 from codemie.service.spend.ledger import PersonalHolder
+from codemie.service.spend.spend_service import spend_service
 
 MODULE = "codemie.service.analytics.handlers.budget_usage_service"
 
@@ -225,6 +237,14 @@ class TestBuildSpendingRow:
         assert row["current_spending"] is None
         assert row["spend_unavailable"] is True
 
+    def test_is_shared_limit_defaults_to_false(self):
+        row = _build_spending_row("proj", {"max_budget": 100.0, "budget_reset_at": None})
+        assert row["is_shared_limit"] is False
+
+    def test_is_shared_limit_is_carried_through_when_set(self):
+        row = _build_spending_row("proj", {"max_budget": 100.0, "budget_reset_at": None}, is_shared_limit=True)
+        assert row["is_shared_limit"] is True
+
 
 class TestBudgetCategory:
     """Tests for _budget_category."""
@@ -252,6 +272,12 @@ class TestBuildBudgetUsageRows:
         a = _assignment("b1", "platform")
         _, rows = _build_budget_usage_rows("user@example.com", [a], {"b1": _budget()}, {})
         assert rows[0]["project_name"] == "user@example.com"
+
+    def test_personal_rows_are_never_flagged_as_a_shared_limit(self):
+        """A personal budget belongs to this user alone, so its limit is never shared."""
+        a = _assignment("b1", "platform")
+        _, rows = _build_budget_usage_rows("user@example.com", [a], {"b1": _budget()}, {})
+        assert rows[0]["is_shared_limit"] is False
 
     def test_cli_category_appends_cli_suffix(self):
         a = _assignment("b2", "cli")
@@ -705,8 +731,10 @@ class TestBudgetUsageServiceGetBudgetUsage:
             await BudgetUsageService().get_budget_usage("user-1", "alice@example.com")
 
         refresh_overdue.assert_awaited_once()
-        repo.get_by_ids.assert_awaited_once()
-        assert len(sessions.sessions) == 1
+        # One read to reconcile, one expiry-filtered read after it; nothing else.
+        assert repo.get_by_ids.await_count == 2
+        assert repo.get_by_ids.await_args.kwargs == {"exclude_expired": True}
+        assert len(sessions.sessions) == 2
 
     @pytest.mark.asyncio
     async def test_no_session_is_held_while_the_provider_or_the_ledger_is_called(
@@ -736,9 +764,9 @@ class TestBudgetUsageServiceGetBudgetUsage:
             await BudgetUsageService().get_budget_usage("user-1", "alice@example.com")
 
         assert open_when_called == {"refresh_overdue": 0, "consumed_for_holders": 0}
-        (metadata_session,) = sessions.sessions
+        metadata_session, reread_session = sessions.sessions
         assert repo.get_user_category_assignments.await_args.args[0] is metadata_session
-        assert repo.get_by_ids.await_args.args[0] is metadata_session
+        assert repo.get_by_ids.await_args.args[0] is reread_session
         assert resolve_identity.await_args.args == (metadata_session, "user-1")
         asked_holders, _ = port.consumed_for_holders.await_args.args
         assert asked_holders == [PersonalHolder(user_id="user-1", category=BudgetCategory.PLATFORM, aliases=ALIASES)]
@@ -781,7 +809,7 @@ class TestBudgetUsageServiceGetBudgetUsage:
             _, rows = await BudgetUsageService().get_budget_usage("user-1", "alice@example.com")
 
         assert [row["project_name"] for row in rows] == ["alice@example.com", "proj-a"]
-        project_rows.assert_awaited_once_with("user-1", effective_limits=True, with_reset=True)
+        project_rows.assert_awaited_once_with("user-1", effective_limits=True, with_reset=True, exclude_expired=True)
 
     @pytest.mark.asyncio
     async def test_a_failed_project_read_still_returns_the_personal_rows(self, project_rows):
@@ -796,6 +824,212 @@ class TestBudgetUsageServiceGetBudgetUsage:
             _, rows = await BudgetUsageService().get_budget_usage("user-1", "alice@example.com")
 
         assert [row["project_name"] for row in rows] == ["alice@example.com"]
+
+
+PAST_RESET_AT = "2020-01-01T00:00:00Z"
+
+
+class TestExpiredBudgetsAreHidden:
+    """A budget whose reset time has passed is omitted from the usage table, by the queries."""
+
+    @pytest.fixture(autouse=True)
+    def _environment(self):
+        with (
+            patch(f"{MODULE}.get_async_session", _SessionTracker()),
+            patch(
+                f"{MODULE}.daily_budget_reset_reconciliation_service.refresh_overdue",
+                new_callable=AsyncMock,
+                return_value=set(),
+            ) as refresh,
+            patch(
+                f"{MODULE}.resolve_identity", new_callable=AsyncMock, return_value=ResolvedIdentity("user-1", ALIASES)
+            ),
+            patch.object(
+                BudgetUsageService, "_resolve_default_project", new_callable=AsyncMock, return_value=(None, False)
+            ),
+        ):
+            self.refresh = refresh
+            yield
+
+    @staticmethod
+    def _repo(assignments, budgets_map):
+        """A repository whose filtered read drops the budgets whose reset is in the past."""
+        repo = MagicMock()
+        repo.get_user_category_assignments = AsyncMock(return_value=assignments)
+
+        async def get_by_ids(session, ids, exclude_expired=False):
+            return {
+                i: budgets_map[i]
+                for i in ids
+                if i in budgets_map
+                and not (exclude_expired and budgets_map[i].budget_reset_at and budgets_map[i].budget_reset_at < "2025")
+            }
+
+        repo.get_by_ids = AsyncMock(side_effect=get_by_ids)
+        return repo
+
+    async def _run(self, assignments, budgets_map, project_rows=()):
+        repo = self._repo(assignments, budgets_map)
+        with (
+            patch("codemie.repository.budget_repository.budget_repository", repo),
+            patch(_MSS) as member_spend,
+            patch.object(BudgetUsageService, "_consumed_per_budget", new_callable=AsyncMock, return_value={}),
+        ):
+            member_spend.get_user_project_rows = AsyncMock(return_value=list(project_rows))
+            result = await BudgetUsageService().get_budget_usage("user-1", "alice")
+        self.repo, self.project_rows_call = repo, member_spend.get_user_project_rows
+        return result
+
+    @pytest.mark.asyncio
+    async def test_expired_personal_budget_is_omitted(self):
+        _, rows = await self._run([_assignment("b1")], {"b1": _budget(reset_at=PAST_RESET_AT)})
+
+        assert rows == []
+
+    @pytest.mark.asyncio
+    async def test_active_and_no_reset_personal_budgets_are_kept(self):
+        _, rows = await self._run(
+            [_assignment("b1"), _assignment("b2", "cli")], {"b1": _budget(), "b2": _budget(reset_at=None)}
+        )
+
+        assert [r["project_name"] for r in rows] == ["alice", "alice (cli)"]
+
+    @pytest.mark.asyncio
+    async def test_the_filtered_read_runs_after_the_reconciliation(self):
+        order = []
+        self.refresh.side_effect = lambda budgets: order.append("refresh") or set()
+        repo = self._repo([_assignment("b1")], {"b1": _budget()})
+        inner = repo.get_by_ids.side_effect
+
+        async def recording(session, ids, exclude_expired=False):
+            order.append(f"read(exclude_expired={exclude_expired})")
+            return await inner(session, ids, exclude_expired)
+
+        repo.get_by_ids.side_effect = recording
+        with (
+            patch("codemie.repository.budget_repository.budget_repository", repo),
+            patch(_MSS) as member_spend,
+            patch.object(BudgetUsageService, "_consumed_per_budget", new_callable=AsyncMock, return_value={}),
+        ):
+            member_spend.get_user_project_rows = AsyncMock(return_value=[])
+            await BudgetUsageService().get_budget_usage("user-1", "alice")
+
+        assert order == ["read(exclude_expired=False)", "refresh", "read(exclude_expired=True)"]
+
+    @pytest.mark.asyncio
+    async def test_an_overdue_budget_the_refresh_renewed_stays(self):
+        """Overdue at the first read, renewed by the reconciliation: the post-refresh read sees the new reset."""
+        budgets = {"b1": _budget(reset_at=PAST_RESET_AT)}
+        self.refresh.side_effect = lambda b: budgets.update(b1=_budget()) or {"b1"}
+
+        _, rows = await self._run([_assignment("b1")], budgets)
+
+        assert [r["project_name"] for r in rows] == ["alice"]
+
+    @pytest.mark.asyncio
+    async def test_projects_are_read_with_expired_excluded(self):
+        project = _project_spend_row("alpha", platform_reset_at=RESET_AT)
+
+        _, rows = await self._run([], {}, [project])
+
+        assert [r["project_name"] for r in rows] == ["alpha"]
+        assert self.project_rows_call.await_args.kwargs["exclude_expired"] is True
+
+
+class _SyncSessionAsAsync:
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    async def execute(self, statement):
+        return self._session.execute(statement)
+
+
+class TestAProjectCallThePersonPaidForIsInThePersonalRowOnly:
+    """Both readers behind the endpoint over one ledger: personal rows and project rows share no money."""
+
+    MEMBER = "codemie.service.analytics.handlers.member_spend_service"
+    ENFORCING = "codemie.service.settings.settings.SettingsService.get_projects_enforcing_member_spend_limits"
+
+    @staticmethod
+    def _call_in_alpha(request_id: str, spend: str, end_user: str) -> LiteLLMSpendLog:
+        in_period = PERIOD.start + timedelta(days=9)
+        return LiteLLMSpendLog(
+            request_id=request_id,
+            start_time=in_period,
+            end_time=in_period,
+            spend=Decimal(spend),
+            status="success",
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            attr_source="explicit",
+            attr_form="project_scoped",
+            attr_project="alpha",
+            attr_category=BudgetCategory.PLATFORM.value,
+            attr_user_id="user-1",
+            end_user=end_user,
+        )
+
+    @pytest.fixture
+    def ledger(self):
+        engine = create_engine("sqlite://")
+        LiteLLMSpendLog.metadata.create_all(engine, tables=[LiteLLMSpendLog.__table__])
+        with Session(engine) as sync_session:
+            sync_session.add_all(
+                [
+                    self._call_in_alpha("funded", "1.00", "codemie:project:alpha:category:platform:user:user-1"),
+                    self._call_in_alpha("personally-paid", "8.00", "alice@example.com"),
+                ]
+            )
+            sync_session.commit()
+
+            async def read(holders, period):
+                sums = await SpendLogsRepository().sum_for_holders(_SyncSessionAsAsync(sync_session), holders, period)
+                return {holder: SpendResult(figure=figure) for holder, figure in sums.items()}
+
+            yield read
+
+    @pytest.mark.asyncio
+    async def test_the_amount_is_absent_from_the_project_row(self, ledger):
+        project_budget = SimpleNamespace(**vars(_budget()), created_at=None, spend_reset_at=None)
+        budgets = {"b1": _budget(), "pb-1": project_budget}
+        in_alpha = SimpleNamespace(project_name="alpha", budget_category="platform", budget_id="pb-1")
+        patches = [
+            patch(f"{MODULE}.get_async_session", _SessionTracker()),
+            patch(f"{self.MEMBER}.get_async_session", _SessionTracker()),
+            patch(
+                f"{MODULE}.daily_budget_reset_reconciliation_service.refresh_overdue",
+                new=AsyncMock(return_value=set()),
+            ),
+            patch(f"{MODULE}.resolve_identity", new=AsyncMock(return_value=ResolvedIdentity("user-1", ALIASES))),
+            patch.object(BudgetUsageService, "_resolve_default_project", new=AsyncMock(return_value=(None, False))),
+            patch(self.ENFORCING, return_value=set()),
+            patch.object(user_project_repository, "aget_by_user_id", AsyncMock(return_value=[_membership("alpha")])),
+            patch.object(application_repository, "aget_personal_project_names", AsyncMock(return_value=set())),
+            patch.object(project_member_budget_assignment_repository, "get_active_by_user", AsyncMock(return_value=[])),
+            patch.object(
+                project_budget_assignment_repository, "get_active_for_projects", AsyncMock(return_value=[in_alpha])
+            ),
+            patch.object(
+                budget_repository, "get_user_category_assignments", AsyncMock(return_value=[_assignment("b1")])
+            ),
+            patch.object(
+                budget_repository,
+                "get_by_ids",
+                AsyncMock(side_effect=lambda session, ids, **_: {i: budgets[i] for i in ids}),
+            ),
+            patch.object(budget_repository, "get_expired_budget_ids", AsyncMock(return_value=set())),
+            patch.object(spend_service, "consumed_for_holders", new=AsyncMock(side_effect=ledger)),
+        ]
+        with contextlib.ExitStack() as stack:
+            for active in patches:
+                stack.enter_context(active)
+            _, rows = await BudgetUsageService().get_budget_usage("user-1", "alice@example.com")
+
+        assert {row["project_name"]: row["current_spending"] for row in rows} == {
+            "alice@example.com": 8.0,
+            "alpha": 1.0,
+        }
 
 
 class TestExpandProjectRows:
@@ -850,6 +1084,18 @@ class TestExpandProjectRows:
         platform_row = next(r for r in _expand_project_rows([row]) if r["project_name"] == "p")
         assert platform_row["current_spending"] is None
         assert platform_row["spend_unavailable"] is True
+
+    def test_expand_row_without_percent_spend_is_not_flagged_as_shared(self):
+        """No `<category>_percent_spend` means the limit is this member's own cap, not the pool."""
+        rows = _expand_project_rows([self._project_row("p")])
+        assert all(r["is_shared_limit"] is False for r in rows)
+
+    def test_expand_row_with_percent_spend_is_flagged_as_shared(self):
+        """`member_spend_service` sets `<category>_percent_spend` exactly when `limit` is the
+        project's whole pooled budget rather than a member-specific cap (`_apply_unenforced_limit`)."""
+        row = self._project_row("p", platform_percent_spend=1.0)
+        platform_row = next(r for r in _expand_project_rows([row]) if r["project_name"] == "p")
+        assert platform_row["is_shared_limit"] is True
 
 
 _UPR = "codemie.repository.user_project_repository.user_project_repository"
@@ -910,13 +1156,19 @@ class TestGetBudgetUsageDefaultFlagAndOrdering:
 
     @pytest.mark.asyncio
     async def test_default_project_rows_first_and_flagged(self):
-        projects = [_project_spend_row("alpha"), _project_spend_row("zeta", cli=1.0, cli_limit=5.0)]
+        projects = [
+            _project_spend_row("alpha", platform_percent_spend=10.0),
+            _project_spend_row("zeta", cli=1.0, cli_limit=5.0),
+        ]
         memberships = [_membership("alpha"), _membership("zeta", is_default=True)]
 
         _, rows = await self._run(projects, memberships)
 
         assert [r["project_name"] for r in rows] == ["zeta", "zeta (cli)", "alice", "alpha"]
         assert [r["is_default"] for r in rows] == [True, True, False, False]
+        # "alpha" carries platform_percent_spend, i.e. its limit is the project's shared pool;
+        # "zeta"/"zeta (cli)" are member-specific caps, and the personal row "alice" is never shared.
+        assert [r["is_shared_limit"] for r in rows] == [False, False, False, True]
 
     @pytest.mark.asyncio
     async def test_personal_default_puts_personal_rows_first_and_flagged(self):
@@ -955,6 +1207,12 @@ class TestGetBudgetUsageDefaultFlagAndOrdering:
         columns, _ = await self._run([], [])
 
         assert "is_default" not in [c["id"] for c in columns]
+
+    @pytest.mark.asyncio
+    async def test_columns_include_is_shared_limit(self):
+        columns, _ = await self._run([], [])
+
+        assert "is_shared_limit" in [c["id"] for c in columns]
 
 
 class TestExpandProjectRowsPercentAndDefault:

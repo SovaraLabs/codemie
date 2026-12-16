@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import json
+from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,9 +21,12 @@ import yaml
 from fastapi import status
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport
+from sqlalchemy.exc import SQLAlchemyError
+
+from codemie_tools.base.file_object import FileObject
 
 from codemie.core.constants import DEMO_PROJECT
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ModelNotSelectableError
 from codemie.core.models import AssistantChatRequest
 from codemie.core.workflow_models import (
     WorkflowConfig,
@@ -32,6 +36,7 @@ from codemie.core.workflow_models import (
     WorkflowEvaluationRequest,
     WorkflowMode,
 )
+from codemie.core.workflow_models.workflow_models import WorkflowAssistant
 
 from codemie.configs import config
 from codemie.configs.llm_config import LLMModel
@@ -45,9 +50,15 @@ from codemie.service.file_service.mermaid_service import (
     MermaidNotConfiguredError,
     MermaidServiceUnavailableError,
 )
+from codemie.workflows.validation.line_lookup import ValidationSourceContext
+from codemie.service.workflow import save_validation
 from codemie.workflows.workflow import WorkflowExecutor
+from codemie.service.workflow.save_validation import SaveValidationResult
+from codemie.workflows.validation.contract_issues import ContractIssues
 
 CREATE_DIAGRAM_PATH = "/v1/workflows/diagram"
+_VALID_SAVE = SaveValidationResult([], None, 0)
+_COMPILED = (MagicMock(), MagicMock())  # (graph, contract report) as WorkflowExecutor.validate_workflow_with_report
 
 client = TestClient(app)
 
@@ -267,6 +278,41 @@ async def test_list_workflows_with_id_filter(mock_index_workflows, projects, req
 
 
 @pytest.mark.asyncio
+@patch("codemie.service.workflow_config.workflow_config_index_service.WorkflowConfigIndexService.run")
+async def test_list_workflows_normalises_mcp_config_ids_filter(mock_index_workflows, request_header):
+    mock_index_workflows.return_value = {"data": [], "pagination": {"page": 0, "pages": 0, "total": 0, "per_page": 10}}
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.get(
+            "/v1/workflows",
+            params={"filters": json.dumps({"mcp_config_ids": " cfg-1 "})},
+            headers=request_header,
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert mock_index_workflows.call_args.kwargs["filters"] == {"mcp_config_ids": ["cfg-1"]}
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.workflow_config.workflow_config_index_service.WorkflowConfigIndexService.run")
+@pytest.mark.parametrize("bad_value", [5, {"a": 1}, [1, 2], [f"cfg-{i}" for i in range(401)]])
+async def test_list_workflows_rejects_malformed_mcp_config_ids_with_400(
+    mock_index_workflows, request_header, bad_value
+):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.get(
+            "/v1/workflows",
+            params={"filters": json.dumps({"mcp_config_ids": bad_value})},
+            headers=request_header,
+        )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    mock_index_workflows.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_get_workflow_by_id(workflow_config, request_header):
     with (
         patch(
@@ -322,8 +368,10 @@ async def test_get_workflow_by_id_access_denied(workflow_config, request_header)
 
 @pytest.mark.asyncio
 @patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
-async def test_create_workflow(mock_get_guardrail_assignments, create_workflow_request, request_header):
+@pytest.mark.parametrize("linker_enabled", [False, True])
+async def test_create_workflow(mock_get_guardrail_assignments, create_workflow_request, request_header, linker_enabled):
     with (
+        patch.object(config, "WORKFLOW_CONTRACT_LINKING_ENABLED", linker_enabled),
         patch(
             "codemie.service.workflow_service.WorkflowService.create_workflow",
             return_value=workflow_config_data,
@@ -332,7 +380,9 @@ async def test_create_workflow(mock_get_guardrail_assignments, create_workflow_r
             "codemie.service.workflow_service.WorkflowService.save_workflow_schema",
         ),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow") as workflow_executor,
+        patch(
+            "codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED
+        ) as workflow_executor,
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -348,10 +398,12 @@ async def test_create_workflow(mock_get_guardrail_assignments, create_workflow_r
         # and rewrites yaml_config from the parsed objects before validating - mirror that here.
         expected_config = WorkflowConfig(**create_workflow_request.model_dump())
         expected_config.parse_execution_config()
-        workflow_router._normalize_workflow_model_ids(expected_config, user)
-        workflow_router._rewrite_yaml_config_from_objects(expected_config)
-        workflow_executor.assert_called_once_with(workflow_config=expected_config, user=user, error_format='string')
-        assert workflow_executor.call_args.kwargs["workflow_config"].yaml_config == create_workflow_request.yaml_config
+        save_validation.normalize_workflow_model_ids(expected_config, user)
+        save_validation.rewrite_yaml_config_from_objects(expected_config)
+        workflow_executor.assert_called_once()
+        assert workflow_executor.call_args.args == (expected_config, user, "string", linker_enabled)
+        assert isinstance(workflow_executor.call_args.kwargs["source_context"], ValidationSourceContext)
+        assert workflow_executor.call_args.args[0].yaml_config == create_workflow_request.yaml_config
 
 
 yaml_config_with_foreign_keys = """
@@ -442,7 +494,7 @@ states:
 def test_rewrite_yaml_config_stores_foreign_keys_byte_for_byte():
     config = _rewrite_from_yaml(yaml_config_with_foreign_keys)
 
-    workflow_router._rewrite_yaml_config_from_objects(config)
+    save_validation.rewrite_yaml_config_from_objects(config)
 
     assert config.yaml_config == yaml_config_with_foreign_keys
 
@@ -450,7 +502,7 @@ def test_rewrite_yaml_config_stores_foreign_keys_byte_for_byte():
 def test_rewrite_yaml_config_stores_minimal_yaml_byte_for_byte_without_defaults():
     config = _rewrite_from_yaml(minimal_yaml_config)
 
-    workflow_router._rewrite_yaml_config_from_objects(config)
+    save_validation.rewrite_yaml_config_from_objects(config)
 
     assert config.yaml_config == minimal_yaml_config
     loaded = yaml.safe_load(config.yaml_config)
@@ -463,7 +515,7 @@ def test_rewrite_yaml_config_changes_only_normalized_model_ids():
     config = _rewrite_from_yaml(yaml_config_with_foreign_keys)
     config.assistants[0].model = "gpt-4o-2024-11-20"
 
-    workflow_router._rewrite_yaml_config_from_objects(config)
+    save_validation.rewrite_yaml_config_from_objects(config)
 
     expected = yaml.safe_load(yaml_config_with_foreign_keys)
     expected["assistants"][0]["model"] = "gpt-4o-2024-11-20"
@@ -474,7 +526,7 @@ def test_rewrite_yaml_config_changes_only_normalized_model_ids():
 def test_rewrite_yaml_config_tolerates_missing_or_non_mapping_yaml(raw_yaml):
     config = WorkflowConfig(id="wf", name="wf", description="d", project="demo", yaml_config=raw_yaml)
 
-    workflow_router._rewrite_yaml_config_from_objects(config)
+    save_validation.rewrite_yaml_config_from_objects(config)
 
     assert config.yaml_config == raw_yaml
 
@@ -567,7 +619,7 @@ async def test_create_workflow_persists_minimal_yaml_as_sent(
             "codemie.workflows.workflow.WorkflowExecutor.create_executor",
             return_value=MagicMock(_init_workflow=MagicMock(return_value=None)),
         ),
-        patch("codemie.rest_api.routers.workflow.llm_service.get_allowed_chat_models", return_value=[]),
+        patch("codemie.service.workflow.save_validation.llm_service.get_allowed_chat_models", return_value=[]),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -601,8 +653,8 @@ async def test_create_workflow_changes_only_normalized_model_in_persisted_yaml(
             "codemie.workflows.workflow.WorkflowExecutor.create_executor",
             return_value=MagicMock(_init_workflow=MagicMock(return_value=None)),
         ),
-        patch("codemie.rest_api.routers.workflow.llm_service.get_allowed_chat_models", return_value=catalog),
-        patch("codemie.rest_api.routers.workflow._get_project_for_workflow", return_value=None),
+        patch("codemie.service.workflow.save_validation.llm_service.get_allowed_chat_models", return_value=catalog),
+        patch("codemie.service.workflow.save_validation._get_project_for_workflow", return_value=None),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -633,10 +685,10 @@ async def test_create_workflow_reports_consumer_slot_warnings(
         ),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
         patch(
-            "codemie.rest_api.routers.workflow.collect_consumer_slot_integration_warnings",
+            "codemie.service.workflow.save_validation.collect_consumer_slot_integration_warnings",
             return_value=[warning],
         ),
     ):
@@ -659,11 +711,12 @@ async def test_create_workflow_script_step_warning_is_advisory(
     warning = {"kind": "tool_access_owner_integration", "step_id": "s1", "tool_name": "t", "integration_alias": "a"}
     collector_patch = (
         patch(
-            "codemie.rest_api.routers.workflow.collect_tool_access_owner_integration_warnings", return_value=[warning]
+            "codemie.service.workflow.save_validation.collect_tool_access_owner_integration_warnings",
+            return_value=[warning],
         )
         if script_collector == "returns"
         else patch(
-            "codemie.rest_api.routers.workflow.collect_tool_access_owner_integration_warnings",
+            "codemie.service.workflow.save_validation.collect_tool_access_owner_integration_warnings",
             side_effect=RuntimeError("boom"),
         )
     )
@@ -671,10 +724,12 @@ async def test_create_workflow_script_step_warning_is_advisory(
         patch("codemie.service.workflow_service.WorkflowService.create_workflow", return_value=workflow_config_data),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.service.workflow.save_validation._marketplace_service"),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
-        patch("codemie.rest_api.routers.workflow.collect_consumer_slot_integration_warnings", return_value=[]),
-        collector_patch as collector,
+        patch("codemie.service.workflow.save_validation.contract_linking_enabled", return_value=True),
+        patch("codemie.service.workflow.save_validation.collect_consumer_slot_integration_warnings", return_value=[]),
+        collector_patch,
     ):
         mock_get_guardrail_assignments.return_value = None
 
@@ -684,7 +739,68 @@ async def test_create_workflow_script_step_warning_is_advisory(
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["warnings"] == ([warning] if script_collector == "returns" else [])
-    assert collector.call_args.kwargs["treat_as_global"] == bool(workflow_config_data.is_global)
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.workflow.save_validation.llm_service.assert_model_selectable")
+@patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+async def test_create_workflow_rejects_unselectable_model(
+    mock_get_guardrail_assignments, mock_assert_selectable, create_workflow_request, request_header
+):
+    """A create request whose assistant references an unselectable model is rejected with 400."""
+    mock_get_guardrail_assignments.return_value = None
+    mock_assert_selectable.side_effect = ModelNotSelectableError("bad-model", "model is deprecated")
+
+    request = create_workflow_request.model_copy(
+        update={"yaml_config": test_yaml_config.replace("gpt-4o-2024-11-20", "bad-model")}
+    )
+
+    with (
+        patch(
+            "codemie.service.workflow_service.WorkflowService.create_workflow",
+            return_value=workflow_config_data,
+        ),
+        patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post("/v1/workflows", json=request.model_dump(), headers=request_header)
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    response_json = response.json()
+    assert response_json["error"]["message"] == "Model not selectable"
+    assert "bad-model" in response_json["error"]["details"]
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+async def test_create_workflow_with_selectable_model_succeeds(
+    mock_get_guardrail_assignments, create_workflow_request, request_header
+):
+    """A create request whose assistant references a model that is not flagged unselectable still succeeds."""
+    mock_get_guardrail_assignments.return_value = None
+
+    request = create_workflow_request.model_copy(update={"assistants": [WorkflowAssistant(id="a1", model="gpt-4o")]})
+
+    with (
+        patch(
+            "codemie.service.workflow_service.WorkflowService.create_workflow",
+            return_value=workflow_config_data,
+        ),
+        patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post("/v1/workflows", json=request.model_dump(), headers=request_header)
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["message"] == "Workflow created successfully"
 
 
 @pytest.mark.asyncio
@@ -694,7 +810,7 @@ async def test_create_autonomous_workflow(create_autonomous_workflow_request, re
             "codemie.service.workflow_service.WorkflowService.create_workflow",
             return_value=workflow_config_data,
         ),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
@@ -722,7 +838,8 @@ async def test_update_workflow(
         patch("codemie.service.workflow_service.WorkflowService.get_workflow", return_value=workflow_config),
         patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data),
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ) as mock_validate,
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
@@ -740,6 +857,96 @@ async def test_update_workflow(
         assert result == "Workflow updated successfully"
         mock_validate.assert_called_once()
         assert response.json()["data"] == workflow_config_data.model_dump()
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.workflow.save_validation.llm_service.assert_model_selectable")
+@patch("codemie.core.ability.Ability.can")
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+async def test_update_workflow_rejects_unselectable_model(
+    mock_get_wf, mock_ability, mock_assert_selectable, workflow_config, update_workflow_request, request_header
+):
+    """An update request whose yaml_config assistant references an unselectable model is rejected with 400,
+    preserving the "Model not selectable" message and the offending base_name in `details` - the same
+    contract create_workflow already provides (CR-009 fix: the guard's ExtendedHTTPException must be
+    re-raised as-is instead of being re-wrapped by the generic `except Exception` handler, which would
+    otherwise discard its message/details since ExtendedHTTPException never calls super().__init__()).
+    """
+    mock_get_wf.return_value = workflow_config
+    mock_ability.return_value = True
+    mock_assert_selectable.side_effect = ModelNotSelectableError("gpt-4o-2024-11-20", "model is deprecated")
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.put(
+            f"/v1/workflows/{workflow_config.id}",
+            json=update_workflow_request.model_dump(),
+            headers=request_header,
+        )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json()["error"]["message"] == "Model not selectable"
+    assert "gpt-4o-2024-11-20" in response.json()["error"]["details"]
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.workflow.save_validation.llm_service.assert_model_selectable")
+@patch("codemie.core.ability.Ability.can")
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+async def test_validate_workflow_rejects_unselectable_model(
+    mock_get_wf, mock_ability, mock_assert_selectable, workflow_config, update_workflow_request, request_header
+):
+    """The dry-run validate endpoint must reject an unselectable model the same way update_workflow does,
+    so a workflow that passes validation is not then rejected on save."""
+    mock_get_wf.return_value = workflow_config
+    mock_ability.return_value = True
+    mock_assert_selectable.side_effect = ModelNotSelectableError("gpt-4o-2024-11-20", "model is deprecated")
+
+    with patch("codemie.rest_api.routers.workflow._run_pre_persist_update_validation") as mock_pre_persist:
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post(
+                f"/v1/workflows/{workflow_config.id}/validate",
+                json=update_workflow_request.model_dump(),
+                headers=request_header,
+            )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json()["error"]["message"] == "Model not selectable"
+    assert "gpt-4o-2024-11-20" in response.json()["error"]["details"]
+    mock_pre_persist.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("codemie.core.ability.Ability.can")
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+@patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+async def test_update_workflow_with_selectable_model_succeeds(
+    mock_get_guardrail_assignments, mock_get_wf, mock_ability, workflow_config, update_workflow_request, request_header
+):
+    """An update request whose yaml_config assistant model is not flagged unselectable still succeeds."""
+    mock_get_guardrail_assignments.return_value = None
+    mock_get_wf.return_value = workflow_config
+    mock_ability.return_value = True
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.get_workflow", return_value=workflow_config),
+        patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data),
+        patch("codemie.service.workflow.save_validation.validate", return_value=_VALID_SAVE),
+        patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.put(
+                f"/v1/workflows/{workflow_config.id}",
+                json=update_workflow_request.model_dump(),
+                headers=request_header,
+            )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["message"] == "Workflow updated successfully"
 
 
 @pytest.mark.asyncio
@@ -844,7 +1051,7 @@ async def test_update_workflow_persists_minimal_yaml_as_sent(
             "codemie.workflows.workflow.WorkflowExecutor.create_executor",
             return_value=MagicMock(_init_workflow=MagicMock(return_value=None)),
         ),
-        patch("codemie.rest_api.routers.workflow.llm_service.get_allowed_chat_models", return_value=[]),
+        patch("codemie.service.workflow.save_validation.llm_service.get_allowed_chat_models", return_value=[]),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -884,8 +1091,8 @@ async def test_update_workflow_changes_only_normalized_model_in_persisted_yaml(
             "codemie.workflows.workflow.WorkflowExecutor.create_executor",
             return_value=MagicMock(_init_workflow=MagicMock(return_value=None)),
         ),
-        patch("codemie.rest_api.routers.workflow.llm_service.get_allowed_chat_models", return_value=catalog),
-        patch("codemie.rest_api.routers.workflow._get_project_for_workflow", return_value=None),
+        patch("codemie.service.workflow.save_validation.llm_service.get_allowed_chat_models", return_value=catalog),
+        patch("codemie.service.workflow.save_validation._get_project_for_workflow", return_value=None),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -960,8 +1167,9 @@ async def test_update_workflow_pins_id_from_path_param(
 
     captured: list = []
 
-    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None):
+    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None, request_dump=None):
         captured.append(proposed)
+        return _VALID_SAVE
 
     with (
         patch(
@@ -1005,8 +1213,9 @@ async def test_update_workflow_ignores_mismatched_body_id(
 
     captured: list = []
 
-    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None):
+    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None, request_dump=None):
         captured.append(proposed)
+        return _VALID_SAVE
 
     with (
         patch(
@@ -1045,7 +1254,8 @@ async def test_update_workflow_exception(mock_get_wf, mock_ability, update_workf
             side_effect=Exception("Update failed"),
         ),
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ),
     ):
         transport = ASGITransport(app=app)
@@ -1081,7 +1291,7 @@ async def test_update_published_workflow_with_external_assistant_blocked(
     mock_ability.return_value = True
 
     with patch(
-        "codemie.service.workflow_service.WorkflowService.validate_for_update",
+        "codemie.service.workflow.save_validation.validate",
         side_effect=ValidationException("Marketplace workflows cannot use external (non-virtual) assistants or skills"),
     ):
         transport = ASGITransport(app=app)
@@ -1114,10 +1324,10 @@ async def test_update_non_published_workflow_skips_marketplace_validation(
     mock_get_wf.return_value = workflow_config_data  # is_global=False
     mock_ability.return_value = True
 
-    mock_validate: MagicMock = MagicMock()
+    mock_validate: MagicMock = MagicMock(return_value=_VALID_SAVE)
 
     with (
-        patch("codemie.service.workflow_service.WorkflowService.validate_for_update", mock_validate),
+        patch("codemie.service.workflow.save_validation.validate", mock_validate),
         patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
@@ -1425,7 +1635,7 @@ async def test_create_workflow_calls_project_access_check(
             "codemie.service.workflow_service.WorkflowService.save_workflow_schema",
         ),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
         patch("codemie.rest_api.routers.workflow.project_access_check") as mock_project_access_check,
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -1448,7 +1658,10 @@ async def test_update_workflow_calls_project_access_check(
         patch("codemie.service.workflow_service.WorkflowService.get_workflow", return_value=workflow_config),
         patch("codemie.core.ability.Ability.can", return_value=True),
         patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch(
+            "codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report",
+            return_value=(MagicMock(), MagicMock()),
+        ),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
         patch("codemie.rest_api.routers.workflow.project_access_check") as mock_project_access_check,
@@ -1480,7 +1693,7 @@ async def test_create_workflow_project_access_denied(create_workflow_request, re
             "codemie.service.workflow_service.WorkflowService.save_workflow_schema",
         ),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
         patch(
             "codemie.rest_api.routers.workflow.project_access_check",
             side_effect=ExtendedHTTPException(
@@ -1519,7 +1732,7 @@ async def test_update_workflow_project_access_denied(workflow_config, update_wor
         patch("codemie.service.workflow_service.WorkflowService.get_workflow", return_value=workflow_config),
         patch("codemie.core.ability.Ability.can", return_value=True),
         patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=None) as mock_update,
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
         patch(
@@ -1767,7 +1980,8 @@ async def test_validate_workflow_valid_config(mock_get_wf, mock_ability, update_
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ) as mock_validate,
         patch("codemie.service.workflow_service.WorkflowService.update_workflow") as mock_update,
         patch("codemie.rest_api.routers.workflow.project_access_check"),
@@ -1796,7 +2010,7 @@ async def test_validate_workflow_missing_assistant(mock_get_wf, mock_ability, up
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
             side_effect=ValidationException("Assistant 'missing-id' does not exist"),
         ),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
@@ -1873,7 +2087,7 @@ async def test_validate_workflow_load_error_not_mapped_to_404(
 @pytest.mark.asyncio
 @patch("codemie.core.ability.Ability.can")
 @patch("codemie.service.workflow_service.WorkflowService.get_workflow")
-async def test_validate_global_workflow_calls_validate_for_update(
+async def test_validate_global_workflow_calls_save_validation(
     mock_get_wf, mock_ability, update_workflow_request, request_header
 ):
     published_workflow = WorkflowConfig(
@@ -1889,7 +2103,8 @@ async def test_validate_global_workflow_calls_validate_for_update(
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ) as mock_validate,
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
@@ -1932,7 +2147,8 @@ async def test_update_workflow_guardrail_sync_403_wrapped_as_400(
     with (
         patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data),
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ),
         patch(
             "codemie.service.guardrail.guardrail_service.GuardrailService.sync_guardrail_assignments_for_entity",
@@ -1986,7 +2202,8 @@ async def test_update_workflow_guardrail_dry_run_blocks_persist(
             mock_update_workflow,
         ),
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
@@ -2021,8 +2238,9 @@ async def test_validate_workflow_proposed_id_set_from_path_param(
 
     captured: list = []
 
-    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None):
+    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None, request_dump=None):
         captured.append(proposed)
+        return _VALID_SAVE
 
     with (
         patch(
@@ -2059,8 +2277,6 @@ async def test_validate_workflow_returns_consumer_slot_warnings(
     request_header,
 ):
     """Validate endpoint must include advisory warnings so it is a faithful dry-run of update."""
-    from unittest.mock import AsyncMock
-
     mock_get_wf.return_value = workflow_config_data
     mock_ability.return_value = True
 
@@ -2068,12 +2284,8 @@ async def test_validate_workflow_returns_consumer_slot_warnings(
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
-        ),
-        patch(
-            "codemie.rest_api.routers.workflow._consumer_slot_warnings",
-            new_callable=AsyncMock,
-            return_value=expected_warnings,
+            "codemie.service.workflow.save_validation.validate",
+            return_value=SaveValidationResult(expected_warnings, None, 0),
         ),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
@@ -2104,8 +2316,9 @@ async def test_validate_workflow_ignores_mismatched_body_id(
 
     captured: list = []
 
-    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None):
+    def capture_validation(workflow, proposed, user, error_format, guardrail_assignments=None, request_dump=None):
         captured.append(proposed)
+        return _VALID_SAVE
 
     with (
         patch(
@@ -2149,7 +2362,8 @@ async def test_validate_workflow_dry_runs_guardrail_assignment_checks(
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ),
         patch("codemie.service.workflow_service.WorkflowService.update_workflow") as mock_update,
         patch(
@@ -2204,7 +2418,8 @@ async def test_validate_workflow_guardrail_403_wrapped_as_400(
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ),
         patch(
             "codemie.rest_api.routers.workflow.GuardrailService.sync_guardrail_assignments_for_entity",
@@ -2255,7 +2470,8 @@ async def test_pre_persist_guardrail_dry_run_uses_proposed_project_on_cross_proj
 
     with (
         patch(
-            "codemie.service.workflow_service.WorkflowService.validate_for_update",
+            "codemie.service.workflow.save_validation.validate",
+            return_value=_VALID_SAVE,
         ),
         patch("codemie.service.workflow_service.WorkflowService.update_workflow") as mock_update,
         patch(
@@ -2554,7 +2770,7 @@ async def _post_yaml_only_workflow(request_header, yaml_config, *, restricted: b
         patch("codemie.service.workflow_service.WorkflowService.create_workflow", return_value=workflow_config_data),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
@@ -2670,7 +2886,7 @@ async def test_create_workflow_open_mode_allows_handwritten_mcp_server(mock_guar
         patch("codemie.service.workflow_service.WorkflowService.create_workflow", return_value=workflow_config_data),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
@@ -2729,7 +2945,9 @@ async def test_create_workflow_dedupes_categories(request_header):
         patch(
             "codemie.rest_api.routers.workflow.category_service.validate_category_ids", return_value=["a", "b"]
         ) as mock_validate,
-        patch("codemie.rest_api.routers.workflow.WorkflowExecutor.validate_workflow"),
+        patch(
+            "codemie.rest_api.routers.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED
+        ),
         patch("codemie.rest_api.routers.workflow.workflow_service.create_workflow") as mock_create,
     ):
         mock_create.side_effect = RuntimeError("stop")
@@ -2816,7 +3034,9 @@ async def test_create_workflow_preserves_unavailable_assistant_models(
             "codemie.service.workflow_service.WorkflowService.save_workflow_schema",
         ),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
-        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow") as workflow_executor,
+        patch(
+            "codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED
+        ) as workflow_executor,
         patch("codemie.rest_api.routers.workflow.project_access_check"),
     ):
         mock_get_guardrail_assignments.return_value = None
@@ -2834,7 +3054,7 @@ async def test_create_workflow_preserves_unavailable_assistant_models(
         workflow_executor.assert_called_once()
 
 
-# ---- Script step owner-integration warning uses the stored global state ----
+# ---- Script step owner-integration warning does not depend on the global state ----
 
 
 _SCRIPT_STEP_WARNING = {
@@ -2850,7 +3070,7 @@ _SCRIPT_STEP_WARNING = {
 @patch("codemie.core.ability.Ability.can", return_value=True)
 @patch("codemie.service.workflow_service.WorkflowService.get_workflow")
 @patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
-async def test_update_workflow_script_step_warning_uses_stored_global_state(
+async def test_update_workflow_script_step_warning_ignores_global_state(
     mock_get_guardrail_assignments, mock_get_wf, _mock_ability, is_global, update_workflow_request, request_header
 ):
     mock_get_guardrail_assignments.return_value = None
@@ -2866,15 +3086,17 @@ async def test_update_workflow_script_step_warning_uses_stored_global_state(
 
     with (
         patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data),
-        patch("codemie.service.workflow_service.WorkflowService.validate_for_update"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.service.workflow.save_validation._marketplace_service"),
         patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
         patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
-        patch("codemie.rest_api.routers.workflow.collect_consumer_slot_integration_warnings", return_value=[]),
+        patch("codemie.service.workflow.save_validation.contract_linking_enabled", return_value=True),
+        patch("codemie.service.workflow.save_validation.collect_consumer_slot_integration_warnings", return_value=[]),
         patch(
-            "codemie.rest_api.routers.workflow.collect_tool_access_owner_integration_warnings",
+            "codemie.service.workflow.save_validation.collect_tool_access_owner_integration_warnings",
             return_value=[_SCRIPT_STEP_WARNING],
-        ) as collector,
+        ),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
@@ -2884,14 +3106,13 @@ async def test_update_workflow_script_step_warning_uses_stored_global_state(
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["warnings"] == [_SCRIPT_STEP_WARNING]
-    assert collector.call_args.kwargs["treat_as_global"] is is_global
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_global", [True, False])
 @patch("codemie.core.ability.Ability.can", return_value=True)
 @patch("codemie.service.workflow_service.WorkflowService.get_workflow")
-async def test_validate_workflow_script_step_warning_uses_stored_global_state(
+async def test_validate_workflow_script_step_warning_ignores_global_state(
     mock_get_wf, _mock_ability, is_global, update_workflow_request, request_header
 ):
     existing = WorkflowConfig(
@@ -2905,13 +3126,15 @@ async def test_validate_workflow_script_step_warning_uses_stored_global_state(
     mock_get_wf.return_value = existing
 
     with (
-        patch("codemie.service.workflow_service.WorkflowService.validate_for_update"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.service.workflow.save_validation._marketplace_service"),
         patch("codemie.rest_api.routers.workflow.project_access_check"),
-        patch("codemie.rest_api.routers.workflow.collect_consumer_slot_integration_warnings", return_value=[]),
+        patch("codemie.service.workflow.save_validation.contract_linking_enabled", return_value=True),
+        patch("codemie.service.workflow.save_validation.collect_consumer_slot_integration_warnings", return_value=[]),
         patch(
-            "codemie.rest_api.routers.workflow.collect_tool_access_owner_integration_warnings",
+            "codemie.service.workflow.save_validation.collect_tool_access_owner_integration_warnings",
             return_value=[_SCRIPT_STEP_WARNING],
-        ) as collector,
+        ),
     ):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
@@ -2923,7 +3146,6 @@ async def test_validate_workflow_script_step_warning_uses_stored_global_state(
 
     assert response.status_code == status.HTTP_200_OK
     assert response.json()["warnings"] == [_SCRIPT_STEP_WARNING]
-    assert collector.call_args.kwargs["treat_as_global"] is is_global
 
 
 from types import SimpleNamespace  # noqa: E402
@@ -2988,3 +3210,1082 @@ class TestGetPrebuiltWorkflowsSearchRelevance:
         ]
         result = get_prebuilt_workflows(filters='{"name": "solar"}')
         assert [t.name for t in result] == ["Solar A", "Renewable"]
+
+
+ICON_UPLOAD_PATH = "/v1/workflows/icon"
+ICON_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+
+
+@pytest.fixture
+def icon_user_override():
+    app.dependency_overrides[workflow_router.authenticate] = lambda: user
+    yield
+    app.dependency_overrides = {}
+
+
+@pytest.fixture
+def icon_repo(mocker):
+    factory = mocker.patch("codemie.service.workflow_icon_service.FileRepositoryFactory")
+    repo = MagicMock()
+    repo.write_file.return_value = FileObject(
+        name="workflow-icons/x.png", mime_type="image/png", owner=config.CODEMIE_STORAGE_BUCKET_NAME
+    )
+    factory.get_current_repository.return_value = repo
+    return repo
+
+
+def test_upload_workflow_icon_rejects_gif_with_type_message(icon_user_override, icon_repo):
+    response = client.post(ICON_UPLOAD_PATH, files={"file": ("icon.gif", b"GIF89a", "image/gif")})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "type" in response.text.lower()
+    icon_repo.write_file.assert_not_called()
+
+
+def test_upload_workflow_icon_rejects_oversize_png_with_size_message(icon_user_override, icon_repo):
+    oversize = ICON_PNG + b"\x00" * (512 * 1024)
+
+    response = client.post(ICON_UPLOAD_PATH, files={"file": ("icon.png", oversize, "image/png")})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "size" in response.text.lower()
+    icon_repo.write_file.assert_not_called()
+
+
+def test_upload_workflow_icon_rejects_extension_that_contradicts_declared_type(icon_user_override, icon_repo):
+    response = client.post(ICON_UPLOAD_PATH, files={"file": ("icon.gif", ICON_PNG, "image/png")})
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "type" in response.text.lower()
+    icon_repo.write_file.assert_not_called()
+
+
+def test_upload_workflow_icon_stores_valid_png_and_returns_file_url(icon_user_override, icon_repo):
+    response = client.post(ICON_UPLOAD_PATH, files={"file": ("icon.png", ICON_PNG, "image/png")})
+
+    assert response.status_code == status.HTTP_200_OK
+    stored = FileObject.from_encoded_url(response.json()["file_url"])
+    assert stored.name.startswith("workflow-icons/")
+    assert stored.owner == config.CODEMIE_STORAGE_BUCKET_NAME
+
+
+def test_upload_workflow_icon_requires_authentication(icon_repo):
+    app.dependency_overrides = {}
+
+    response = client.post(ICON_UPLOAD_PATH, files={"file": ("icon.png", ICON_PNG, "image/png")})
+
+    assert response.status_code in (status.HTTP_401_UNAUTHORIZED, status.HTTP_403_FORBIDDEN)
+    icon_repo.write_file.assert_not_called()
+
+
+NAMESPACE_ICON_NAME = "workflow-icons/" + "a" * 32 + ".png"
+
+
+def _namespace_icon_url(name: str = NAMESPACE_ICON_NAME) -> str:
+    return FileObject(name=name, mime_type="image/png", owner=config.CODEMIE_STORAGE_BUCKET_NAME).to_encoded_url()
+
+
+@pytest.fixture
+def icon_store(mocker):
+    factory = mocker.patch("codemie.service.workflow_icon_service.FileRepositoryFactory")
+    repo = MagicMock()
+    factory.get_current_repository.return_value = repo
+    return repo
+
+
+def test_create_workflow_rejects_missing_namespace_icon(icon_user_override, icon_store, create_workflow_request):
+    icon_store.read_file.side_effect = FileNotFoundError(NAMESPACE_ICON_NAME)
+    request = create_workflow_request.model_copy(update={"icon_url": _namespace_icon_url()})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.create_workflow") as mock_create,
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        response = client.post("/v1/workflows", json=request.model_dump())
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "icon" in response.text.lower()
+    mock_create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+async def test_create_workflow_accepts_existing_namespace_icon(
+    mock_get_guardrail_assignments, create_workflow_request, request_header, icon_store
+):
+    mock_get_guardrail_assignments.return_value = None
+    request = create_workflow_request.model_copy(update={"icon_url": _namespace_icon_url()})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.create_workflow", return_value=workflow_config_data),
+        patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+        patch("codemie.rest_api.routers.workflow.WorkflowConfig.get_by_icon_url", return_value=[]),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post("/v1/workflows", json=request.model_dump(), headers=request_header)
+
+    assert response.status_code == status.HTTP_200_OK
+    icon_store.read_file.assert_called_once_with(NAMESPACE_ICON_NAME, config.CODEMIE_STORAGE_BUCKET_NAME)
+
+
+def test_validate_workflow_icon_url_rejects_icon_referenced_only_by_unreadable_workflows() -> None:
+    with (
+        patch("codemie.core.workflow_models.workflow_config.WorkflowIconService.exists", return_value=True),
+        patch("codemie.rest_api.routers.workflow.WorkflowConfig.get_by_icon_url", return_value=[MagicMock()]),
+        patch("codemie.core.workflow_models.workflow_config.Ability") as ability,
+    ):
+        ability.return_value.can.return_value = False
+        with pytest.raises(ExtendedHTTPException):
+            WorkflowConfig.validate_icon_url(_namespace_icon_url(), MagicMock())
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+async def test_create_workflow_saves_plain_https_icon_unchanged(
+    mock_get_guardrail_assignments, create_workflow_request, request_header, icon_store
+):
+    mock_get_guardrail_assignments.return_value = None
+    request = create_workflow_request.model_copy(update={"icon_url": "https://example.com/icon.png"})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.create_workflow", return_value=workflow_config_data),
+        patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report", return_value=_COMPILED),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post("/v1/workflows", json=request.model_dump(), headers=request_header)
+
+    assert response.status_code == status.HTTP_200_OK
+    icon_store.read_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("codemie.core.ability.Ability.can", return_value=True)
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+async def test_update_workflow_rejects_missing_namespace_icon(
+    mock_get_wf, mock_ability, workflow_config, update_workflow_request, request_header, icon_store
+):
+    mock_get_wf.return_value = workflow_config
+    icon_store.read_file.side_effect = FileNotFoundError(NAMESPACE_ICON_NAME)
+    request = update_workflow_request.model_copy(update={"icon_url": _namespace_icon_url()})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.update_workflow") as mock_update,
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.put(
+                f"/v1/workflows/{workflow_config.id}", json=request.model_dump(), headers=request_header
+            )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "icon" in response.text.lower()
+    mock_update.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("codemie.core.ability.Ability.can", return_value=False)
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+async def test_update_workflow_viewer_cannot_change_icon(
+    mock_get_wf, mock_ability, workflow_config, update_workflow_request, request_header, icon_store
+):
+    mock_get_wf.return_value = workflow_config
+    request = update_workflow_request.model_copy(update={"icon_url": _namespace_icon_url()})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.update_workflow") as mock_update,
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.put(
+                f"/v1/workflows/{workflow_config.id}", json=request.model_dump(), headers=request_header
+            )
+
+    assert response.status_code == status.HTTP_401_UNAUTHORIZED
+    mock_update.assert_not_called()
+    icon_store.read_file.assert_not_called()
+
+
+def test_create_workflow_rejects_bucket_icon_outside_namespace(icon_user_override, icon_store, create_workflow_request):
+    request = create_workflow_request.model_copy(update={"icon_url": _namespace_icon_url("memory/snapshot.json")})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.create_workflow") as mock_create,
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        response = client.post("/v1/workflows", json=request.model_dump())
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "icon" in response.text.lower()
+    mock_create.assert_not_called()
+
+
+def test_create_workflow_rejects_private_user_file_as_icon(icon_user_override, icon_store, create_workflow_request):
+    private_url = FileObject(name="notes/private.png", mime_type="image/png", owner="user-1").to_encoded_url()
+    request = create_workflow_request.model_copy(update={"icon_url": private_url})
+
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.create_workflow") as mock_create,
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    ):
+        response = client.post("/v1/workflows", json=request.model_dump())
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "invalid workflow icon" in response.text.lower()
+    mock_create.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("codemie.core.ability.Ability.can", return_value=True)
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+async def test_update_workflow_keeps_unchanged_stale_icon_url(
+    mock_get_wf, mock_ability, workflow_config, update_workflow_request, request_header, icon_store
+):
+    stale_url = _namespace_icon_url()
+    workflow_config.icon_url = stale_url
+    mock_get_wf.return_value = workflow_config
+    icon_store.read_file.side_effect = FileNotFoundError(NAMESPACE_ICON_NAME)
+    request = update_workflow_request.model_copy(update={"icon_url": stale_url})
+
+    with patch("codemie.rest_api.routers.workflow.project_access_check"):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.put(
+                f"/v1/workflows/{workflow_config.id}", json=request.model_dump(), headers=request_header
+            )
+
+    assert "referenced icon" not in response.text
+    icon_store.read_file.assert_not_called()
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Save pipeline wiring (EPMCDME-16504, T7): create, update and the saved dry-run share prepare -> validate
+# ---------------------------------------------------------------------------------------------------------------------
+
+_SAVE_VALIDATION = "codemie.service.workflow.save_validation"
+_PRODUCER = '{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}'
+_NEEDS_X = '{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}'
+_CUSTOM_MCP = {"name": "srv", "use_custom_config": True, "config": {"command": "npx", "args": []}}
+
+
+def _contract_yaml(*, declared_need: bool) -> str:
+    """s1 produces x, s2 removes it and c1 needs it: a declared need blocks, a placeholder read only warns."""
+    consumer = {"id": "c1", "assistant_id": "a1", "next": {"state_id": "end"}}
+    if declared_need:
+        consumer["input_schema"] = _NEEDS_X
+    else:
+        consumer.update({"task": "use {{ x }}", "resolve_dynamic_values_in_prompt": True})
+    return yaml.safe_dump(
+        {
+            "assistants": [{"id": "a1", "system_prompt": "do it"}],
+            "states": [
+                {"id": "s1", "assistant_id": "a1", "output_schema": _PRODUCER, "next": {"state_id": "s2"}},
+                {"id": "s2", "assistant_id": "a1", "next": {"state_id": "c1", "reset_keys_in_context_store": ["x"]}},
+                consumer,
+            ],
+        }
+    )
+
+
+def _enter_pipeline_patches(stack: ExitStack, *, flag: bool) -> None:
+    """Real prepare/validate with the flag set; only persistence, catalog and resource lookups are stubbed."""
+    stack.enter_context(patch.object(config, "WORKFLOW_CONTRACT_LINKING_ENABLED", flag))
+    for target, kwargs in (
+        ("codemie.service.workflow_service.WorkflowService.create_workflow", {"return_value": workflow_config_data}),
+        ("codemie.service.workflow_service.WorkflowService.update_workflow", {"return_value": workflow_config_data}),
+        ("codemie.service.workflow_service.WorkflowService.get_workflow", {"return_value": workflow_config_data}),
+        ("codemie.service.workflow_service.WorkflowService.save_workflow_schema", {}),
+        ("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw", {}),
+        ("codemie.workflows.workflow.validate_workflow_config_resources_availability", {}),
+        (
+            "codemie.workflows.workflow.WorkflowExecutor.create_executor",
+            {"return_value": MagicMock(_init_workflow=MagicMock(return_value=None))},
+        ),
+        ("codemie.core.ability.Ability.can", {"return_value": True}),
+        ("codemie.rest_api.routers.workflow.project_access_check", {}),
+        (
+            "codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments",
+            {"return_value": None},
+        ),
+        (f"{_SAVE_VALIDATION}.llm_service.get_allowed_chat_models", {"return_value": []}),
+        (f"{_SAVE_VALIDATION}._get_project_for_workflow", {"return_value": None}),
+        (f"{_SAVE_VALIDATION}.collect_consumer_slot_integration_warnings", {"return_value": []}),
+        (f"{_SAVE_VALIDATION}.collect_tool_access_owner_integration_warnings", {"return_value": []}),
+    ):
+        stack.enter_context(patch(target, **kwargs))
+
+
+async def _send(method: str, url: str, body: dict, headers: dict, **params):
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        return await ac.request(method, url, json=body, headers=headers, params=params)
+
+
+def _create_body(create_workflow_request, yaml_text: str, **extra) -> dict:
+    return {**create_workflow_request.model_copy(update={"yaml_config": yaml_text}).model_dump(), **extra}
+
+
+def _update_body(update_workflow_request, yaml_text: str) -> dict:
+    return update_workflow_request.model_copy(update={"yaml_config": yaml_text}).model_dump()
+
+
+@pytest.mark.asyncio
+async def test_create_flag_on_unsatisfied_input_contract_is_rejected_with_the_contract_envelope(
+    create_workflow_request, request_header
+):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        response = await _send(
+            "POST",
+            "/v1/workflows",
+            _create_body(create_workflow_request, _contract_yaml(declared_need=True)),
+            request_header,
+            error_format="json",
+        )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    details = response.json()["error"]["details"]
+    assert details["errors"][0]["config_path"] == "input_schema.properties.x"
+    assert "coverage" in details
+    assert "warnings" in details
+    assert "warnings_truncated" not in details
+
+
+@pytest.mark.asyncio
+async def test_update_flag_on_clean_save_returns_coverage_and_the_contract_warning(
+    update_workflow_request, request_header
+):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        response = await _send(
+            "PUT",
+            f"/v1/workflows/{workflow_config_data.id}",
+            _update_body(update_workflow_request, _contract_yaml(declared_need=False)),
+            request_header,
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert body["coverage"]["analysed"] is True
+    assert [w["kind"] for w in body["warnings"]] == ["contract_validation"]
+    assert "warnings_truncated" not in body
+
+
+@pytest.mark.asyncio
+async def test_update_flag_on_reports_the_number_of_warnings_the_cap_cut(update_workflow_request, request_header):
+    cut = ContractIssues([], [{"kind": "contract_validation"}], {"analysed": True}, 50)
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        stack.enter_context(patch(f"{_SAVE_VALIDATION}.build_contract_issues", return_value=cut))
+        response = await _send(
+            "PUT",
+            f"/v1/workflows/{workflow_config_data.id}",
+            _update_body(update_workflow_request, _contract_yaml(declared_need=False)),
+            request_header,
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json()["warnings_truncated"] == 50
+
+
+@pytest.mark.asyncio
+async def test_saved_dry_run_flag_on_returns_coverage_and_the_contract_warning(update_workflow_request, request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        response = await _send(
+            "POST",
+            f"/v1/workflows/{workflow_config_data.id}/validate",
+            _update_body(update_workflow_request, _contract_yaml(declared_need=False)),
+            request_header,
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert body["message"] == "Workflow configuration is valid"
+    assert body["coverage"]["analysed"] is True
+    assert [w["kind"] for w in body["warnings"]] == ["contract_validation"]
+    assert "warnings_truncated" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["create", "update", "validate"])
+async def test_flag_off_bodies_carry_neither_coverage_nor_warnings_truncated(
+    route, create_workflow_request, update_workflow_request, request_header
+):
+    yaml_text = _contract_yaml(declared_need=False)
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        if route == "create":
+            response = await _send(
+                "POST", "/v1/workflows", _create_body(create_workflow_request, yaml_text), request_header
+            )
+        else:
+            suffix = "/validate" if route == "validate" else ""
+            method = "POST" if route == "validate" else "PUT"
+            response = await _send(
+                method,
+                f"/v1/workflows/{workflow_config_data.id}{suffix}",
+                _update_body(update_workflow_request, yaml_text),
+                request_header,
+            )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert "coverage" not in body
+    assert "warnings_truncated" not in body
+    assert body["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_create_in_restricted_mcp_mode_surfaces_the_governance_refusal(create_workflow_request, request_header):
+    body = _create_body(
+        create_workflow_request,
+        _contract_yaml(declared_need=False),
+        assistants=[{"id": "a1", "mcp_servers": [_CUSTOM_MCP]}],
+    )
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        customer = stack.enter_context(patch("codemie.service.mcp.access_control.customer_config"))
+        customer.is_component_enabled.side_effect = lambda name: name == "mcpCustomServersDisabled"
+        response = await _send("POST", "/v1/workflows", body, request_header)
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    message = response.json()["error"]["message"]
+    assert "custom server" in message
+    assert message != "Workflow Configuration error"
+
+
+@pytest.mark.asyncio
+async def test_create_database_error_during_validation_is_a_503(create_workflow_request, request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        stack.enter_context(patch(f"{_SAVE_VALIDATION}.validate", side_effect=SQLAlchemyError("db down")))
+        response = await _send(
+            "POST",
+            "/v1/workflows",
+            _create_body(create_workflow_request, _contract_yaml(declared_need=False)),
+            request_header,
+        )
+
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert response.json()["error"]["message"] == "Workflow database is unavailable"
+    assert "db down" not in response.text
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# POST /v1/workflows/validate (EPMCDME-16504, T8): pre-save dry-run of a workflow that does not exist yet
+# ---------------------------------------------------------------------------------------------------------------------
+_VALIDATE_NEW = "/v1/workflows/validate"
+
+
+def _validate_new_body(yaml_text: str, **extra) -> dict:
+    """What a UI sends before the user has named the workflow: no name, no description."""
+    return {"project": "demo", "yaml_config": yaml_text, **extra}
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_without_name_or_description_returns_coverage_and_saves_nothing(request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        create = stack.enter_context(patch("codemie.service.workflow_service.WorkflowService.create_workflow"))
+        update = stack.enter_context(patch("codemie.service.workflow_service.WorkflowService.update_workflow"))
+        response = await _send(
+            "POST", _VALIDATE_NEW, _validate_new_body(_contract_yaml(declared_need=False)), request_header
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    body = response.json()
+    assert body["message"] == "Workflow configuration is valid"
+    assert body["coverage"]["analysed"] is True
+    assert [w["kind"] for w in body["warnings"]] == ["contract_validation"]
+    assert "warnings_truncated" not in body
+    create.assert_not_called()
+    update.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_flag_off_carries_neither_coverage_nor_warnings_truncated(request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        response = await _send(
+            "POST", _VALIDATE_NEW, _validate_new_body(_contract_yaml(declared_need=False)), request_header
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert "coverage" not in response.json()
+    assert "warnings_truncated" not in response.json()
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_rejects_an_unsatisfied_contract_with_the_envelope(request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        response = await _send(
+            "POST",
+            _VALIDATE_NEW,
+            _validate_new_body(_contract_yaml(declared_need=True)),
+            request_header,
+            error_format="json",
+        )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    details = response.json()["error"]["details"]
+    assert details["error_type"] == "contract_validation"
+    assert details["errors"][0]["config_path"] == "input_schema.properties.x"
+    assert "coverage" in details
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_for_a_non_member_is_refused_before_any_lookup(request_header):
+    refusal = ExtendedHTTPException(
+        code=status.HTTP_403_FORBIDDEN, message="Access denied", details="No access to 'demo'.", help=""
+    )
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        stack.enter_context(patch("codemie.rest_api.routers.workflow.project_access_check", side_effect=refusal))
+        prepare = stack.enter_context(patch(f"{_SAVE_VALIDATION}.prepare"))
+        validate = stack.enter_context(patch(f"{_SAVE_VALIDATION}.validate"))
+        response = await _send(
+            "POST", _VALIDATE_NEW, _validate_new_body(_contract_yaml(declared_need=False)), request_header
+        )
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+    prepare.assert_not_called()
+    validate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_autonomous_mode_is_gone_before_any_lookup(request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=True)
+        prepare = stack.enter_context(patch(f"{_SAVE_VALIDATION}.prepare"))
+        response = await _send(
+            "POST",
+            _VALIDATE_NEW,
+            _validate_new_body(_contract_yaml(declared_need=False), mode="Autonomous", supervisor_prompt="x"),
+            request_header,
+        )
+
+    assert response.status_code == status.HTTP_410_GONE
+    prepare.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_in_restricted_mcp_mode_refuses_a_raw_request_custom_server(request_header):
+    body = _validate_new_body(
+        _contract_yaml(declared_need=False), assistants=[{"id": "a1", "mcp_servers": [_CUSTOM_MCP]}]
+    )
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        customer = stack.enter_context(patch("codemie.service.mcp.access_control.customer_config"))
+        customer.is_component_enabled.side_effect = lambda name: name == "mcpCustomServersDisabled"
+        response = await _send("POST", _VALIDATE_NEW, body, request_header)
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    message = response.json()["error"]["message"]
+    assert "custom server" in message
+    assert message != "Workflow Configuration error"
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_database_error_is_a_safe_503(request_header):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        stack.enter_context(patch(f"{_SAVE_VALIDATION}.validate", side_effect=SQLAlchemyError("db down")))
+        response = await _send(
+            "POST", _VALIDATE_NEW, _validate_new_body(_contract_yaml(declared_need=False)), request_header
+        )
+
+    assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
+    assert "db down" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_validate_new_workflow_null_mode_is_a_422_and_leaves_the_table_flag_on(request_header):
+    from codemie.core.workflow_models import WorkflowConfig
+
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        response = await _send(
+            "POST", _VALIDATE_NEW, _validate_new_body(_contract_yaml(declared_need=False), mode=None), request_header
+        )
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+    assert WorkflowConfig.model_config.get("table") is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,expected_status", [(SQLAlchemyError("db down"), 503), (RuntimeError("model lookup failed"), 400)]
+)
+async def test_validate_new_workflow_failure_while_preparing_the_candidate_is_classified(
+    request_header, failure, expected_status
+):
+    with ExitStack() as stack:
+        _enter_pipeline_patches(stack, flag=False)
+        stack.enter_context(patch(f"{_SAVE_VALIDATION}.prepare", side_effect=failure))
+        response = await _send(
+            "POST", _VALIDATE_NEW, _validate_new_body(_contract_yaml(declared_need=False)), request_header
+        )
+
+    assert response.status_code == expected_status
+    assert response.json()["error"]["message"] == (
+        "Workflow database is unavailable" if expected_status == 503 else "Workflow Configuration error"
+    )
+
+
+def _openapi_response_schema(path: str, method: str) -> dict:
+    schema = app.openapi()
+    ref = schema["paths"][path][method]["responses"]["200"]["content"]["application/json"]["schema"]
+    return schema["components"]["schemas"][ref["$ref"].rsplit("/", 1)[-1]]
+
+
+@pytest.mark.parametrize(
+    "path, method",
+    [
+        ("/v1/workflows", "post"),
+        ("/v1/workflows/{workflow_id}", "put"),
+        ("/v1/workflows/validate", "post"),
+        ("/v1/workflows/{workflow_id}/validate", "post"),
+    ],
+)
+def test_openapi_documents_the_save_and_dry_run_response_fields(path, method):
+    properties = _openapi_response_schema(path, method)["properties"]
+
+    assert {"warnings", "coverage", "warnings_truncated"} <= set(properties)
+
+
+headroom_yaml_config = """
+headroom:
+  enabled: true
+  strategy: aggressive
+assistants:
+  - id: dev
+    assistant_id: d98bd4b7-e8b9-4bb9-92d8-9fbc19b250b0
+    model: 'gpt-4o-2024-11-20'
+    headroom:
+      enabled: false
+states:
+  - id: dev
+    assistant_id: dev
+    task: do it
+    next:
+      state_id: end
+"""
+
+headroom_removed_yaml_config = headroom_yaml_config.replace(
+    "headroom:\n  enabled: true\n  strategy: aggressive\n", ""
+).replace("    headroom:\n      enabled: false\n", "")
+
+malformed_headroom_yaml_config = headroom_yaml_config.replace("strategy: aggressive", "strategy: turbo")
+
+
+def _headroom_write_patches(catalog=()):
+    """Patches shared by the headroom POST/PUT tests; the first two entered contexts are the service writes."""
+    return (
+        patch("codemie.service.workflow_service.WorkflowService.save_workflow_schema"),
+        patch("codemie.workflows.workflow.WorkflowExecutor.validate_workflow_and_draw"),
+        patch("codemie.workflows.workflow.validate_workflow_config_resources_availability"),
+        patch(
+            "codemie.workflows.workflow.WorkflowExecutor.create_executor",
+            return_value=MagicMock(_init_workflow=MagicMock(return_value=None)),
+        ),
+        patch(f"{_SAVE_VALIDATION}.llm_service.get_allowed_chat_models", return_value=list(catalog)),
+        patch(f"{_SAVE_VALIDATION}._get_project_for_workflow", return_value=None),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+    )
+
+
+async def _post_workflow(create_workflow_request, request_header, yaml_text, catalog=()):
+    from contextlib import ExitStack
+
+    request = create_workflow_request.model_copy(update={"yaml_config": yaml_text})
+    with ExitStack() as stack:
+        create_workflow = stack.enter_context(
+            patch("codemie.service.workflow_service.WorkflowService.create_workflow", return_value=workflow_config_data)
+        )
+        stack.enter_context(
+            patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+        )
+        for p in _headroom_write_patches(catalog):
+            stack.enter_context(p)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as ac:
+            response = await ac.post("/v1/workflows", json=request.model_dump(), headers=request_header)
+    return response, create_workflow
+
+
+async def _put_workflow(workflow_config, update_workflow_request, request_header, yaml_text, catalog=()):
+    from contextlib import ExitStack
+
+    request = update_workflow_request.model_copy(update={"yaml_config": yaml_text})
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch("codemie.service.workflow_service.WorkflowService.get_workflow", return_value=workflow_config)
+        )
+        update_workflow = stack.enter_context(
+            patch("codemie.service.workflow_service.WorkflowService.update_workflow", return_value=workflow_config_data)
+        )
+        stack.enter_context(patch("codemie.core.ability.Ability.can", return_value=True))
+        guardrails = stack.enter_context(
+            patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments")
+        )
+        guardrails.return_value = None
+        for p in _headroom_write_patches(catalog):
+            stack.enter_context(p)
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as ac:
+            response = await ac.put(
+                f"/v1/workflows/{workflow_config.id}", json=request.model_dump(), headers=request_header
+            )
+    return response, update_workflow
+
+
+@pytest.mark.asyncio
+async def test_post_workflow_preserves_headroom_blocks(create_workflow_request, request_header):
+    response, create_workflow = await _post_workflow(create_workflow_request, request_header, headroom_yaml_config)
+
+    assert response.status_code == status.HTTP_200_OK
+    stored = create_workflow.call_args.args[0]
+    assert stored.yaml_config == headroom_yaml_config
+    assert stored.headroom_config.enabled is True
+    assert stored.headroom_config.strategy.value == "aggressive"
+    assert stored.assistants[0].headroom.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_put_workflow_preserves_headroom_blocks(workflow_config, update_workflow_request, request_header):
+    response, update_workflow = await _put_workflow(
+        workflow_config, update_workflow_request, request_header, headroom_yaml_config
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    stored = update_workflow.call_args.args[1]
+    assert stored.yaml_config == headroom_yaml_config
+    assert stored.headroom_config.enabled is True
+    assert stored.assistants[0].headroom.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_put_workflow_headroom_survives_model_id_normalization(
+    workflow_config, update_workflow_request, request_header
+):
+    catalog = [LLMModel(base_name="gpt-4o-2024-11-20", deployment_name="gpt-4o-deployment-x", enabled=True)]
+
+    response, update_workflow = await _put_workflow(
+        workflow_config, update_workflow_request, request_header, headroom_yaml_config, catalog
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    persisted = yaml.safe_load(update_workflow.call_args.args[1].yaml_config)
+    assert persisted["assistants"][0]["model"] == "gpt-4o-deployment-x"
+    assert persisted["headroom"] == {"enabled": True, "strategy": "aggressive"}
+    assert persisted["assistants"][0]["headroom"] == {"enabled": False}
+
+
+@pytest.mark.asyncio
+async def test_put_workflow_removing_headroom_clears_headroom_config(
+    workflow_config, update_workflow_request, request_header
+):
+    response, update_workflow = await _put_workflow(
+        workflow_config, update_workflow_request, request_header, headroom_removed_yaml_config
+    )
+
+    assert response.status_code == status.HTTP_200_OK
+    stored = update_workflow.call_args.args[1]
+    assert stored.headroom_config is None
+    assert stored.assistants[0].headroom is None
+    assert "headroom" not in stored.yaml_config
+
+
+@pytest.mark.asyncio
+async def test_put_workflow_malformed_headroom_returns_400(workflow_config, update_workflow_request, request_header):
+    response, update_workflow = await _put_workflow(
+        workflow_config, update_workflow_request, request_header, malformed_headroom_yaml_config
+    )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert response.json()["error"]["message"] == workflow_router.WORKFLOW_CONFIGURATION_ERROR
+    update_workflow.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_post_workflow_malformed_headroom_defers_to_validation(create_workflow_request, request_header):
+    with patch(
+        "codemie.workflows.workflow.WorkflowExecutor.validate_workflow_with_report",
+        side_effect=ValueError("schema: headroom.strategy"),
+    ) as validate:
+        response, create_workflow = await _post_workflow(
+            create_workflow_request, request_header, malformed_headroom_yaml_config
+        )
+
+    # Parsing failed and was deferred: yaml_config reaches validation untouched, and nothing is persisted.
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    validate.assert_called_once()
+    assert validate.call_args.args[0].yaml_config == malformed_headroom_yaml_config
+    create_workflow.assert_not_called()
+
+
+@pytest.mark.asyncio
+@patch("codemie.service.workflow_config.workflow_config_index_service.WorkflowConfigIndexService.run")
+@pytest.mark.parametrize("raw_filters", ["5", '"text"', "[1, 2]", "true"])
+async def test_list_workflows_rejects_non_object_filters_with_400(mock_index_workflows, request_header, raw_filters):
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.get("/v1/workflows", params={"filters": raw_filters}, headers=request_header)
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    mock_index_workflows.assert_not_called()
+
+
+_YAML_WITH_UNAVAILABLE_LINK = """
+assistants:
+  - id: va
+    model: gpt-4.1
+    system_prompt: test
+    mcp_servers:
+      - name: gone
+        enabled: true
+        mcp_config_id: cfg-missing
+states:
+  - id: va
+    assistant_id: va
+    task: say ok
+    next:
+      state_id: end
+"""
+
+
+def _unavailable_link_request(assistants=None):
+    from codemie.core.workflow_models import CreateWorkflowRequest
+
+    return CreateWorkflowRequest(
+        name="Unavailable Link",
+        description="d",
+        project="demo",
+        icon_url="i",
+        yaml_config=_YAML_WITH_UNAVAILABLE_LINK,
+        mode=WorkflowMode.SEQUENTIAL,
+        assistants=assistants or [],
+        states=[],
+    )
+
+
+async def _post_unavailable_link_workflow(request_header, error_format, *, assistants=None, catalog_error=None):
+    """POST /v1/workflows with a catalogue link whose entry is missing; returns (response, create_spy)."""
+    request = _unavailable_link_request(assistants)
+    mode = MagicMock()
+    mode.is_component_enabled.return_value = False
+    catalog = {"side_effect": catalog_error} if catalog_error else {"return_value": []}
+    with (
+        patch("codemie.service.mcp.access_control.customer_config", mode),
+        patch("codemie.service.mcp.access_control.MCPConfig.get_by_ids", **catalog),
+        patch("codemie.rest_api.routers.workflow.project_access_check"),
+        patch("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments"),
+        patch("codemie.service.workflow_service.WorkflowService.create_workflow") as create_spy,
+        patch("codemie.workflows.workflow.WorkflowExecutor.create_executor"),
+    ):
+        create_spy.return_value = workflow_config_data
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post(
+                f"/v1/workflows?error_format={error_format}", json=request.model_dump(), headers=request_header
+            )
+    return response, create_spy
+
+
+@pytest.mark.asyncio
+async def test_create_workflow_json_reports_unavailable_link_as_resource_validation(request_header):
+    response, create_spy = await _post_unavailable_link_workflow(request_header, "json")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    details = response.json()["error"]["details"]
+    assert details["error_type"] == "resource_validation"
+    errors = [e for e in details["errors"] if e.get("path") == "name"]
+    assert len(errors) == 1
+    assert errors[0]["state_id"] == "va"
+    assert errors[0]["config_line"] == 7
+    assert errors[0]["message"] == (
+        "MCP server 'gone' is not available. Remove it, choose another server, or set `enabled: false`."
+    )
+    create_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_workflow_json_reports_entry_on_raw_and_parsed_candidates_once(request_header):
+    from codemie.rest_api.models.assistant import MCPServerDetails
+
+    raw = [
+        WorkflowAssistant(
+            id="va", mcp_servers=[MCPServerDetails(name="gone", enabled=True, mcp_config_id="cfg-missing")]
+        )
+    ]
+    response, create_spy = await _post_unavailable_link_workflow(request_header, "json", assistants=raw)
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    errors = response.json()["error"]["details"]["errors"]
+    assert len([e for e in errors if e.get("path") == "name"]) == 1
+    create_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_workflow_text_keeps_early_plain_catalogue_message(request_header):
+    response, create_spy = await _post_unavailable_link_workflow(request_header, "string")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert "MCP server not available in the catalogue: 'gone'" in response.json()["error"]["message"]
+    create_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_workflow_json_catalogue_read_failure_is_not_a_config_error(request_header):
+    response, create_spy = await _post_unavailable_link_workflow(
+        request_header, "json", catalog_error=RuntimeError("db down")
+    )
+
+    assert "resource_validation" not in response.text
+    assert "Workflow Configuration error" not in response.text
+    create_spy.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_validate_endpoint_json_reports_unavailable_link(request_header, workflow_config):
+    from codemie.core.workflow_models import UpdateWorkflowRequest
+
+    request = UpdateWorkflowRequest(
+        name="Updated",
+        description="d",
+        project="demo",
+        icon_url="i",
+        yaml_config=_YAML_WITH_UNAVAILABLE_LINK,
+        mode=WorkflowMode.SEQUENTIAL,
+    )
+    mode = MagicMock()
+    mode.is_component_enabled.return_value = False
+    with (
+        patch("codemie.service.workflow_service.WorkflowService.get_workflow", return_value=workflow_config),
+        patch("codemie.core.ability.Ability.can", return_value=True),
+        patch("codemie.service.mcp.access_control.customer_config", mode),
+        patch("codemie.service.mcp.access_control.MCPConfig.get_by_ids", return_value=[]),
+        patch("codemie.workflows.workflow.WorkflowExecutor.create_executor"),
+        patch("codemie.rest_api.routers.workflow.GuardrailService.sync_guardrail_assignments_for_entity"),
+    ):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.post(
+                f"/v1/workflows/{workflow_config.id}/validate?error_format=json",
+                json=request.model_dump(),
+                headers=request_header,
+            )
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    details = response.json()["error"]["details"]
+    assert details["error_type"] == "resource_validation"
+    assert [e["path"] for e in details["errors"] if e.get("path") == "name"] == ["name"]
+
+
+_YAML_WITH_TOOL_NODE_MCP = """
+tools:
+  - id: mcp_tool
+    tool: search
+    mcp_server:
+      name: ''
+      enabled: true
+      mcp_config_id: cfg-1
+states:
+  - id: call_tool
+    tool_id: mcp_tool
+    next:
+      state_id: end
+"""
+
+
+def _tool_node_request(request_cls):
+    return request_cls(
+        name="Unreachable Tool Node",
+        description="d",
+        project="demo",
+        icon_url="i",
+        yaml_config=_YAML_WITH_TOOL_NODE_MCP,
+        mode=WorkflowMode.SEQUENTIAL,
+    )
+
+
+def _unreachable_patches(stack):
+    from codemie.service.mcp.models import MCPToolLoadException
+
+    mode = MagicMock()
+    mode.is_component_enabled.return_value = False
+    entry = MagicMock(id="cfg-1", is_active=True, is_public=True)
+    entry.name = "Catalogue Search"
+    for target, kwargs in (
+        ("codemie.service.mcp.access_control.customer_config", {"new": mode}),
+        ("codemie.service.mcp.access_control.MCPConfig.get_by_ids", {"return_value": [entry]}),
+        (
+            "codemie.workflows.validation.resources.MCPToolkitService.get_mcp_server_tools",
+            {"side_effect": MCPToolLoadException("Catalogue Search", Exception("connection closed"))},
+        ),
+        # Patch through the class resources.py holds: another test module reloads toolkit_service,
+        # which leaves resources.py with an old class whose singleton is not initialised.
+        ("codemie.workflows.validation.resources.MCPToolkitService.get_instance", {}),
+        ("codemie.rest_api.routers.workflow.project_access_check", {}),
+        ("codemie.service.guardrail.guardrail_service.GuardrailService.get_entity_guardrail_assignments", {}),
+        ("codemie.rest_api.routers.workflow.GuardrailService.sync_guardrail_assignments_for_entity", {}),
+        ("codemie.service.workflow_service.WorkflowService.get_workflow", {"return_value": workflow_config_data}),
+        ("codemie.service.workflow_service.WorkflowService.create_workflow", {"return_value": workflow_config_data}),
+        ("codemie.service.workflow_service.WorkflowService.update_workflow", {"return_value": workflow_config_data}),
+        ("codemie.workflows.workflow.WorkflowExecutor.create_executor", {}),
+        ("codemie.core.ability.Ability.can", {"return_value": True}),
+    ):
+        stack.enter_context(patch(target, **kwargs))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["create", "update", "validate"])
+async def test_json_reports_unreachable_tool_node_server_as_resource_validation(operation, request_header):
+    from contextlib import ExitStack
+
+    from codemie.core.workflow_models import UpdateWorkflowRequest
+
+    request_cls = CreateWorkflowRequest if operation == "create" else UpdateWorkflowRequest
+    body = _tool_node_request(request_cls).model_dump()
+    method, url = {
+        "create": ("POST", "/v1/workflows"),
+        "update": ("PUT", f"/v1/workflows/{workflow_config_data.id}"),
+        "validate": ("POST", f"/v1/workflows/{workflow_config_data.id}/validate"),
+    }[operation]
+
+    with ExitStack() as stack:
+        _unreachable_patches(stack)
+        response = await _send(method, url, body, request_header, error_format="json")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    details = response.json()["error"]["details"]
+    assert isinstance(details, dict)
+    assert details["error_type"] == "resource_validation"
+    issues = [e for e in details["errors"] if e.get("path") == "mcp_server.name"]
+    assert len(issues) == 1
+    assert issues[0]["state_id"] == "call_tool"
+    assert issues[0]["meta"] == {"mcp_name": "Catalogue Search"}
+    assert "could not be reached" in issues[0]["message"]
+
+
+@pytest.mark.asyncio
+async def test_string_format_keeps_plain_string_for_unreachable_tool_node_server(request_header):
+    from contextlib import ExitStack
+
+    body = _tool_node_request(CreateWorkflowRequest).model_dump()
+    with ExitStack() as stack:
+        _unreachable_patches(stack)
+        response = await _send("POST", "/v1/workflows", body, request_header, error_format="string")
+
+    assert response.status_code == status.HTTP_400_BAD_REQUEST
+    assert isinstance(response.json()["error"]["details"], str)
+    assert "resource_validation" not in response.text

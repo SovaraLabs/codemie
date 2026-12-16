@@ -18,20 +18,20 @@ import yaml
 from datetime import datetime
 from typing import Any, List, Optional, cast
 
-from sqlalchemy import ColumnElement
+from sqlalchemy import ColumnElement, inspect as sa_inspect
 
 from langgraph.pregel._retry import RetryPolicy
 from pydantic import BaseModel, Field, PrivateAttr, ValidationError, computed_field, model_validator
 
 from codemie.configs import config, logger
-from codemie.core.ability import Owned, Action
+from codemie.core.ability import Ability, Owned, Action
 from codemie.workflows.placeholders import (
     substitute_placeholders_for_yaml_load,
     restore_sentinels_in_obj,
     extract_placeholder_names,
 )
 from codemie.core.constants import DEMO_PROJECT
-from codemie.core.exceptions import NotFoundException
+from codemie.core.exceptions import ExtendedHTTPException, NotFoundException
 from codemie.core.models import UserEntity
 from codemie.rest_api.models.base import (
     CommonBaseModel,
@@ -41,6 +41,9 @@ from codemie.rest_api.models.base import (
 )
 from codemie.rest_api.models.guardrail import GuardrailAssignmentItem
 from codemie.rest_api.security.user import User
+from codemie.service.workflow_icon_service import WorkflowIconService
+from codemie_tools.base.file_object import FileObject
+from codemie.service.headroom.models import HeadroomOverride
 from codemie.core.workflow_models.constants import (
     RETRY_POLICY_DEFAULT_BACKOFF_FACTOR,
     RETRY_POLICY_DEFAULT_INITIAL_INTERVAL,
@@ -56,6 +59,7 @@ from codemie.core.workflow_models.workflow_models import (
     WorkflowAssistant,
     WorkflowRetryPolicy,
 )
+from codemie.core.workflow_models.workflow_pool_storage import POOL_ENABLED_PREDICATE
 from sqlmodel import Field as SQLField, Column, Index, text, Session, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import Text
@@ -64,7 +68,7 @@ from sqlalchemy import Text
 class YamlConfigHistory(BaseModel):
     yaml_config: str
     date: datetime
-    created_by: Optional[UserEntity] = None
+    created_by: UserEntity | None = None
     change_notes: str | None = None
 
 
@@ -75,57 +79,55 @@ class BedrockFlowData(BaseModel):
 
 
 class WorkflowConfigBase(CommonBaseModel, Owned):
-    assistants: Optional[List[WorkflowAssistant]] = SQLField(
+    assistants: List[WorkflowAssistant] | None = SQLField(
         default_factory=list, sa_column=Column(PydanticListType(WorkflowAssistant))
     )
-    custom_nodes: Optional[List[CustomWorkflowNode]] = SQLField(
+    custom_nodes: List[CustomWorkflowNode] | None = SQLField(
         default_factory=list, sa_column=Column(PydanticListType(CustomWorkflowNode))
     )
-    created_by: Optional[UserEntity] = SQLField(default=None, sa_column=Column(PydanticType(UserEntity)))
-    tools: Optional[List[WorkflowTool]] = SQLField(
-        default_factory=list, sa_column=Column(PydanticListType(WorkflowTool))
-    )
+    created_by: UserEntity | None = SQLField(default=None, sa_column=Column(PydanticType(UserEntity)))
+    tools: List[WorkflowTool] | None = SQLField(default_factory=list, sa_column=Column(PydanticListType(WorkflowTool)))
     description: str
-    start_hint: Optional[str] = None
-    icon_url: Optional[str] = None
+    start_hint: str | None = None
+    icon_url: str | None = None
     mode: WorkflowMode = WorkflowMode.SEQUENTIAL
     name: str
-    type: Optional[str] = None
+    type: str | None = None
     project: str = SQLField(default=DEMO_PROJECT, index=True)
     shared: bool = SQLField(default=True, index=True)
-    states: Optional[List[WorkflowState]] = SQLField(
+    states: List[WorkflowState] | None = SQLField(
         default_factory=list, sa_column=Column(PydanticListType(WorkflowState))
     )
-    schema_url: Optional[str] = None
-    supervisor_prompt: Optional[str] = None
-    updated_by: Optional[UserEntity] = SQLField(default=None, sa_column=Column(PydanticType(UserEntity)))
-    user_abilities: Optional[List[Action]] = SQLField(default_factory=list, sa_column=Column(JSONB))
-    yaml_config: Optional[str] = None
+    schema_url: str | None = None
+    supervisor_prompt: str | None = None
+    updated_by: UserEntity | None = SQLField(default=None, sa_column=Column(PydanticType(UserEntity)))
+    user_abilities: List[Action] | None = SQLField(default_factory=list, sa_column=Column(JSONB))
+    yaml_config: str | None = None
     yaml_config_history: List[YamlConfigHistory] = SQLField(
         default_factory=list, sa_column=Column(PydanticListType(YamlConfigHistory))
     )
 
-    tokens_limit_before_summarization: Optional[int] = None
+    tokens_limit_before_summarization: int | None = None
     retry_policy: WorkflowRetryPolicy = SQLField(default=None, sa_column=Column(PydanticType(WorkflowRetryPolicy)))
-    messages_limit_before_summarization: Optional[int] = None
-    enable_summarization_node: Optional[bool] = True
-    recursion_limit: Optional[int] = None
-    max_concurrency: Optional[int] = None
-    verbose: Optional[bool] = True  # Write thoughts or not
-    max_iteration_key_output_limit: Optional[int] = 200
-    are_tools_migrated: Optional[bool] = None
-    bedrock: Optional[BedrockFlowData] = SQLField(default=None, sa_column=Column(PydanticType(BedrockFlowData)))
-    meta_config: Optional[str] = SQLField(default=None, sa_column=Column(Text))
+    messages_limit_before_summarization: int | None = None
+    enable_summarization_node: bool | None = True
+    recursion_limit: int | None = None
+    max_concurrency: int | None = None
+    verbose: bool | None = True  # Write thoughts or not
+    max_iteration_key_output_limit: int | None = 200
+    are_tools_migrated: bool | None = None
+    bedrock: BedrockFlowData | None = SQLField(default=None, sa_column=Column(PydanticType(BedrockFlowData)))
+    meta_config: str | None = SQLField(default=None, sa_column=Column(Text))
     is_global: bool = SQLField(default=False)
     categories: list[str] = SQLField(default_factory=list, sa_column=Column(JSONB))
     unique_users_count: int = SQLField(default=0)
-    pool_config: Optional[WorkflowPoolConfig] = SQLField(
-        default=None, sa_column=Column(PydanticType(WorkflowPoolConfig))
-    )
-    max_nesting_level: Optional[int] = SQLField(default=None)
+    pool_config: WorkflowPoolConfig | None = SQLField(default=None, sa_column=Column(PydanticType(WorkflowPoolConfig)))
+    headroom_config: HeadroomOverride | None = SQLField(default=None, sa_column=Column(PydanticType(HeadroomOverride)))
+    max_nesting_level: int | None = SQLField(default=None)
 
     # Custom PostgreSQL indexes
     __table_args__ = (
+        Index("ix_workflows_pool_enabled", "id", postgresql_where=text(POOL_ENABLED_PREDICATE)),
         Index('ix_workflows_created_by_user_id', text("(created_by->>'user_id')")),
         Index('ix_workflows_update_date', 'update_date'),
         Index('ix_workflows_name', "name", postgresql_using='gin', postgresql_ops={"name": "gin_trgm_ops"}),
@@ -175,7 +177,7 @@ class WorkflowConfigBase(CommonBaseModel, Owned):
 
     @computed_field(return_type=Optional[List[GuardrailAssignmentItem]])
     @property
-    def guardrail_assignments(self) -> Optional[List[GuardrailAssignmentItem]]:
+    def guardrail_assignments(self) -> List[GuardrailAssignmentItem] | None:
         """
         Transient guardrail_assignments field - not stored in database
 
@@ -184,7 +186,7 @@ class WorkflowConfigBase(CommonBaseModel, Owned):
         return getattr(self, '_guardrail_assignments', None)
 
     @guardrail_assignments.setter
-    def guardrail_assignments(self, value: Optional[List[GuardrailAssignmentItem]]):
+    def guardrail_assignments(self, value: List[GuardrailAssignmentItem] | None):
         self._guardrail_assignments = value
 
     @classmethod
@@ -237,6 +239,31 @@ class WorkflowConfigBase(CommonBaseModel, Owned):
             logger.error(f"Error parsing YAML codemie.core.workflow. Yaml: {yaml_obj}", exc_info=True)
             return None
 
+    def derive_columns_from_yaml_if_stale(self, is_new: bool = False) -> bool:
+        """Re-derive `assistants`, `tools` and the other parsed columns from `yaml_config` when they are stale.
+
+        The parsed columns are stale when the YAML is new or has changed and the writer did not set
+        `assistants` or `tools` itself (a writer that parsed, or sent parsed lists, has already changed them,
+        so they are left alone). Returns True when the columns were re-derived. Raises whatever
+        `parse_execution_config` raises when the stored YAML parses but no longer validates: a caller that
+        writes many workflows in one transaction must catch it per workflow.
+        """
+        if not self.yaml_config:
+            return False
+        if is_new:
+            if self.assistants or self.tools:
+                return False
+        else:
+            attrs = sa_inspect(self).attrs
+            if (
+                not attrs["yaml_config"].history.has_changes()
+                or attrs["assistants"].history.has_changes()
+                or attrs["tools"].history.has_changes()
+            ):
+                return False
+        self.parse_execution_config()
+        return True
+
     def parse_execution_config(self):
         if not self.yaml_config:
             logger.error(
@@ -273,6 +300,8 @@ class WorkflowConfigBase(CommonBaseModel, Owned):
         self.max_iteration_key_output_limit = yaml_data.get("max_iteration_key_output_limit", 200)
         pool_cfg = yaml_data.get("pool_config")
         self.pool_config = WorkflowPoolConfig(**pool_cfg) if pool_cfg else None
+        headroom_cfg = yaml_data.get("headroom")
+        self.headroom_config = HeadroomOverride(**headroom_cfg) if headroom_cfg else None
         self.max_nesting_level = yaml_data.get("max_nesting_level")
 
     def get_max_concurrency(self):
@@ -318,18 +347,21 @@ class WorkflowConfigBase(CommonBaseModel, Owned):
         return self.project in user.project_names and self.shared
 
 
+INVALID_WORKFLOW_ICON_MESSAGE = "Invalid workflow icon"
+
+
 class WorkflowConfig(BaseModelWithSQLSupport, WorkflowConfigBase, table=True):
     __tablename__ = "workflows"
 
     # The YAML text exactly as a client sent it, kept only so validation errors can point at the lines the client
     # sees: yaml_config itself is rewritten from the parsed objects before validation. Never persisted.
-    _source_yaml_config: Optional[str] = PrivateAttr(default=None)
+    _source_yaml_config: str | None = PrivateAttr(default=None)
 
     def update(
         self,
         refresh=False,
         validate=True,
-        yaml_config_history: Optional[List[YamlConfigHistory]] = None,
+        yaml_config_history: List[YamlConfigHistory] | None = None,
     ):
         current = self.__class__.find_by_id(self.id)
         if current is None:
@@ -372,6 +404,49 @@ class WorkflowConfig(BaseModelWithSQLSupport, WorkflowConfigBase, table=True):
             return [tuple(row) for row in session.exec(statement).all()]
 
     @classmethod
+    def get_by_icon_url(cls, icon_url: str) -> list[WorkflowConfig]:
+        """All workflows whose icon_url is this exact URL; duplicated workflows share one icon."""
+        with Session(cls.get_engine()) as session:
+            statement = select(cls).where(cls.icon_url == icon_url)
+            return session.exec(statement).all()
+
+    @classmethod
+    def validate_icon_url(cls, icon_url: str | None, user: User) -> str | None:
+        """Validate an icon_url and return the value to store.
+
+        External URLs are returned unchanged. A stored-file URL must belong to the storage bucket and name an
+        existing workflow icon; it is returned in canonical form so the lookup in get_by_icon_url always matches it.
+        An icon already referenced by workflows must be readable by the saving user through at least one of them.
+        """
+        if not icon_url:
+            return icon_url
+        try:
+            file_object = FileObject.from_encoded_url(icon_url)
+        except Exception:
+            return icon_url
+        if file_object.owner != config.CODEMIE_STORAGE_BUCKET_NAME:
+            raise ExtendedHTTPException(
+                code=400,
+                message=INVALID_WORKFLOW_ICON_MESSAGE,
+                details="Icon must be an external URL or a workflow icon uploaded through this service",
+            )
+        if not WorkflowIconService.exists(icon_url):
+            raise ExtendedHTTPException(
+                code=400,
+                message=INVALID_WORKFLOW_ICON_MESSAGE,
+                details="The referenced icon file was not found",
+            )
+        canonical_url = file_object.to_encoded_url()
+        referencing = cls.get_by_icon_url(canonical_url)
+        if referencing and not any(Ability(user).can(Action.READ, wf) for wf in referencing):
+            raise ExtendedHTTPException(
+                code=400,
+                message=INVALID_WORKFLOW_ICON_MESSAGE,
+                details="The referenced icon is not available to this user",
+            )
+        return canonical_url
+
+    @classmethod
     def is_not_global_filter(cls) -> ColumnElement[bool]:
         return cast(ColumnElement[bool], cls.is_global == False)  # noqa: E712
 
@@ -382,7 +457,7 @@ class WorkflowConfig(BaseModelWithSQLSupport, WorkflowConfigBase, table=True):
 
 class WorkflowConfigTemplate(WorkflowConfigBase):
     slug: str
-    video_link: Optional[str] = None
+    video_link: str | None = None
     required_variables: list[str] = Field(default_factory=list)
     template_source: str = Field(default="", exclude=True)
 
@@ -446,24 +521,25 @@ class WorkflowConfigTemplate(WorkflowConfigBase):
             return None
 
 
+# headroom_config is intentionally not listed here: the editor reads it from the detail endpoint.
 class WorkflowConfigListResponse(BaseModel):
     """Minimal response model for workflow list (excludes heavy fields for performance)"""
 
-    id: Optional[str] = None
+    id: str | None = None
     name: str
     description: str
-    start_hint: Optional[str] = None
-    icon_url: Optional[str] = None
-    created_by: Optional[UserEntity] = None
-    updated_by: Optional[UserEntity] = None
+    start_hint: str | None = None
+    icon_url: str | None = None
+    created_by: UserEntity | None = None
+    updated_by: UserEntity | None = None
     project: str
     shared: bool
     mode: WorkflowMode
-    type: Optional[str] = None
-    schema_url: Optional[str] = None
-    date: Optional[datetime] = None
-    update_date: Optional[datetime] = None
-    user_abilities: Optional[List[Action]] = None
+    type: str | None = None
+    schema_url: str | None = None
+    date: datetime | None = None
+    update_date: datetime | None = None
+    user_abilities: List[Action] | None = None
     is_global: bool = False
     categories: List[str] = Field(default_factory=list)
     unique_users_count: int = 0
@@ -478,3 +554,7 @@ class WorkflowListResponse(BaseModel):
 
     data: list[WorkflowConfigBase] | list[WorkflowConfigListResponse]
     pagination: Pagination
+
+
+# Registers the MCP projection-row listeners on every session (EPMCDME-16640).
+from codemie.core.workflow_models import workflow_mcp_hook  # noqa: E402,F401

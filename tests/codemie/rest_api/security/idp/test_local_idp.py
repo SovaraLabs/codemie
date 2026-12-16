@@ -37,8 +37,9 @@ def test_get_session_cookie(local_idp):
 
 
 @pytest.mark.asyncio
-async def test_authenticate_with_header():
+async def test_authenticate_with_header(mocker):
     """Test authentication with user-id header"""
+    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "local")
     idp = LocalIdp()
     test_user_id = "test_user"
 
@@ -50,8 +51,9 @@ async def test_authenticate_with_header():
 
 
 @pytest.mark.asyncio
-async def test_authenticate_with_explicit_user_id():
+async def test_authenticate_with_explicit_user_id(mocker):
     """Test authentication with explicitly provided user_id"""
+    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "local")
     idp = LocalIdp()
     test_user_id = "explicit_user"
 
@@ -63,9 +65,8 @@ async def test_authenticate_with_explicit_user_id():
 
 
 @pytest.mark.asyncio
-async def test_authenticate_db_success_with_user_management_enabled(mocker):
-    """Test authentication with ENABLE_USER_MANAGEMENT=True preserves DB is_admin."""
-    mocker.patch("codemie.rest_api.security.user.config.ENABLE_USER_MANAGEMENT", True)
+async def test_authenticate_db_success_preserves_db_is_admin(mocker):
+    """Authentication keeps the is_admin flag stored on the user row."""
     mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "dev")
 
     idp = LocalIdp()
@@ -121,7 +122,6 @@ async def test_authenticate_db_success_with_user_management_enabled(mocker):
 @pytest.mark.asyncio
 async def test_authenticate_db_success_populates_default_project(mocker):
     """default_project is derived from the UserProject row with is_default=True."""
-    mocker.patch("codemie.rest_api.security.user.config.ENABLE_USER_MANAGEMENT", True)
     mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "not-local")
 
     idp = LocalIdp()
@@ -168,75 +168,16 @@ async def test_authenticate_db_success_populates_default_project(mocker):
 
 
 @pytest.mark.asyncio
-async def test_authenticate_db_success_with_user_management_disabled(mocker):
-    """Test authentication with ENABLE_USER_MANAGEMENT=False uses role-based is_admin."""
-    mocker.patch("codemie.rest_api.security.user.config.ENABLE_USER_MANAGEMENT", False)
-    mocker.patch("codemie.rest_api.security.user.config.ADMIN_ROLE_NAME", "admin")
-    mocker.patch("codemie.rest_api.security.user.config.ENV", "dev")
+async def test_authenticate_refuses_when_the_lookup_fails(mocker):
+    from codemie.core.exceptions import ExtendedHTTPException
 
-    idp = LocalIdp()
-    test_user_id = "db_user"
+    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "dev")
+    mocker.patch("codemie.clients.postgres.get_async_session", side_effect=RuntimeError("db down"))
 
-    mock_project = MagicMock(project_name="proj-1", is_project_admin=True)
-    mock_kb = MagicMock(kb_name="kb-1")
-    mock_db_user = MagicMock()
-    mock_db_user.id = test_user_id
-    mock_db_user.username = "db_username"
-    mock_db_user.name = "DB Name"
-    mock_db_user.email = "db@example.com"
-    mock_db_user.picture = "http://pic"
-    mock_db_user.user_type = None
-    mock_db_user.is_admin = False  # DB says False
-    mock_db_user.is_maintainer = False
-    mock_db_user.is_auditor = False
-    mock_db_user.project_limit = 10
+    with pytest.raises(ExtendedHTTPException) as exc_info:
+        await LocalIdp().authenticate(_make_request("some_user"))
 
-    class _AsyncSessionCtx:
-        async def __aenter__(self):
-            return MagicMock()
-
-        async def __aexit__(self, *_):
-            pass
-
-    mocker.patch("codemie.clients.postgres.get_async_session", return_value=_AsyncSessionCtx())
-    mocker.patch(
-        "codemie.repository.user_repository.user_repository.aget_active_by_id",
-        new=AsyncMock(return_value=mock_db_user),
-    )
-    mocker.patch(
-        "codemie.repository.user_project_repository.user_project_repository.aget_by_user_id",
-        new=AsyncMock(return_value=[mock_project]),
-    )
-    mocker.patch(
-        "codemie.repository.user_kb_repository.user_kb_repository.aget_by_user_id",
-        new=AsyncMock(return_value=[mock_kb]),
-    )
-
-    # Test with admin role in roles
-    user = await idp.authenticate(_make_request(test_user_id))
-    # LocalIdp doesn't populate roles, so is_admin should stay False
-    assert user.is_admin is False
-
-    # Now test by setting ADMIN_USER_ID
-    mocker.patch("codemie.rest_api.security.user.config.ADMIN_USER_ID", test_user_id)
-    user = await idp.authenticate(_make_request(test_user_id))
-    assert user.is_admin is True
-
-
-@pytest.mark.asyncio
-async def test_authenticate_db_failure_fallback(mocker):
-    """Test authentication falls back to stub user when DB is unavailable."""
-    idp = LocalIdp()
-    test_user_id = "some_user"
-
-    mocker.patch("codemie.clients.postgres.get_async_session", side_effect=Exception("DB unavailable"))
-
-    user = await idp.authenticate(_make_request(test_user_id))
-
-    assert isinstance(user, User)
-    assert user.id == test_user_id
-    assert user.username == test_user_id
-    assert user.name == test_user_id
+    assert exc_info.value.code == 401
 
 
 class _EmptyAsyncSession:
@@ -275,47 +216,38 @@ async def test_authenticate_refuses_deactivated_user(mocker):
 
 
 @pytest.mark.asyncio
-async def test_authenticate_keeps_stub_for_user_missing_from_db(mocker):
-    """A user that is not in the database still gets the stub user, as before."""
-    _patch_owner_lookup(mocker, active=None, existing=None)
-
-    user = await LocalIdp().authenticate(_make_request("legacy_user"))
-
-    assert user.id == "legacy_user"
-    assert user.username == "legacy_user"
-
-
-@pytest.mark.asyncio
-async def test_internal_call_refuses_user_missing_from_db(mocker):
-    """Signed internal callbacks get no stand-in outside ENV local (EPMCDME-13928)."""
+async def test_authenticate_refuses_user_missing_from_db(mocker):
+    """A user with no users row gets no stand-in outside ENV local, signed callbacks included (EPMCDME-13928)."""
     from codemie.core.exceptions import ExtendedHTTPException
 
     _patch_owner_lookup(mocker, active=None, existing=None)
 
     with pytest.raises(ExtendedHTTPException) as exc_info:
-        await LocalIdp().authenticate(_make_request("legacy_user"), allow_stand_in=False)
+        await LocalIdp().authenticate(_make_request("legacy_user"))
 
     assert exc_info.value.code == 401
     assert exc_info.value.details == "User is not active"
 
 
 @pytest.mark.asyncio
-async def test_internal_call_refuses_when_lookup_fails(mocker):
-    from codemie.core.exceptions import ExtendedHTTPException
+async def test_authenticate_keeps_stand_in_on_local(mocker):
+    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "local")
 
-    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "dev")
-    mocker.patch("codemie.clients.postgres.get_async_session", side_effect=RuntimeError("db down"))
+    user = await LocalIdp().authenticate(_make_request("local_user"))
 
-    with pytest.raises(ExtendedHTTPException) as exc_info:
-        await LocalIdp().authenticate(_make_request("some_user"), allow_stand_in=False)
-
-    assert exc_info.value.code == 401
+    assert user.id == "local_user"
 
 
 @pytest.mark.asyncio
-async def test_internal_call_keeps_stand_in_on_local(mocker):
-    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "local")
+async def test_the_user_is_loaded_by_id_alone(mocker):
+    mocker.patch("codemie.rest_api.security.idp.local.config.ENV", "dev")
+    mocker.patch("codemie.clients.postgres.get_async_session", return_value=_EmptyAsyncSession())
+    lookup = mocker.patch(
+        "codemie.service.user.user_by_id_loader.aload_user_by_id",
+        new=AsyncMock(return_value=MagicMock(user=User(id="owner-1", username="owner-1"), has_row=True)),
+    )
 
-    user = await LocalIdp().authenticate(_make_request("local_user"), allow_stand_in=False)
+    await LocalIdp().authenticate(_make_request("owner-1"))
 
-    assert user.id == "local_user"
+    assert lookup.await_args.args[1] == "owner-1"
+    assert lookup.await_args.kwargs == {}

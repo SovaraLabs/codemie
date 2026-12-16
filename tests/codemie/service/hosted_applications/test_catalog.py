@@ -32,27 +32,50 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.pool import StaticPool
 
+from codemie.core.models import Application
 from codemie.core.hosted_applications.access import manageable
 from codemie.core.hosted_applications.errors import HostedApplicationError
-from codemie.repository.hosted_applications.repository import as_uuid, not_found
+from codemie.core.hosted_applications.protocol import decode_cursor
+from codemie.repository.hosted_applications.repository import (
+    HostedApplicationRepository,
+    HostedTransaction,
+    as_uuid,
+    not_found,
+)
+from codemie.rest_api.models.category import Category
 from codemie.rest_api.models.hosted_application import (
     HostedApplicationJobs as Job,
     HostedApplicationStorageAttempts as Attempt,
+    HostedApplicationUserInteractions as Interactions,
+    HostedApplicationVersions as Version,
     HostedApplications as App,
 )
 from codemie.rest_api.models.hosted_application_requests import AppCreate, AppPatch
-from codemie.configs import config
 from codemie.rest_api.models.permission import Action, Permission, PrincipalType, ResourceType, ShareLink
 from codemie.rest_api.models.user_management import UserDB, UserProject
 from codemie.rest_api.security.hosted_applications import HostedActor
 from codemie.rest_api.security.user import User
+from codemie.service.activity.activity_models import ActivityEvent
 from codemie.service.hosted_applications import catalog as catalog_module
 from codemie.service.hosted_applications import runtime as runtime_module
-from codemie.service.hosted_applications.catalog import HostedApplicationCatalog, list_scope
+from codemie.service.hosted_applications.catalog import (
+    MAX_CATEGORY_FILTERS,
+    HostedApplicationCatalog,
+    list_scope,
+)
+from codemie.service.hosted_applications.categories import INVALID_CATEGORIES, PUBLISHED_NEEDS_ONE
+from codemie.service.hosted_applications.grant_descriptor import MANAGERS_ONLY
 from codemie.service.permission import named_grant_service, share_link_service
+from tests.codemie.service.hosted_applications.conftest import PROJECT
 
 TEAM = "team-a"
 OTHER = "team-b"
+
+# Two shared-platform categories seeded into the local sqlite engine below, mirroring the real-database
+# conftest's ``SEEDED_CATEGORIES`` (a different, postgres-only fixture this module does not use).
+CATEGORY_A = "category-a"
+CATEGORY_B = "category-b"
+SEEDED_CATEGORIES = {CATEGORY_A: "Category A", CATEGORY_B: "Category B"}
 
 
 @compiles(JSONB, "sqlite")
@@ -74,6 +97,7 @@ class FakeTx:
 
     async def operation(self, action, target, payload, key=None, *, app_id=None):
         self.repository.events.append(("operation", action))
+        self.repository.last_payload = payload
         stored = self.repository.replays.get((action, str(target), key))
         if stored is not None:
             return stored, stored["body"]
@@ -95,12 +119,17 @@ class FakeTx:
             raise not_found()
         return app
 
+    # The real sharing gate, its WHERE run on SQLite; the lock steps it calls are this fake's.
+    sharing_app = HostedTransaction.sharing_app
+    _gated_app = HostedTransaction._gated_app
+
     async def set_lock_timeout(self, milliseconds):
         """CR-014: too late for open; the timeout is a transaction option, set before its first statement."""
         raise AssertionError("open must bound its lock waits through repository.transaction(lock_timeout_ms=...)")
 
     async def lock_app(self, query):
         """The locking select, run plainly: SQLite has no FOR UPDATE."""
+        self.repository.events.append(("lock_app",))
         return (await self.session.execute(query.execution_options(populate_existing=True))).scalar_one_or_none()
 
 
@@ -136,12 +165,35 @@ async def engine():
 
     # Jobs, attempts and share links, which delete reads and writes, without their PostgreSQL CHECK constraints.
     metadata = sa.MetaData()
-    for table in (Job.__table__, Attempt.__table__, Permission.__table__, ShareLink.__table__):
+    for table in (
+        Job.__table__,
+        Attempt.__table__,
+        Version.__table__,
+        Permission.__table__,
+        ShareLink.__table__,
+        ActivityEvent.__table__,
+    ):
         sa.Table(table.name, metadata, *[column._copy() for column in table.columns])
+    sa.Table(
+        Application.__tablename__,
+        metadata,
+        *[Application.__table__.c[name]._copy() for name in ("name", "project_instance_id", "deleted_at")],
+    )
     async with engine.begin() as connection:
-        for table in (UserDB.__table__, UserProject.__table__, App.__table__):
+        for table in (
+            UserDB.__table__,
+            UserProject.__table__,
+            App.__table__,
+            Category.__table__,
+            Interactions.__table__,
+        ):
             await connection.run_sync(table.create)
         await connection.run_sync(metadata.create_all)
+        now = datetime.now(timezone.utc)
+        for category_id, name in SEEDED_CATEGORIES.items():
+            await connection.execute(
+                Category.__table__.insert().values(id=category_id, name=name, date=now, update_date=now)
+            )
     yield engine
     await engine.dispose()
 
@@ -172,6 +224,8 @@ async def people(engine):
         "member": ("u-member", {TEAM: False}, {}),
         "outsider": ("u-outsider", {OTHER: False}, {}),
         "admin": ("u-admin", {OTHER: False}, {"is_admin": True}),
+        "maintainer": ("u-maintainer", {OTHER: False}, {"is_maintainer": True}),
+        "oadmin": ("u-oadmin", {OTHER: True}, {}),
         "external": ("u-ext", {TEAM: False}, {"user_type": "external"}),
     }
     actors = {}
@@ -185,7 +239,7 @@ async def people(engine):
                     user_type=flags.get("user_type", "regular"),
                     is_active=True,
                     is_admin=flags.get("is_admin", False),
-                    is_maintainer=False,
+                    is_maintainer=flags.get("is_maintainer", False),
                     is_auditor=False,
                     auth_source="local",
                     email_verified=False,
@@ -207,6 +261,7 @@ async def people(engine):
             )
             # ENV=local forces is_admin on at construction; the persona decides here.
             user.is_admin = flags.get("is_admin", False)
+            user.is_maintainer = flags.get("is_maintainer", False)
             actors[name] = HostedActor(user, None)
     return actors
 
@@ -320,6 +375,54 @@ async def test_application_count_is_capped_per_creator(catalog, people, monkeypa
         await create(catalog, people["creator"])
     assert (error.value.code, error.value.status) == ("APPLICATION_LIMIT", 409)
     await create(catalog, people["padmin"])
+
+
+# ---- categories (create) ----
+
+
+@pytest.mark.asyncio
+async def test_create_without_categories_defaults_to_an_empty_list(catalog, people):
+    created = await create(catalog, people["creator"])
+    assert created["categories"] == []
+
+
+@pytest.mark.asyncio
+async def test_create_with_existing_categories_stores_and_replies_with_their_names_in_sent_order(
+    catalog, people, engine
+):
+    created = await create(catalog, people["creator"], categories=[CATEGORY_B, CATEGORY_A])
+    assert created["categories"] == [
+        {"id": CATEGORY_B, "name": "Category B"},
+        {"id": CATEGORY_A, "name": "Category A"},
+    ]
+    async with AsyncSession(engine) as session:
+        row = await session.get(App, as_uuid(created["id"]))
+    assert row.categories == [CATEGORY_B, CATEGORY_A]
+
+
+@pytest.mark.asyncio
+async def test_create_with_an_unknown_category_fails_and_creates_no_app_row(catalog, people, engine):
+    with pytest.raises(HostedApplicationError) as error:
+        await create(catalog, people["creator"], categories=[CATEGORY_A, "missing"])
+    assert (error.value.code, error.value.status) == (INVALID_CATEGORIES, 422)
+    async with AsyncSession(engine) as session:
+        count = await session.scalar(sa.select(sa.func.count()).select_from(App.__table__))
+    assert count == 0
+
+
+@pytest.mark.asyncio
+async def test_create_without_categories_keeps_the_operation_payload_free_of_a_categories_key(
+    catalog, people, repository
+):
+    """Old clients that never send ``categories`` must not get a new idempotency digest for the same body."""
+    await create(catalog, people["creator"])
+    assert "categories" not in repository.last_payload
+
+
+@pytest.mark.asyncio
+async def test_create_with_categories_keeps_them_in_the_operation_payload(catalog, people, repository):
+    await create(catalog, people["creator"], categories=[CATEGORY_A])
+    assert repository.last_payload["categories"] == [CATEGORY_A]
 
 
 @pytest.mark.asyncio
@@ -498,7 +601,7 @@ async def test_project_and_created_by_narrow_every_scope(catalog, people, engine
 
 
 @pytest.mark.asyncio
-async def test_shared_and_status_describe_the_callers_own_apps(catalog, people, engine, grants_on):
+async def test_shared_and_status_describe_the_callers_own_apps(catalog, people, engine):
     actor = people["creator"]
     await create(catalog, actor, name="Private")
     by_name = await create(catalog, actor, name="People")
@@ -590,6 +693,188 @@ async def test_creators_are_those_of_the_apps_the_caller_may_list(catalog, peopl
     with pytest.raises(HostedApplicationError) as error:
         await catalog.list_creators(member, scope="trash")
     assert error.value.code == "INVALID_FILTER"
+
+
+# ---- category filter ----
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "category",
+    [
+        [f"c{index}" for index in range(MAX_CATEGORY_FILTERS + 1)],
+        ["x" * 257],
+        [1],
+    ],
+)
+async def test_list_rejects_malformed_category_filters(catalog, people, category):
+    with pytest.raises(HostedApplicationError) as error:
+        await catalog.list_apps(people["creator"], category=category)
+    assert error.value.code == "INVALID_FILTER"
+
+
+# The behaviour of the filter itself runs on real PostgreSQL: SQLite has no JSONB ``@>`` containment.
+
+
+@pytest_asyncio.fixture
+async def live(database):
+    """A real-PostgreSQL catalog over the directory ``conftest.py``'s ``database`` fixture.
+
+    The ``catalog`` fixture above runs the list SQL on in-memory SQLite, which has no JSONB containment, so the
+    category filter's own behaviour is exercised here. The seeded principals and categories are the directory
+    conftest's.
+    """
+    engine, _ = database
+
+    @asynccontextmanager
+    async def sessions():
+        async with AsyncSession(engine, expire_on_commit=False) as session:
+            yield session
+
+    repository = HostedApplicationRepository(sessions, secret=b"s" * 48, quota_bytes=2 * 1024**3)
+    return HostedApplicationCatalog(repository, directory=None), engine
+
+
+async def live_app(service, actor, name, **changes):
+    request = AppCreate(name=name, description="A useful visual", project=PROJECT, **changes)
+    return await service.create_app(actor, request, str(uuid4()))
+
+
+async def listed(service, actor, **filters):
+    """Names of the listed applications, sorted: these tests assert membership, not the sort order."""
+    return sorted(item["name"] for item in (await service.list_apps(actor, **filters))["items"])
+
+
+CATEGORISED = (
+    ("Both", [CATEGORY_A, CATEGORY_B]),
+    ("Only A", [CATEGORY_A]),
+    ("Only B", [CATEGORY_B]),
+    ("Uncategorized", []),
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["mine", "project", "marketplace", "shared"])
+async def test_the_category_filter_keeps_any_of_the_named_ids_in_every_scope(live, identity, scope):
+    service, engine = live
+    viewer = identity("owner")
+    creator = viewer if scope == "mine" else identity("other-owner")
+    for name, categories in CATEGORISED:
+        app = await live_app(service, creator, name, categories=categories)
+        if scope == "project":
+            await set_app(engine, app["id"], shared=True)
+        elif scope == "marketplace":
+            await set_app(engine, app["id"], is_global=True)
+        elif scope == "shared":
+            await grant_row(engine, app["id"], viewer.user.id)
+    assert await listed(service, viewer, scope=scope) == ["Both", "Only A", "Only B", "Uncategorized"]
+    assert await listed(service, viewer, scope=scope, category=[CATEGORY_A]) == ["Both", "Only A"]
+    assert await listed(service, viewer, scope=scope, category=[CATEGORY_B]) == ["Both", "Only B"]
+    # Any-of, never all-of; an application carrying no category is out under any selection.
+    assert await listed(service, viewer, scope=scope, category=[CATEGORY_A, CATEGORY_B]) == [
+        "Both",
+        "Only A",
+        "Only B",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_the_category_filter_combines_with_the_project_filter(live, identity):
+    service, engine = live
+    owner = identity("owner")
+    here = await live_app(service, owner, "Here", categories=[CATEGORY_A])
+    elsewhere = await live_app(service, owner, "Elsewhere", categories=[CATEGORY_A])
+    await set_app(engine, here["id"], is_global=True)
+    await set_app(engine, elsewhere["id"], is_global=True, project=OTHER)
+    viewer = identity("viewer")
+    assert await listed(service, viewer, scope="marketplace", category=[CATEGORY_A]) == ["Elsewhere", "Here"]
+    assert await listed(service, viewer, scope="marketplace", category=[CATEGORY_A], project=[PROJECT]) == ["Here"]
+    assert await listed(service, viewer, scope="marketplace", category=[CATEGORY_B], project=[PROJECT]) == []
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_category_id_is_refused_even_when_a_cursor_is_sent(live, identity):
+    """The ids are checked against ``categories`` before the cursor is opened, so the filter's error wins."""
+    service, _ = live
+    owner = identity("owner")
+    for name in ("One", "Two"):
+        await live_app(service, owner, name, categories=[CATEGORY_A])
+    page = await service.list_apps(owner, limit=1, category=[CATEGORY_A])
+    assert page["next_cursor"]
+    for category in ([CATEGORY_A, "missing"], ["missing"]):
+        with pytest.raises(HostedApplicationError) as error:
+            await service.list_apps(owner, limit=1, category=category, cursor=page["next_cursor"])
+        assert error.value.code == "INVALID_FILTER"
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_is_bound_to_the_category_selection(live, identity):
+    service, _ = live
+    owner = identity("owner")
+    for name in ("One", "Two"):
+        await live_app(service, owner, name, categories=[CATEGORY_A, CATEGORY_B])
+    page = await service.list_apps(owner, limit=1, category=[CATEGORY_A])
+    assert page["next_cursor"]
+    same = await service.list_apps(owner, limit=1, category=[CATEGORY_A], cursor=page["next_cursor"])
+    assert len(same["items"]) == 1
+    with pytest.raises(HostedApplicationError) as error:
+        await service.list_apps(owner, limit=1, category=[CATEGORY_A, CATEGORY_B], cursor=page["next_cursor"])
+    assert error.value.code == "INVALID_CURSOR"
+
+
+@pytest.mark.asyncio
+async def test_paging_one_category_selection_repeats_and_skips_nothing(live, identity):
+    service, _ = live
+    owner = identity("owner")
+    wanted = set()
+    for index in range(5):
+        wanted.add((await live_app(service, owner, f"Wanted {index}", categories=[CATEGORY_A]))["id"])
+        await live_app(service, owner, f"Other {index}", categories=[CATEGORY_B])
+    seen, cursor = [], None
+    for _ in range(len(wanted) + 1):
+        page = await service.list_apps(owner, limit=2, category=[CATEGORY_A], cursor=cursor)
+        seen += [item["id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert cursor is None and len(seen) == len(set(seen)) and set(seen) == wanted
+
+
+@pytest.mark.asyncio
+async def test_a_cursor_minted_without_a_category_filter_carries_no_category_key(live, identity):
+    """Cursors issued before this filter existed keep working: the key joins the scope only when one is sent."""
+    service, _ = live
+    owner = identity("owner")
+    for name in ("One", "Two"):
+        await live_app(service, owner, name)
+    page = await service.list_apps(owner, limit=1)
+    legacy = {
+        "actor": "owner",
+        "scope": "mine",
+        "q": "",
+        "artifact": None,
+        "version_state": None,
+        "project": [],
+        "created_by": None,
+        "shared": None,
+        "status": None,
+        "sort": "updated_desc",
+    }
+    assert decode_cursor(page["next_cursor"], legacy, service.repository.secret)["id"]
+    for category in (None, []):
+        second = await service.list_apps(owner, limit=1, category=category, cursor=page["next_cursor"])
+        assert len(second["items"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_unfiltered_marketplace_still_lists_a_published_app_without_categories(live, identity):
+    """Applications published before this feature carry ``[]``; only a category filter may hide them."""
+    service, engine = live
+    legacy = await live_app(service, identity("owner"), "Legacy")
+    await set_app(engine, legacy["id"], is_global=True)
+    viewer = identity("viewer")
+    assert await listed(service, viewer, scope="marketplace") == ["Legacy"]
+    assert await listed(service, viewer, scope="marketplace", category=[CATEGORY_A]) == []
 
 
 # ---- no moderation scope (S-28, supersedes S-20) ----
@@ -706,12 +991,81 @@ def test_patch_request_accepts_project_and_shared_and_rejects_nulls():
         AppCreate(name="n", description="d")
 
 
+# ---- categories (patch) ----
+
+
+@pytest.mark.asyncio
+async def test_patch_stores_sent_categories_and_replies_with_their_names_in_sent_order(catalog, people):
+    app = await create(catalog, people["creator"])
+    patched = await catalog.patch_app(
+        people["creator"], app["id"], AppPatch(categories=[CATEGORY_B, CATEGORY_A]), app["etag"], str(uuid4())
+    )
+    assert patched["categories"] == [
+        {"id": CATEGORY_B, "name": "Category B"},
+        {"id": CATEGORY_A, "name": "Category A"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_patch_with_an_unknown_category_fails_and_leaves_the_stored_row_unchanged(catalog, people, engine):
+    app = await create(catalog, people["creator"], categories=[CATEGORY_A])
+    with pytest.raises(HostedApplicationError) as error:
+        await catalog.patch_app(
+            people["creator"], app["id"], AppPatch(categories=[CATEGORY_B, "missing"]), app["etag"], str(uuid4())
+        )
+    assert (error.value.code, error.value.status) == (INVALID_CATEGORIES, 422)
+    async with AsyncSession(engine) as session:
+        row = await session.get(App, as_uuid(app["id"]))
+    assert row.categories == [CATEGORY_A] and row.revision == 1
+
+
+@pytest.mark.asyncio
+async def test_patch_clearing_categories_on_a_published_app_is_refused(catalog, people, engine):
+    app = await create(catalog, people["creator"], categories=[CATEGORY_A])
+    await set_app(engine, app["id"], is_global=True)
+    with pytest.raises(HostedApplicationError) as error:
+        await catalog.patch_app(people["creator"], app["id"], AppPatch(categories=[]), app["etag"], str(uuid4()))
+    assert (error.value.code, error.value.message) == (INVALID_CATEGORIES, PUBLISHED_NEEDS_ONE)
+    async with AsyncSession(engine) as session:
+        row = await session.get(App, as_uuid(app["id"]))
+    assert row.categories == [CATEGORY_A] and row.revision == 1
+
+
+@pytest.mark.asyncio
+async def test_patch_not_touching_categories_on_a_published_app_with_only_stale_stored_ids_is_refused(
+    catalog, people, engine
+):
+    app = await create(catalog, people["creator"])
+    await set_app(engine, app["id"], is_global=True, categories=["stale"])
+    with pytest.raises(HostedApplicationError) as error:
+        await catalog.patch_app(people["creator"], app["id"], AppPatch(name="Renamed"), app["etag"], str(uuid4()))
+    assert (error.value.code, error.value.message) == (INVALID_CATEGORIES, PUBLISHED_NEEDS_ONE)
+
+
+@pytest.mark.asyncio
+async def test_patch_not_touching_categories_on_a_published_app_with_legacy_empty_categories_is_refused(
+    catalog, people, engine
+):
+    app = await create(catalog, people["creator"])
+    await set_app(engine, app["id"], is_global=True)
+    with pytest.raises(HostedApplicationError) as error:
+        await catalog.patch_app(people["creator"], app["id"], AppPatch(name="Renamed"), app["etag"], str(uuid4()))
+    assert (error.value.code, error.value.message) == (INVALID_CATEGORIES, PUBLISHED_NEEDS_ONE)
+
+
+@pytest.mark.asyncio
+async def test_patch_not_touching_categories_succeeds_when_one_stored_id_still_exists_stale_ids_never_checked(
+    catalog, people, engine
+):
+    app = await create(catalog, people["creator"])
+    await set_app(engine, app["id"], is_global=True, categories=[CATEGORY_A, "stale"])
+    patched = await catalog.patch_app(people["creator"], app["id"], AppPatch(name="Renamed"), app["etag"], str(uuid4()))
+    assert patched["name"] == "Renamed"
+    # The stale id is read back (resolved by ``_project``'s own ``categories_by_id``) but never rejected.
+    assert patched["categories"] == [{"id": CATEGORY_A, "name": "Category A"}]
+
+
 # ---- named view-only grants ----
-
-
-@pytest.fixture
-def grants_on(monkeypatch):
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", True)
 
 
 async def grant_row(engine, app_id, principal, level=Action.READ):
@@ -729,7 +1083,7 @@ async def grant_row(engine, app_id, principal, level=Action.READ):
 
 
 @pytest.mark.asyncio
-async def test_a_grantee_reads_the_app_and_lists_it_under_shared(catalog, people, engine, grants_on):
+async def test_a_grantee_reads_the_app_and_lists_it_under_shared(catalog, people, engine):
     app = await create(catalog, people["creator"], name="Granted")
     assert await names(catalog, people["outsider"], scope="shared") == []
     await grant_row(engine, app["id"], "u-outsider")
@@ -791,9 +1145,7 @@ def test_project_scope_lists_every_project_for_a_platform_admin_and_member_proje
 
 
 @pytest.mark.asyncio
-async def test_grants_are_preloaded_once_per_transaction_and_reach_every_ability(
-    catalog, people, engine, grants_on, monkeypatch
-):
+async def test_grants_are_preloaded_once_per_transaction_and_reach_every_ability(catalog, people, engine, monkeypatch):
     for index in range(3):
         app = await create(catalog, people["creator"], name=f"App {index}")
         await grant_row(engine, app["id"], "u-outsider")
@@ -818,7 +1170,7 @@ async def test_grants_are_preloaded_once_per_transaction_and_reach_every_ability
 
 
 @pytest.mark.asyncio
-async def test_rows_the_share_writes_are_the_rows_the_grant_terms_read(catalog, people, engine, grants_on):
+async def test_rows_the_share_writes_are_the_rows_the_grant_terms_read(catalog, people, engine):
     """Writer/reader contract: the rows agrant upserts make the grantee a reader and list the app as shared."""
     app = await create(catalog, people["creator"], name="Round trip")
     rows = named_grant_service.grant_rows(
@@ -831,12 +1183,16 @@ async def test_rows_the_share_writes_are_the_rows_the_grant_terms_read(catalog, 
     assert await names(catalog, people["outsider"], scope="shared") == ["Round trip"]
 
 
-class RecordingTx(FakeTx):
-    """Records ``managed_app`` locks so the share operations can be checked to run on the locked row."""
+# A locking sharing operation: the gate, then the creator's quota row, then the app row (the hosted lock order).
+LOCKED_SHARING = [("transaction", True), ("sharing_app", True), ("lock_quota", "u-creator"), ("lock_app",)]
 
-    async def managed_app(self, app_id, user, *, lock=False, states=("active",), action=Action.WRITE):
-        self.repository.events.append(("managed_app", lock))
-        return await super().managed_app(app_id, user, lock=lock, states=states, action=action)
+
+class RecordingTx(FakeTx):
+    """Records ``sharing_app`` calls so the share operations can be checked to run on the locked row."""
+
+    async def sharing_app(self, app_id, user, *, lock=False):
+        self.repository.events.append(("sharing_app", lock))
+        return await super().sharing_app(app_id, user, lock=lock)
 
 
 @pytest.fixture
@@ -867,9 +1223,9 @@ def share_calls(repository, monkeypatch):
         calls.append(("list", resource_id))
         return [{"id": "u-outsider"}]
 
-    async def search(session, resource_type, query):
+    async def search(session, resource_type, query, exclude_ids=()):
         assert resource_type == ResourceType.HOSTED_APPLICATION
-        calls.append(("search", query))
+        calls.append(("search", (query, list(exclude_ids))))
         return [{"id": "u-member"}]
 
     monkeypatch.setattr(named_grant_service, "agrant", agrant)
@@ -880,12 +1236,12 @@ def share_calls(repository, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_share_and_unshare_are_owner_only_on_the_locked_app(catalog, people, repository, share_calls):
+async def test_share_and_unshare_run_on_the_locked_app(catalog, people, repository, share_calls):
     app = await create(catalog, people["creator"])
     repository.events.clear()
     shared = await catalog.share(people["creator"], app["id"], ["u-outsider"])
     assert shared == {"shared_with": [{"id": "u-outsider"}]}
-    assert repository.events == [("transaction", True), ("managed_app", True)]
+    assert repository.events == LOCKED_SHARING
     kinds = [kind for kind, _ in share_calls]
     assert kinds == ["grant", "list"]
     assert share_calls[0][1]["project"] == TEAM and share_calls[0][1]["resource"].id == as_uuid(app["id"])
@@ -893,52 +1249,206 @@ async def test_share_and_unshare_are_owner_only_on_the_locked_app(catalog, peopl
     assert share_calls[0][1]["owner"].id == "u-creator"
     await catalog.unshare(people["creator"], app["id"], ["u-outsider"])
     assert [kind for kind, _ in share_calls][2:] == ["revoke", "list"]
-    for operation in (catalog.share, catalog.unshare):
-        # A project admin manages the app but is not its owner; so does a platform admin.
-        for persona in ("padmin", "admin"):
-            share_calls.clear()
-            with pytest.raises(HostedApplicationError) as error:
-                await operation(people[persona], app["id"], ["u-outsider"])
-            assert (error.value.status, error.value.message) == (403, "Only the owner can share or revoke access")
-            assert share_calls == []
-    for persona in ("member", "outsider"):
-        with pytest.raises(HostedApplicationError) as error:
-            await catalog.share(people[persona], app["id"], ["u-member"])
-        assert error.value.status == 404
-    with pytest.raises(HostedApplicationError) as error:
-        await catalog.shared_with(people["padmin"], app["id"])
-    assert error.value.status == 403
-    with pytest.raises(HostedApplicationError) as error:
-        await catalog.sharable_users(people["padmin"], app["id"], "ab")
-    assert error.value.status == 403
     assert await catalog.shared_with(people["creator"], app["id"]) == {"shared_with": [{"id": "u-outsider"}]}
     assert await catalog.sharable_users(people["creator"], app["id"], "ab") == {"users": [{"id": "u-member"}]}
 
 
+MANAGERS = ("creator", "padmin", "admin", "maintainer")
+
+
 @pytest.mark.asyncio
-async def test_a_reader_who_cannot_manage_the_app_gets_403_on_every_share_operation(
-    catalog, people, engine, grants_on, share_calls
-):
+@pytest.mark.parametrize("persona", MANAGERS)
+async def test_people_search_excludes_the_creator_and_only_the_creator(catalog, people, share_calls, persona):
     app = await create(catalog, people["creator"])
-    await set_app(engine, app["id"], shared=True)
-    await grant_row(engine, app["id"], "u-outsider")
-    calls = (
-        lambda who: catalog.share(who, app["id"], ["u-x"]),
-        lambda who: catalog.unshare(who, app["id"], ["u-x"]),
-        lambda who: catalog.shared_with(who, app["id"]),
-        lambda who: catalog.sharable_users(who, app["id"], "ab"),
+    await catalog.sharable_users(people[persona], app["id"], "ab")
+    assert share_calls == [("search", ("ab", ["u-creator"]))]
+
+
+@pytest.mark.asyncio
+async def test_people_search_returns_20_others_when_the_creator_is_among_21_matches(catalog, people, engine):
+    app = await create(catalog, people["creator"])
+    async with engine.begin() as connection:
+        for number in range(14):
+            await connection.execute(
+                UserDB.__table__.insert().values(
+                    id=f"u-match-{number}",
+                    username=f"aaa{number:02}",
+                    email=f"aaa{number:02}@example.com",
+                    name=f"Aaa {number:02}",
+                    user_type="regular",
+                    is_active=True,
+                    is_admin=False,
+                    is_maintainer=False,
+                    is_auditor=False,
+                    auth_source="local",
+                    email_verified=False,
+                )
+            )
+    # The 7 eligible personas (the creator among them) and 14 more make 21 matches; the limit is 20.
+    found = (await catalog.sharable_users(people["padmin"], app["id"], "@example.com"))["users"]
+    ids = [user["id"] for user in found]
+    assert "u-creator" not in ids and len(ids) == 20
+
+
+@pytest.mark.asyncio
+async def test_a_manager_naming_the_creator_is_refused_and_nothing_is_written(catalog, people, share_calls):
+    app = await create(catalog, people["creator"])
+    with pytest.raises(HostedApplicationError) as refused:
+        await catalog.share(people["padmin"], app["id"], ["u-creator", "u-member"])
+    assert (refused.value.code, refused.value.message, refused.value.status) == (
+        "CREATOR_ALREADY_HAS_ACCESS",
+        "The app's creator already has access",
+        400,
     )
-    # A project member views the shared app; a grantee reads it through the named grant: both get 403, not 404.
-    for persona in ("member", "outsider"):
-        for call in calls:
-            with pytest.raises(HostedApplicationError) as error:
-                await call(people[persona])
-            assert (error.value.status, error.value.message) == (403, "Only the owner can share or revoke access")
     assert share_calls == []
-    # An unknown app stays 404.
+
+
+@pytest.mark.asyncio
+async def test_the_creator_naming_themselves_is_still_dropped_silently(catalog, people, share_calls):
+    app = await create(catalog, people["creator"])
+    await catalog.share(people["creator"], app["id"], ["u-creator", "u-member"])
+    assert [kind for kind, _ in share_calls] == ["grant", "list"]
+
+
+def another_manager(persona):
+    """A manager other than ``persona``, whose grant or link ``persona`` then manages."""
+    return "padmin" if persona == "creator" else "creator"
+
+
+def sharing_operations(catalog, app_id):
+    """Every sharing operation, by name, as ``call(actor)``."""
+    return {
+        "share": lambda who: catalog.share(who, app_id, ["u-member"]),
+        "unshare": lambda who: catalog.unshare(who, app_id, ["u-member"]),
+        "shared_with": lambda who: catalog.shared_with(who, app_id),
+        "sharable_users": lambda who: catalog.sharable_users(who, app_id, "ab"),
+        "get_link": lambda who: catalog.get_share_link(who, app_id),
+        "create_link": lambda who: catalog.create_share_link(who, app_id),
+        "revoke_link": lambda who: catalog.revoke_share_link(who, app_id),
+    }
+
+
+@pytest.fixture
+def activity(link_calls, monkeypatch):
+    """Link activity events as ``(event_type, actor_id)``."""
+    recorded = []
+
+    async def insert(items, session):
+        recorded.extend((item.event_type, item.actor_id) for item in items)
+
+    monkeypatch.setattr(share_link_service.activity_event_repository, "async_insert_many_strict", insert)
+    return recorded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("persona", MANAGERS)
+async def test_every_manager_shares_and_manages_links(catalog, people, engine, share_calls, activity, persona):
+    manager, other = people[persona], people[another_manager(persona)]
+    me = manager.user.id
+    app = await create(catalog, people["creator"])
+    # Another manager shares the app and makes its link; this manager then manages both.
+    await catalog.share(other, app["id"], ["u-member"])
+    made = await catalog.create_share_link(other, app["id"])
+    share_calls.clear()
+    activity.clear()
+
+    assert await catalog.share(manager, app["id"], ["u-outsider"]) == {"shared_with": [{"id": "u-outsider"}]}
+    assert await catalog.unshare(manager, app["id"], ["u-member"]) == {"shared_with": [{"id": "u-outsider"}]}
+    assert await catalog.shared_with(manager, app["id"]) == {"shared_with": [{"id": "u-outsider"}]}
+    assert await catalog.sharable_users(manager, app["id"], "ab") == {"users": [{"id": "u-member"}]}
+    changes = [(kind, call["owner"].id) for kind, call in share_calls if kind in ("grant", "revoke")]
+    assert changes == [("grant", me), ("revoke", me)]
+
+    assert same_link(await catalog.get_share_link(manager, app["id"]), made)
+    assert await catalog.revoke_share_link(manager, app["id"]) == {"link": None}
+    created = await catalog.create_share_link(manager, app["id"])
+    assert created["link"]["id"] != made["link"]["id"]
+    assert activity == [
+        ("hosted_application.share_link.revoked", me),
+        ("hosted_application.share_link.created", me),
+    ]
+    async with AsyncSession(engine) as session:
+        revoked = await session.get(ShareLink, as_uuid(made["link"]["id"]))
+        fresh = await session.get(ShareLink, as_uuid(created["link"]["id"]))
+    assert revoked.revoked_by.id == me and fresh.created_by.id == me
+
+
+# case -> (persona, app columns, grant level for the persona or None, readable)
+NON_MANAGERS = {
+    "member": ("member", {"shared": True}, None, True),
+    "recipient_read": ("outsider", {}, Action.READ, True),
+    "recipient_write": ("outsider", {}, Action.WRITE, True),
+    "marketplace_viewer": ("outsider", {"is_global": True}, None, True),
+    "other_project_admin_on_a_published_app": ("oadmin", {"is_global": True}, None, True),
+    "other_project_admin_on_an_unshared_app": ("oadmin", {}, None, False),
+    "outsider": ("outsider", {}, None, False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", list(NON_MANAGERS))
+@pytest.mark.parametrize("operation", list(sharing_operations(None, None)))
+async def test_non_managers_are_refused_on_every_sharing_operation(
+    catalog, people, engine, share_calls, link_calls, case, operation
+):
+    events, removed = link_calls
+    persona, columns, level, can_read = NON_MANAGERS[case]
+    app = await create(catalog, people["creator"])
+    await catalog.create_share_link(people["creator"], app["id"])
+    if columns:
+        await set_app(engine, app["id"], **columns)
+    if level is not None:
+        await grant_row(engine, app["id"], people[persona].user.id, level)
+    share_calls.clear()
+    events.clear()
     with pytest.raises(HostedApplicationError) as error:
-        await catalog.share(people["member"], str(uuid4()), ["u-x"])
-    assert error.value.status == 404
+        await sharing_operations(catalog, app["id"])[operation](people[persona])
+    if can_read:
+        assert (error.value.status, error.value.message) == (403, MANAGERS_ONLY)
+    else:
+        assert error.value.status == 404
+    assert share_calls == [] and events == [] and removed == []
+
+
+GONE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+# case -> (persona, app columns, grant level for the persona or None, admitted by the sharing gate)
+SHARING_GATE = {
+    "creator": ("creator", {}, None, True),
+    "project_admin": ("padmin", {}, None, True),
+    "platform_admin": ("admin", {}, None, True),
+    "maintainer": ("maintainer", {}, None, True),
+    "recipient_read": ("outsider", {}, Action.READ, False),
+    "recipient_write": ("outsider", {}, Action.WRITE, False),
+    "member": ("member", {"shared": True}, None, False),
+    "marketplace_viewer": ("outsider", {"is_global": True}, None, False),
+    "other_project_admin": ("oadmin", {"is_global": True}, None, False),
+    "creator_on_a_purging_app": ("creator", {"lifecycle_state": "purging", "deleted_at": GONE}, None, False),
+    "project_admin_on_a_purging_app": ("padmin", {"lifecycle_state": "purging", "deleted_at": GONE}, None, False),
+    "platform_admin_on_a_purging_app": ("admin", {"lifecycle_state": "purging", "deleted_at": GONE}, None, False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lock", [False, True])
+@pytest.mark.parametrize("case", list(SHARING_GATE))
+async def test_the_real_sharing_gate_admits_only_sharing_managers_on_an_active_app(
+    catalog, people, engine, repository, case, lock
+):
+    persona, columns, level, admitted = SHARING_GATE[case]
+    app = await create(catalog, people["creator"])
+    if columns:
+        await set_app(engine, app["id"], **columns)
+    if level is not None:
+        await grant_row(engine, app["id"], people[persona].user.id, level)
+    user = people[persona].user
+    async with repository.transaction(user, write=True) as tx:
+        if admitted:
+            assert (await tx.sharing_app(app["id"], user, lock=lock)).id == as_uuid(app["id"])
+        else:
+            with pytest.raises(HostedApplicationError) as error:
+                await tx.sharing_app(app["id"], user, lock=lock)
+            assert error.value.status == 404
 
 
 REAL_AGRANT = named_grant_service.agrant
@@ -964,7 +1474,7 @@ async def test_delete_removes_every_grant_in_the_same_transaction(catalog, peopl
     app = await create(catalog, people["creator"])
     seen = []
 
-    async def removed(actor, resource_type, resource_id, project, session):
+    async def removed(actor, resource_type, resource_id, project, session, label=None):
         seen.append((actor.id, resource_type, resource_id, project))
 
     monkeypatch.setattr(named_grant_service, "aremove_all_grants", removed)
@@ -983,7 +1493,7 @@ def link_calls(share_calls, monkeypatch):
     async def insert(items, session):
         events.extend(item.event_type for item in items)
 
-    async def remove_link_grants(actor, resource_type, resource_id, link_id, project, session):
+    async def remove_link_grants(actor, resource_type, resource_id, link_id, project, session, label=None):
         share_calls.append(("remove_link_grants", link_id))
         removed.append((actor.id, resource_type, resource_id, link_id, project))
 
@@ -1009,8 +1519,8 @@ async def test_owner_creates_one_link_and_reads_it_back(catalog, people, reposit
     assert await catalog.get_share_link(people["creator"], app["id"]) == {"link": None}
     repository.events.clear()
     first = await catalog.create_share_link(people["creator"], app["id"])
+    assert repository.events == LOCKED_SHARING
     second = await catalog.create_share_link(people["creator"], app["id"])
-    assert repository.events[:2] == [("transaction", True), ("managed_app", True)]
     link = first["link"]
     assert set(link) == {"id", "token", "created_at"} and isinstance(link["id"], str) and link["token"]
     assert same_link(second, first)
@@ -1042,7 +1552,7 @@ async def test_revoke_tombstones_then_removes_that_links_grants(catalog, people,
     share_calls.clear()
     repository.events.clear()
     assert await catalog.revoke_share_link(people["creator"], app["id"]) == {"link": None}
-    assert repository.events == [("transaction", True), ("managed_app", True)]
+    assert repository.events == LOCKED_SHARING
     assert events == ["hosted_application.share_link.created", "hosted_application.share_link.revoked"]
     assert [(r[0], r[1], r[2], str(r[3]), r[4]) for r in removed] == [
         ("u-creator", ResourceType.HOSTED_APPLICATION, as_uuid(app["id"]), created["link"]["id"], TEAM)
@@ -1061,25 +1571,6 @@ async def test_revoke_without_a_live_link_is_a_no_op(catalog, people, share_call
 
 
 @pytest.mark.asyncio
-async def test_link_operations_are_owner_only(catalog, people, share_calls, link_calls):
-    events, removed = link_calls
-    app = await create(catalog, people["creator"])
-    operations = (catalog.get_share_link, catalog.create_share_link, catalog.revoke_share_link)
-    for operation in operations:
-        revoke = operation == catalog.revoke_share_link
-        message = catalog_module.NOT_LINK_REVOKER if revoke else "Only the owner can share or revoke access"
-        for persona in ("padmin",) if revoke else ("padmin", "admin"):
-            with pytest.raises(HostedApplicationError) as error:
-                await operation(people[persona], app["id"])
-            assert (error.value.status, error.value.message) == (403, message)
-        for persona in ("member", "outsider"):
-            with pytest.raises(HostedApplicationError) as error:
-                await operation(people[persona], app["id"])
-            assert error.value.status == 404
-    assert events == [] and removed == []
-
-
-@pytest.mark.asyncio
 async def test_a_platform_admin_revokes_a_live_link_without_suspending_the_app(
     catalog, people, engine, repository, link_calls
 ):
@@ -1089,7 +1580,7 @@ async def test_a_platform_admin_revokes_a_live_link_without_suspending_the_app(
     created = await catalog.create_share_link(people["creator"], app["id"])
     repository.events.clear()
     assert await catalog.revoke_share_link(people["admin"], app["id"]) == {"link": None}
-    assert repository.events == [("transaction", True), ("managed_app", True)]
+    assert repository.events == LOCKED_SHARING
     assert events[-1] == "hosted_application.share_link.revoked"
     assert [(r[0], str(r[3])) for r in removed] == [("u-admin", created["link"]["id"])]
     async with AsyncSession(engine) as session:
@@ -1097,23 +1588,54 @@ async def test_a_platform_admin_revokes_a_live_link_without_suspending_the_app(
         row = await session.get(App, as_uuid(app["id"]))
     assert link.revoked_at is not None and link.revoked_by.id == "u-admin"
     assert row.security_state == "clear"
-    # The owner sees no live link; a project admin who is not the owner still may not revoke it.
+    # The owner sees no live link either.
     assert await catalog.get_share_link(people["creator"], app["id"]) == {"link": None}
 
 
 @pytest.mark.asyncio
-async def test_an_admin_may_revoke_a_link_of_a_suspended_app_but_not_create_or_read_one(
-    catalog, people, engine, link_calls
-):
+@pytest.mark.parametrize("persona", MANAGERS)
+async def test_every_manager_on_a_suspended_app(catalog, people, engine, share_calls, link_calls, monkeypatch, persona):
+    # The shared agrant runs the descriptor's before_grant, so the real one answers the suspended share.
+    monkeypatch.setattr(named_grant_service, "agrant", REAL_AGRANT)
+    manager = people[persona]
+    app = await create(catalog, people["creator"])
+    made = await catalog.create_share_link(people[another_manager(persona)], app["id"])
+    await set_app(engine, app["id"], security_state="suspended")
+    for refused in (
+        lambda: catalog.share(manager, app["id"], ["u-member"]),
+        lambda: catalog.create_share_link(manager, app["id"]),
+    ):
+        with pytest.raises(HostedApplicationError) as error:
+            await refused()
+        assert (error.value.code, error.value.status) == ("APP_SUSPENDED", 409)
+    assert await catalog.unshare(manager, app["id"], ["u-member"]) == {"shared_with": [{"id": "u-outsider"}]}
+    assert await catalog.shared_with(manager, app["id"]) == {"shared_with": [{"id": "u-outsider"}]}
+    assert same_link(await catalog.get_share_link(manager, app["id"]), made)
+    assert await catalog.revoke_share_link(manager, app["id"]) == {"link": None}
+    assert await catalog.get_share_link(manager, app["id"]) == {"link": None}
+
+
+@pytest.mark.asyncio
+async def test_read_sharing_paths_take_no_lock(catalog, people, repository, share_calls, link_calls):
     app = await create(catalog, people["creator"])
     await catalog.create_share_link(people["creator"], app["id"])
-    await set_app(engine, app["id"], security_state="suspended")
-    for operation in (catalog.get_share_link, catalog.create_share_link):
-        with pytest.raises(HostedApplicationError) as error:
-            await operation(people["admin"], app["id"])
-        assert error.value.status == 403
-    assert await catalog.revoke_share_link(people["admin"], app["id"]) == {"link": None}
-    assert await catalog.get_share_link(people["creator"], app["id"]) == {"link": None}
+    for read in (
+        lambda: catalog.shared_with(people["padmin"], app["id"]),
+        lambda: catalog.sharable_users(people["padmin"], app["id"], "ab"),
+        lambda: catalog.get_share_link(people["padmin"], app["id"]),
+    ):
+        repository.events.clear()
+        await read()
+        assert repository.events == [("transaction", True), ("sharing_app", False)]
+    for write in (
+        lambda: catalog.share(people["padmin"], app["id"], ["u-member"]),
+        lambda: catalog.unshare(people["padmin"], app["id"], ["u-member"]),
+        lambda: catalog.create_share_link(people["padmin"], app["id"]),
+        lambda: catalog.revoke_share_link(people["padmin"], app["id"]),
+    ):
+        repository.events.clear()
+        await write()
+        assert repository.events == LOCKED_SHARING
 
 
 @pytest.mark.asyncio
@@ -1121,10 +1643,10 @@ async def test_delete_revokes_the_link_before_removing_every_grant(catalog, peop
     app = await create(catalog, people["creator"])
     order = []
 
-    async def revoke(session, resource_type, app_id, actor, project):
+    async def revoke(session, resource_type, app_id, actor, project, label=None):
         order.append(("revoke_link", resource_type, actor.id, app_id, project))
 
-    async def removed(actor, resource_type, resource_id, project, session):
+    async def removed(actor, resource_type, resource_id, project, session, label=None):
         order.append(("remove_all",))
 
     monkeypatch.setattr(share_link_service, "arevoke", revoke)
@@ -1163,7 +1685,6 @@ def open_calls(link_calls, engine, monkeypatch):
 
     monkeypatch.setattr(named_grant_service, "alink_grant", alink_grant)
     monkeypatch.setattr(named_grant_service, "alist_shared_with", REAL_LIST_SHARED_WITH)
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", True)
     return calls
 
 
@@ -1324,3 +1845,56 @@ async def test_open_takes_the_app_lock_but_no_quota_lock(catalog, people, reposi
     repository.events.clear()
     await catalog.open_share_link(people["outsider"], link["token"])
     assert not any(event[0] == "lock_quota" for event in repository.events)
+
+
+# ---- unique users count ----
+
+
+async def open_by(engine, app_id, *users):
+    async with engine.begin() as connection:
+        for user in users:
+            await connection.execute(
+                Interactions.__table__.insert().values(
+                    app_id=as_uuid(app_id), user_id=user, last_opened_at=datetime.now(timezone.utc)
+                )
+            )
+
+
+@pytest.mark.asyncio
+async def test_details_show_the_distinct_user_count_of_a_published_app_and_none_otherwise(catalog, people, engine):
+    published = await create(catalog, people["creator"], name="Published")
+    private = await create(catalog, people["creator"], name="Private")
+    await set_app(engine, published["id"], is_global=True, shared=True)
+    await open_by(engine, published["id"], "a", "b")
+    await open_by(engine, private["id"], "a")
+    assert (await catalog.get_app(people["outsider"], published["id"]))["unique_users_count"] == 2
+    assert (await catalog.get_app(people["creator"], private["id"]))["unique_users_count"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_published_app_nobody_opened_shows_zero(catalog, people, engine):
+    app = await create(catalog, people["creator"])
+    await set_app(engine, app["id"], is_global=True, shared=True)
+    assert (await catalog.get_app(people["outsider"], app["id"]))["unique_users_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_page_of_cards_counts_users_in_one_query(catalog, people, engine):
+    ids = []
+    for index in range(3):
+        app = await create(catalog, people["creator"], name=f"App {index}")
+        await set_app(engine, app["id"], is_global=True, shared=True)
+        await open_by(engine, app["id"], *[f"user-{n}" for n in range(index + 1)])
+        ids.append(app["id"])
+    await create(catalog, people["creator"], name="Private")
+    statements = []
+
+    @sa.event.listens_for(engine.sync_engine, "before_cursor_execute")
+    def _record(connection, cursor, statement, *rest):
+        if "hosted_application_user_interactions" in statement:
+            statements.append(statement)
+
+    items = (await catalog.list_apps(people["creator"], scope="mine"))["items"]
+    counts = {item["name"]: item["unique_users_count"] for item in items}
+    assert counts == {"App 0": 1, "App 1": 2, "App 2": 3, "Private": None}
+    assert len(statements) == 1

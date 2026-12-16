@@ -34,6 +34,10 @@ AGENT_NAME = "agent_name"
 ASSISTANT_ID = "assistant_id"
 WORKFLOW_ID = "workflow_id"
 PROJECT = "project"
+# The reason of a gateway LLM refusal that the budget caused (LiteLLM's error type).
+BUDGET_EXCEEDED = "budget_exceeded"
+#: Key under which the project the spend row names travels on the proxy's `request_info`.
+SPEND_ATTRIBUTION_PROJECT = "spend_attribution_project"
 OUTPUT_FORMAT = "output_format"
 CODEMIE_CLI = "codemie_cli"
 CHROME_EXTENSION = "chrome_extension"
@@ -44,6 +48,8 @@ INTEGRATION = "integration_id"
 # HTTP Header names
 HEADER_CODEMIE_CLI = "X-CodeMie-CLI"
 HEADER_CODEMIE_CLIENT = "X-CodeMie-Client"
+# Frozen: CodeMie Code sends it on hosted-app management writes, and a rename would refuse released clients.
+CODEMIE_CLI_CLIENT_VALUE = "codemie-cli"
 HEADER_CODEMIE_CHROME_EXTENSION = "X-CodeMie-Chrome-Extension"
 HEADER_CODEMIE_SESSION_ID = "X-CodeMie-Session-ID"
 HEADER_CODEMIE_REQUEST_ID = "X-CodeMie-Request-ID"

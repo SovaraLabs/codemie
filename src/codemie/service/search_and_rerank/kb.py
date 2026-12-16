@@ -141,11 +141,25 @@ class SearchAndRerankKB(SearchAndRerankBase):
         # Get document paths from LLM source routing
         doc_paths = self._get_llm_sources(routing_field_name)
 
-        # Add text search results
-        search_results.extend(self._text_search(doc_paths))
+        text_results = self._text_search(doc_paths)
 
         # Use reciprocal rank fusion to rerank results
-        return self._rrf_fusion(search_results, doc_paths), doc_paths
+        return self._fuse(search_results, text_results, doc_paths), doc_paths
+
+    def _fuse(
+        self,
+        knn_results: list[tuple[Document, Any, Any]],
+        text_results: list[tuple[Document, Any, Any]],
+        doc_paths: list[str],
+    ) -> list[Document]:
+        """
+        Hook that fuses the vector and text legs into the final ranking.
+
+        The default merges both legs into one list and seeds each chunk with its raw Elasticsearch score.
+        Subclasses override it to fuse the two legs differently.
+        """
+        knn_results.extend(text_results)
+        return self._rrf_fusion(knn_results, doc_paths)
 
     @observe(name="rrf_fusion")
     def _rrf_fusion(self, search_results: list[tuple[Document, Any, Any]], doc_paths: list[str]) -> list[Document]:
@@ -293,6 +307,10 @@ class SearchAndRerankKB(SearchAndRerankBase):
             logger.error(f"Error in LLM routing for request {self.request_id}: {e}")
             return []
 
+    def _extra_text_clauses(self) -> list[dict]:
+        """Hook for subclasses to add datasource-specific clauses to the text search."""
+        return []
+
     @observe(name="text_search")
     def _text_search(self, doc_paths: Optional[list[str]] = None) -> list[tuple[Document, Any, Any]]:
         """
@@ -311,6 +329,7 @@ class SearchAndRerankKB(SearchAndRerankBase):
             {"match_phrase": {f"metadata.{self.exact_match_field}": self.query}},
             {"match_phrase": {f"metadata.{self.source_field}": self.query}},
         ]
+        should_clauses.extend(self._extra_text_clauses())
 
         # Add document path filters if provided
         if doc_paths and isinstance(doc_paths, list):
@@ -334,7 +353,11 @@ class SearchAndRerankKB(SearchAndRerankBase):
             )
             return es_response_to_document(search_results)
         except Exception as e:
-            logger.error(f"Elasticsearch text search error for request {self.request_id}: {e}")
+            logger.error(
+                f"Elasticsearch text search error for request {self.request_id}: {e}. "
+                f"should_clauses_count={len(should_clauses)}, "
+                f"clauses={[list(next(iter(c.values())).keys()) for c in should_clauses]}"
+            )
             return []
 
     @observe(name="knn_vector_search")

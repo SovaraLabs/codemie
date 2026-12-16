@@ -76,6 +76,8 @@ from sqlmodel import select
 
 from codemie.clients.postgres import get_session
 from codemie.rest_api.models.assistant import Assistant
+from codemie.service.external_agent.kinds import ensure_publishable
+from codemie.rest_api.models.user_management import UserDB
 from codemie.service.activity.activity_models import (
     ActivityDomain,
     ActivityEntityType,
@@ -336,7 +338,8 @@ _CAS_SQL = text(
               marketplace_submitted_at,
               is_global,
               is_verified,
-              name
+              name,
+              project
     """
 )
 
@@ -378,6 +381,7 @@ class MarketplaceQueueService:
         closes the TOCTOU window that exists when the check and the commit run
         in separate DB round-trips (CR-004).
         """
+        self._ensure_publishable(assistant_id)
         return self.decide(
             assistant_id=assistant_id,
             decision=ReviewDecision.APPROVE,
@@ -441,6 +445,7 @@ class MarketplaceQueueService:
         Computed in the pre-CAS hook, as approve does, so the findings are the ones
         in force when the decision committed. A replay returns the stored body.
         """
+        self._ensure_publishable(assistant_id)
         recorded: dict[str, Any] = {"bypassed_gate_findings": []}
 
         def _record_bypassed_findings(entity_id: str) -> None:
@@ -466,6 +471,19 @@ class MarketplaceQueueService:
             audit_run_id=audit_run_id,
             extras=DecisionExtras(result_extra=recorded, pre_cas_hook=_record_bypassed_findings),
         )
+
+    @staticmethod
+    def _ensure_publishable(assistant_id: str) -> None:
+        """Refuse, before the transition that makes it public, an assistant, or a sub-assistant it carries, of a kind
+        that cannot be published. A sub-assistant may have changed kind after submission; a missing one is skipped."""
+        assistant = Assistant.find_by_id(assistant_id)
+        if assistant is None:
+            return
+        ensure_publishable(assistant)
+        for sub_id in assistant.assistant_ids or []:
+            sub_assistant = Assistant.find_by_id(sub_id)
+            if sub_assistant is not None:
+                ensure_publishable(sub_assistant)
 
     @staticmethod
     def _critical_gate_findings(assistant_id: str) -> Optional[list[dict[str, str]]]:
@@ -718,6 +736,11 @@ class MarketplaceQueueService:
                     to_version=replay["to_version"],
                 )
 
+            # Only an id with a `users` row may reach the users-FK columns below; who acted stays on record
+            # through `ledger_email`, which falls back to the `actor` string when the id is dropped. The metric
+            # below keeps the caller's raw values, so this fallback never reaches it.
+            recorded_id, ledger_email = self._recorded_actor(session, decided_by_id, decided_by_email, actor)
+
             # Run the optional pre-CAS gate check immediately before the UPDATE
             # so the check and the write are as close together as possible (CR-004).
             # Any exception from the hook aborts the decision without touching the
@@ -732,7 +755,7 @@ class MarketplaceQueueService:
                         "to_status": rule.to_status,
                         "to_is_global": rule.to_is_global,
                         "to_is_verified": rule.to_is_verified,
-                        "decided_by_id": decided_by_id,
+                        "decided_by_id": recorded_id,
                         "reason": reason,
                         "stamp_submitted": stamp_submitted,
                         "submitted_at": submitted_at,
@@ -792,8 +815,8 @@ class MarketplaceQueueService:
                     reason=reason,
                     override_notice=override_notice,
                     audit_run_id=audit_run_id,
-                    decided_by_id=decided_by_id,
-                    decided_by_email=decided_by_email,
+                    decided_by_id=recorded_id,
+                    decided_by_email=ledger_email,
                     idempotency_key=idem_key,
                     request_id=request_id,
                     result=result,
@@ -805,7 +828,7 @@ class MarketplaceQueueService:
             # action that happened without a trace, or a trace of one that
             # never happened, are both worse than either alone.
             #
-            # `insert` opens a SAVEPOINT (`activity_repository.py:140`) and
+            # `insert` opens a SAVEPOINT (`activity_repository.py:242`) and
             # swallows its own failures, so a malformed event can never abort
             # the transaction that carries the decision.
             self._record_activity_event(
@@ -814,7 +837,10 @@ class MarketplaceQueueService:
                 entity_kind=entity_kind,
                 entity_id=assistant_id,
                 actor=actor,
-                actor_id=decided_by_id,
+                actor_id=recorded_id,
+                actor_email=ledger_email,
+                entity_label=updated["name"],
+                project_name=updated["project"],
                 attributes={
                     "decision": decision.value,
                     "from_status": current["marketplace_status"],
@@ -1232,15 +1258,69 @@ class MarketplaceQueueService:
         return {**result, "indexing": indexing}
 
     @staticmethod
-    def _record_activity_event(
+    def _recorded_user(session, user_id: str | None) -> UserDB | None:
+        """Return the `users` row for `user_id`, or None when the id is missing or has no row.
+
+        The marketplace columns that hold a deciding user's id all FK `users.id`, but an authenticated
+        actor need not have a row (an identity provider that never provisions one, the system actor).
+        Writing such an id aborts the whole decision with a FK violation, so only an id with a row is
+        recorded; who acted stays on record through the email and `attributes.actor`.
+        """
+        if not user_id:
+            return None
+        return session.get(UserDB, user_id)
+
+    @staticmethod
+    def _recorded_user_id(session, user_id: str | None) -> str | None:
+        """Return `user_id` when it has a `users` row, else None (see `_recorded_user`)."""
+        return user_id if MarketplaceQueueService._recorded_user(session, user_id) is not None else None
+
+    @staticmethod
+    def _recorded_actor(session, user_id: str | None, email: str | None, actor: str) -> tuple[str | None, str | None]:
+        """Return `(id, email)` to store for a decision: the id only when it has a `users` row.
+
+        When the id is dropped, `actor` stands in for a missing email so the ledger still says who acted.
+        """
+        recorded_id = MarketplaceQueueService._recorded_user_id(session, user_id)
+        return recorded_id, email or (actor if recorded_id is None else None)
+
+    @staticmethod
+    def _snapshot_actor(
+        session, actor: str, actor_id: str | None, actor_email: str | None
+    ) -> tuple[str | None, str | None, str | None]:
+        """Return the `(actor_id, actor_email, actor_display_name)` snapshot stored on an activity row.
+
+        `actor_id` is kept only when it has a `users` row (`_recorded_user`); that row also supplies the
+        email when none was passed, and the display name. `ActivityEventCreate` raises when `actor_id` is set
+        without an email, and that happens before `insert`'s savepoint, so an unresolvable email must never
+        reach it: fall back to an email-shaped `actor` string, then drop `actor_id` (`attributes.actor` keeps it).
+        """
+        actor_display_name = None
+        user = MarketplaceQueueService._recorded_user(session, actor_id)
+        if user is None:
+            actor_id = None
+        else:
+            actor_email = actor_email or user.email
+            actor_display_name = user.name or None
+        if actor_email is None and "@" in actor:
+            actor_email = actor
+        if actor_email is None:
+            actor_id = None
+        return actor_id, actor_email, actor_display_name
+
+    @staticmethod
+    def _record_activity_event(  # noqa: PLR0913 - keyword-only fields mirror the activity_events columns
         session,
         *,
         rule: TransitionRule,
         entity_kind: EntityKind,
         entity_id: str,
         actor: str,
-        actor_id: Optional[str],
-        attributes: Optional[Mapping[str, Any]] = None,
+        actor_id: str | None,
+        actor_email: str | None = None,
+        entity_label: str | None = None,
+        project_name: str | None = None,
+        attributes: Mapping[str, Any] | None = None,
     ) -> None:
         """Append this decision to `activity_events`, inside the caller's transaction.
 
@@ -1262,13 +1342,26 @@ class MarketplaceQueueService:
                 payload[key] = value
 
         entity_type = ActivityEntityType.ASSISTANT if entity_kind is EntityKind.ASSISTANT else None
+        # `entity_label` / `project_name` come from the row the decision's UPDATE just returned, so they exist
+        # exactly when the entity does; an entity-less event carries neither.
+        if not entity_type:
+            entity_label = project_name = None
+
+        actor_id, actor_email, actor_display_name = MarketplaceQueueService._snapshot_actor(
+            session, actor, actor_id, actor_email
+        )
+
         activity_event_repository.insert(
             ActivityEventCreate(
                 domain=ActivityDomain.MARKETPLACE,
                 event_type=rule.activity_event_type,
                 entity_type=entity_type,
                 entity_id=entity_id if entity_type else None,
+                entity_label=entity_label,
+                project_name=project_name,
                 actor_id=actor_id,
+                actor_email=actor_email,
+                actor_display_name=actor_display_name,
                 attributes=payload,
             ),
             session,

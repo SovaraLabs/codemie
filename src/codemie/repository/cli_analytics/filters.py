@@ -42,6 +42,7 @@ class LocalAnalyticsFilter:
         project_unattributed: bool = False,
         subscription_types: list[str] | None = None,
         project_origins: list[str] | None = None,
+        developers: list[str] | None = None,
         *,
         scope: Any,
     ) -> None:
@@ -51,12 +52,16 @@ class LocalAnalyticsFilter:
         self.projects = projects or None
         self.repositories = repositories or None
         self.branch = branch or None
+        # Only the sessions with no branch; set by the /sessions route, which requires a repository scope with it.
+        self.branch_unattributed = False
         self.deny_all = deny_all
         self.project_unattributed = project_unattributed
         self.session_ids: list[str] | None = None
         # Response-vocabulary values (see scope.normalise_*); they only narrow, the scope still applies.
         self.subscription_types = [v.strip().lower() for v in subscription_types or [] if v.strip()] or None
         self.project_origins = [v.strip().lower() for v in project_origins or [] if v.strip()] or None
+        # Developer names of `sel.developer`; valid only with `_sessions_cte(with_developer=True)`.
+        self.developers = developers or None
         # Required, no default: the ViewerScope every list/aggregate is cut to. Absent or malformed denies all.
         self.scope = scope
 
@@ -74,6 +79,7 @@ class LocalAnalyticsFilter:
             or self.users
             or self.projects
             or self.repositories
+            or self.branch_unattributed
             or self.project_unattributed
             or self.subscription_types
             or self.project_origins
@@ -93,4 +99,6 @@ class LocalAnalyticsFilter:
             p["subscription_types"] = self.subscription_types
         if self.project_origins:
             p["project_origins"] = self.project_origins
+        if self.developers:
+            p["developers"] = self.developers
         return p

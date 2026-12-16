@@ -23,7 +23,7 @@ aliases each method documents in the adapter.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -39,6 +39,147 @@ SESSION_PAGE_SORTS = ("start_time", "cost_usd", "ctx_per_call")
 
 
 @dataclass(frozen=True)
+class CostGroup:
+    """One row of a grouped cost result: the key columns its grouping uses and the money summed under them. Money is
+    `float` already (the reader converts every value), so a zero reads back as 0.0."""
+
+    keys: Mapping[str, str | bool | None]
+    cost_usd: float
+    cache_read_cost_usd: float
+    session_count: int
+    unpriced_models: tuple[str, ...]
+    cost_incomplete: bool
+    # Some usage of the group had a price. None means the source did not supply pricing evidence.
+    has_priced: bool | None = None
+
+
+# The groupings a dashboard request asks for, by the name each carries in the `grouping` column.
+G_TOTAL = "total"
+G_USER = "user"
+G_MODEL = "model"
+G_ROUTE = "route"
+G_PERSONAL = "personal"
+G_USER_ROUTE = "user_route"
+G_USER_PERSONAL = "user_personal"
+G_MODEL_ROUTE = "model_route"
+G_MODEL_PERSONAL = "model_personal"
+
+
+@dataclass(frozen=True)
+class GroupedMoney:
+    """The rows of each requested grouping, keyed by the `G_*` names; a grouping with no row has an empty list."""
+
+    groups: Mapping[str, list[CostGroup]]
+
+
+@dataclass(frozen=True)
+class UsersMoneyPage:
+    """One page of the Users ranking: the page's developers in rank order, the count of all developers of the window
+    (before LIMIT/OFFSET) and the money of the window. `money` holds the window groupings (`G_TOTAL`, `G_ROUTE`,
+    `G_PERSONAL`) for every developer and the per-user ones (`G_USER`, `G_USER_ROUTE`, `G_USER_PERSONAL`) for the
+    page's developers only; a developer with no priced row has no row in them."""
+
+    developers: list[str]
+    total_count: int
+    money: GroupedMoney
+
+
+@dataclass(frozen=True)
+class RollupUsers:
+    """The Users page's data for a whole window from the per-user start-day rollup: `money_page` ranks and prices every
+    developer (`developers` is the whole ranking, no page cut), the lists are the rows the live statements return for
+    every developer (`get_users`, `get_developer_session_facts`, `get_lines_by_user`, `get_users_last_active`)."""
+
+    money_page: UsersMoneyPage
+    user_rows: list[dict]
+    developer_facts: list[dict]
+    lines_rows: list[dict]
+    last_active_rows: list[dict]
+
+
+@dataclass(frozen=True)
+class RollupCost:
+    """/cost's data for a whole window from the per-user start-day rollup: `money` holds the spend total, per developer
+    (the sessions with a `cost_daily` row) and per model groupings (`G_TOTAL`, `G_USER`, `G_MODEL`), `developers` the
+    developers `get_cost_by_user` lists, and the rest the totals `get_cost_kpis` gives."""
+
+    money: GroupedMoney
+    developers: list[str]
+    total_sessions: int
+    spend_sessions: int
+    total_tokens: int
+
+
+@dataclass(frozen=True)
+class RollupOverview:
+    """/overview's data for a whole window from the per-user start-day rollup, in the shapes the live statements return
+    (each a list of rows with a `part` column): `money_rows` (`get_overview_money`: the spend and the dead sessions; no
+    estimate buckets), `fact_rows` (`get_overview_facts`), `model_rows` (`get_overview_models`, in its order, no class
+    lists), `kpi_rows` (`get_dashboard_kpis`) and `line_rows` (`get_overview_lines`, no class lists)."""
+
+    money_rows: list[dict]
+    fact_rows: list[dict]
+    model_rows: list[dict]
+    kpi_rows: list[dict]
+    line_rows: list[dict]
+    total_users: int | None = None  # the distinct developers of the window, when asked for
+
+
+@dataclass(frozen=True)
+class RollupEfficiency:
+    """/efficiency's data for a whole window from the start-day rollup, in the shapes the live statements return (each a
+    list of rows with a `part` column): `fact_rows` (`get_efficiency_facts`: `worst` with the prompt, title, repository
+    and branch of that session, `depth`, `all`, `code`; no class lists), `money_rows` (`get_efficiency_money`: the spend
+    and the dead sessions with their cost; no estimate buckets) and `kpi_rows` (`get_dashboard_kpis`)."""
+
+    fact_rows: list[dict]
+    money_rows: list[dict]
+    kpi_rows: list[dict]
+
+
+@dataclass(frozen=True)
+class RollupTools:
+    """The Tools & Models tab's data for a whole window from the start-day rollup, in the row shapes of the live
+    statements: `tool_rows` (`get_tool_usage`: `tool_name`, `call_count`, `success_count`; the window's top 20),
+    `model_rows` (`get_model_breakdown`: `model_name`, `session_count`, `total_tokens`; every model, the handler keeps
+    the ones with tokens) and `invocation_rows` (`get_invocations`: `kind`, `name`, `count`; every name, the handler
+    cuts each kind). No class lists."""
+
+    tool_rows: list[dict]
+    model_rows: list[dict]
+    invocation_rows: list[dict]
+
+
+@dataclass(frozen=True)
+class RollupRanking:
+    """The Repositories ranking of a whole window from the start-day rollup, in the row shapes of the live statements:
+    `rows` as `get_repository_ranking` returns them (`group` rows of the page, `count`, `total` and the funding
+    `bucket` rows of the page's groups; no `cache_read_cost_usd`) and `fact_rows` as `get_repository_facts` returns
+    them for those groups."""
+
+    rows: list[dict]
+    fact_rows: list[dict]
+
+
+@dataclass(frozen=True)
+class RollupProjects:
+    """One page of the project breakdown of a whole window from the start-day rollup: `total` projects, the page's
+    `project_names` in order (None = unattributed), the page's groups (`group_rows`, `fact_rows`, `repository_buckets`
+    in the shapes of `get_repository_ranking` with branches, `get_repository_facts` and its `bucket` rows), the
+    funding buckets per project (`project_buckets`) and of the whole window (`window_buckets`) as `get_project_buckets`
+    returns them, and the raw names of the window's unpriced spend models."""
+
+    total: int
+    project_names: list[str | None]
+    group_rows: list[dict]
+    fact_rows: list[dict]
+    repository_buckets: list[dict]
+    project_buckets: list[dict]
+    window_buckets: list[dict]
+    unpriced_models: list[str]
+
+
+@dataclass(frozen=True)
 class ModelRates:
     """Per-token catalog rates of one raw model name, resolved by the service layer (the repository never
     imports it). A rate is None when the model has no catalog entry or the catalog lacks that kind.
@@ -50,6 +191,54 @@ class ModelRates:
     cache_read: float | None = None
     cache_write: float | None = None
     cache_write_1h: float | None = None
+
+
+# The rate chain every pricer shares (EPMCDME-17196; the CLI and Control Plane price with the same formula): per kind,
+# in `ModelRates` field order, the kinds whose rate stands in when the kind's own rate is missing, first present wins.
+# A missing 1h write rate falls back to the 5m write rate, then to input; a missing cache read or write rate to input;
+# output and input have none (a missing output rate prices 0, a missing input rate leaves the model unpriced). Tokens a
+# fallback priced are priced, but the row is `partial`: its own rate was missing.
+RATE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "input": (),
+    "output": (),
+    "cache_read": ("input",),
+    "cache_write": ("input",),
+    "cache_write_1h": ("cache_write", "input"),
+}
+
+
+def chained_rates(rates: Sequence[float | None]) -> tuple[float | None, ...]:
+    """`rates` (one per kind, `RATE_FALLBACKS` order, None = missing) with every missing rate replaced by the first
+    present rate of its chain; still None when the whole chain is missing."""
+    by_kind = dict(zip(RATE_FALLBACKS, rates, strict=True))
+    return tuple(
+        next((by_kind[k] for k in (kind, *fallbacks) if by_kind[k] is not None), None)
+        for kind, fallbacks in RATE_FALLBACKS.items()
+    )
+
+
+# The rates of the raw model names given, keyed by name, each resolved exactly as a request resolves the raw names of
+# its window (the service layer's `model_rates_for`: raw, unwrapped, normalised and alias names), so a stored cost key
+# and today's statement price every raw name alike.
+RatesFor = Callable[[Iterable[str]], Mapping[str, ModelRates]]
+
+
+@dataclass(frozen=True)
+class ProjectPage:
+    """One page of the project breakdown as the database decided it (`get_project_page`).
+
+    `project_names` is the page in order (None = the unattributed project, last, only without `drilldown`) and
+    `session_ids` the matching sessions of those projects. With `drilldown` the unattributed project is not ranked or
+    counted (`total` counts named projects only): `unattributed_session_ids` are its sessions, filled only on the last
+    page and never under a search. `matched_session_ids` every matching session of the window (None without a search:
+    all of them) and `model_flags` the priced-kind flags of the window's spend models (`record_unpriced_from_flags`)."""
+
+    total: int
+    project_names: list[str | None]
+    session_ids: list[str]
+    unattributed_session_ids: list[str]
+    matched_session_ids: list[str] | None
+    model_flags: list[tuple[str, tuple[bool, ...]]]
 
 
 @dataclass(frozen=True)
@@ -74,6 +263,13 @@ class CliAnalyticsRuntime(Protocol):
     def set_classifier(self, classify: Callable[[list[str]], str] | None) -> None:
         """Hand in the delivery-framework classifier (skill names -> label) the adapter's background work
         uses. It belongs to the service layer, so an adapter never imports it. Called before `start`."""
+        ...
+
+    def set_rates(self, current_version: Callable[[], str] | None, rates: RatesFor | None = None) -> None:
+        """Hand in the callable that answers the current catalog rates version (see `RatesVersionProvider`), which
+        stamps and checks the stored session cost keys, and the `RatesFor` callable the refresher and the maintenance
+        price the stored keys with. Both are built from the service layer's catalog; the version changes whenever
+        anything the rate resolution reads changes. Called before `start`."""
         ...
 
     async def aclose(self) -> None: ...
@@ -184,6 +380,25 @@ def accepted_project(gate: IngestGate | None) -> str | None:
     return name if isinstance(name, str) and name else None
 
 
+class StatementTimeout(TimeoutError):
+    """A statement outran the client-side command timeout. A TimeoutError still (other endpoints treat it as before);
+    a connect or pool-wait timeout is a plain TimeoutError, so a dashboard can tell a slow query from a dead store."""
+
+
+class RequestBudgetExceeded(StatementTimeout):
+    """A dashboard request outran its whole budget (the wait for a slot and every statement), not one statement."""
+
+
+class DashboardAcquireTimeout(RequestBudgetExceeded):
+    """A dashboard request waited past `CLI_ANALYTICS_DASHBOARD_ACQUIRE_TIMEOUT_S` for its lane's slot or a share
+    of the pool: the pod is busy, not the store down. A `RequestBudgetExceeded`, so a route mapping that maps this."""
+
+
+class LiveMergeNeeded(Exception):
+    """A ranking rollup read would run live statements (the sessions resumed from before the window) while the caller
+    holds a lane that may not: the caller re-enters the heavy lane and reads again."""
+
+
 class CliAnalyticsStorageConfigError(Exception):
     """The configured storage refuses its configuration; only fixing the configuration helps.
 
@@ -285,14 +500,34 @@ class CliTelemetryIngestor(Protocol):
 class CliAnalyticsReader(Protocol):
     """The fact queries behind the CLI Analytics endpoints."""
 
+    def set_rates(self, current_version: Callable[[], str] | None) -> None:
+        """Hand in the callable that answers the current catalog rates version; see `CliAnalyticsRuntime`."""
+        ...
+
     async def get_cost_kpis(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_dashboard_kpis(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_overview_user_count(self, f: LocalAnalyticsFilter) -> int: ...
 
     async def get_model_breakdown(self, f: LocalAnalyticsFilter) -> Rows: ...
 
-    async def get_session_model_costs(self, f: LocalAnalyticsFilter, *, spend_only: bool = False) -> Rows: ...
+    async def get_session_model_costs(self, f: LocalAnalyticsFilter) -> Rows: ...
 
     def bounded(self) -> AbstractAsyncContextManager[CliAnalyticsReader]:
         """A reader whose statements run on the one pool connection one request holds, released at block end."""
+        ...
+
+    async def materialize_sel(self, f: LocalAnalyticsFilter, cohort: str | None = None) -> None:
+        """On a bounded reader: evaluate the window's `sel` once into a temp table of the held connection, which the
+        later statements of the request for the same selection read. Dropped when the bounded block ends. `cohort`
+        keeps only the sessions that started in the window (`started`) or before it (`before`); the user rollup reads
+        them apart."""
+        ...
+
+    async def materialize_files(self, f: LocalAnalyticsFilter) -> None:
+        """On a bounded reader, after `materialize_sel`: the changed-file counts of the selected sessions once into a
+        temp table of the held connection, dropped with `sel`'s."""
         ...
 
     def widened(self) -> AbstractAsyncContextManager[CliAnalyticsReader]:
@@ -306,9 +541,112 @@ class CliAnalyticsReader(Protocol):
 
     async def get_class_lists(self, f: LocalAnalyticsFilter, by: str = "all") -> Rows: ...
 
-    async def get_cost_by_user(self, f: LocalAnalyticsFilter) -> Rows: ...
+    async def get_cost_money(
+        self, f: LocalAnalyticsFilter, rates: Sequence[ModelRates], buckets: bool = True
+    ) -> GroupedMoney:
+        """The /cost money grouped in SQL from one pricing pass: the `G_*` groupings of the window. Without `buckets`
+        only the spend groupings (total, per user, per model) are built; the route and personal-billed ones are
+        absent (their lists stay empty)."""
+        ...
 
-    async def get_users(self, f: LocalAnalyticsFilter) -> Rows: ...
+    async def get_cost_by_user(self, f: LocalAnalyticsFilter, with_classes: bool = True) -> Rows:
+        """The developers with a `cost_daily` row (`developer_name`), with their class lists unless `with_classes` is
+        false."""
+        ...
+
+    async def get_users_money_page(
+        self, f: LocalAnalyticsFilter, rates: Sequence[ModelRates], limit: int | None, offset: int
+    ) -> UsersMoneyPage:
+        """The developers of the window ranked by spend (`round(cost, 9)` descending, then name in code-point order),
+        the page `[offset, offset + limit)` of them (all when `limit` is None) and the money of the window."""
+        ...
+
+    async def rollup_users(
+        self, f: LocalAnalyticsFilter, rate_of: Callable[[str], ModelRates], max_age_s: float
+    ) -> RollupUsers | None:
+        """The Users page's data for the window of `f` from the per-user start-day rollup, or None when it may not
+        answer (another scope or filters, a window it is not made for, a day it lacks or built under other rates, a
+        job that has not run lately): the caller then reads the live statements. Same values as they give."""
+        ...
+
+    async def rollup_overview(
+        self, f: LocalAnalyticsFilter, rate_of: Callable[[str], ModelRates], max_age_s: float, users: bool = False
+    ) -> RollupOverview | None:
+        """/overview's cards and charts for the window of `f` from the per-user start-day rollup, or None when it may
+        not answer (see `rollup_users`): the caller then reads the live statements. Same values as they give; it holds
+        no class lists and no estimate buckets. `users` also counts the window's developers (`total_users`, the Users
+        page's `total_count`)."""
+        ...
+
+    async def rollup_efficiency(
+        self, f: LocalAnalyticsFilter, rate_of: Callable[[str], ModelRates], max_age_s: float
+    ) -> RollupEfficiency | None:
+        """/efficiency's rows for the window of `f` from the per-user start-day rollup, or None when it may not answer
+        (see `rollup_users`): the caller then reads the live statements. Same values as they give; it holds no class
+        lists and no estimate buckets."""
+        ...
+
+    async def rollup_tools(
+        self, f: LocalAnalyticsFilter, rate_of: Callable[[str], ModelRates], max_age_s: float
+    ) -> RollupTools | None:
+        """/tools' rows (the tools, the models with their tokens and the skill, agent and slash-command invocations)
+        for the window of `f` from the per-user start-day rollup, or None when it may not answer (see `rollup_users`):
+        the caller then reads the live statements. Same values as they give; it holds no class lists."""
+        ...
+
+    async def rollup_cost(
+        self, f: LocalAnalyticsFilter, rate_of: Callable[[str], ModelRates], max_age_s: float
+    ) -> RollupCost | None:
+        """/cost's totals, per-developer money and per-model money for the window of `f` from the per-user start-day
+        rollup, or None when it may not answer (see `rollup_users`): the caller then reads the live statements. Same
+        values as they give; it holds no class lists and no estimate buckets."""
+        ...
+
+    async def rollup_repository_ranking(
+        self,
+        f: LocalAnalyticsFilter,
+        include_branches: bool,
+        rate_of: Callable[[str], ModelRates],
+        max_age_s: float,
+        page: int = 0,
+        per_page: int | None = None,
+        unattributed_last: bool = False,
+    ) -> RollupRanking | None:
+        """The Repositories ranking of the window of `f` (the page `page` of `per_page`, or every group) from the
+        start-day rollup, or None when it may not answer (see `rollup_users`; a search is never asked: it is not in the
+        filter): the caller then reads the live statements. Same values and order as `get_repository_ranking` and
+        `get_repository_facts` give: sessions, then spend, then names in code-point order. `unattributed_last` (paged,
+        without branches): the group without a repository is not ranked or counted and rides along with every page."""
+        ...
+
+    async def rollup_project_page(
+        self,
+        f: LocalAnalyticsFilter,
+        page: int,
+        per_page: int,
+        rate_of: Callable[[str], ModelRates],
+        max_age_s: float,
+        unattributed_last: bool = False,
+    ) -> RollupProjects | None:
+        """One page of the project breakdown of the window of `f` from the start-day rollup (no search), or None when
+        it may not answer (see `rollup_users`): the caller then reads the live statements. Projects by spend, the
+        unattributed one last, then by name; the same values as `get_project_page` and the rows read after it. With
+        `unattributed_last` (the totals-only page) that project is not ranked or counted and is the last name of the
+        last page, outside `per_page`."""
+        ...
+
+    async def get_developer_session_facts(self, f: LocalAnalyticsFilter) -> Rows:
+        """Per developer (`developer`): `turns`, `tool_calls`, `tool_successes` (sums, NULL as 0), the average
+        `avg_session_duration_ms` over `duration_sessions` sessions with a known duration (NULL skipped, 0 kept)."""
+        ...
+
+    async def get_avg_session_duration_ms(self, f: LocalAnalyticsFilter) -> int | None:
+        """The mean duration of the window's sessions with a known duration, truncated to ms (None if none)."""
+        ...
+
+    async def get_users(self, f: LocalAnalyticsFilter) -> Rows:
+        """Per developer: `developer_name`, `session_count`, the token sums, `top_model` and the class lists."""
+        ...
 
     async def get_users_daily_activity(self, f: LocalAnalyticsFilter) -> Rows: ...
 
@@ -334,13 +672,79 @@ class CliAnalyticsReader(Protocol):
 
     async def get_tool_success_by_session(self, f: LocalAnalyticsFilter) -> Rows: ...
 
-    async def get_tool_usage(self, f: LocalAnalyticsFilter) -> Rows: ...
+    async def get_tool_usage(self, f: LocalAnalyticsFilter, *, exact: bool = False) -> Rows: ...
 
     async def get_invocations(self, f: LocalAnalyticsFilter) -> Rows: ...
 
     async def get_skill_names_by_session(self, session_ids: list[str], *, scope: Any) -> Rows: ...
 
     async def get_session_durations(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_overview_facts(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_overview_models(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_overview_lines(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_overview_money(
+        self, f: LocalAnalyticsFilter, rates: Sequence[ModelRates] = (), *, exact: bool = False
+    ) -> Rows: ...
+
+    async def get_repository_ranking(
+        self,
+        f: LocalAnalyticsFilter,
+        include_branches: bool = False,
+        search: str | None = None,
+        rates: Sequence[ModelRates] = (),
+        page: int = 0,
+        per_page: int | None = None,
+        unattributed_last: bool = False,
+        *,
+        exact: bool = False,
+    ) -> Rows: ...
+
+    async def get_branch_ranking(
+        self,
+        f: LocalAnalyticsFilter,
+        rates: Sequence[ModelRates] = (),
+        page: int = 0,
+        per_page: int = 10,
+    ) -> Rows: ...
+
+    async def get_project_totals(self, f: LocalAnalyticsFilter, rates: Sequence[ModelRates] = ()) -> Rows:
+        """The totals of every project of the sessions selected (the caller restricts `f` to the page's sessions): one
+        row per project with its counts, catalog-priced `cost_usd`, `repository_count` and `session_ids`, the
+        unattributed project (`project_name` NULL) last."""
+        ...
+
+    async def get_repository_buckets(
+        self,
+        f: LocalAnalyticsFilter,
+        search: str | None = None,
+        rates: Sequence[ModelRates] = (),
+        repositories: Sequence[str] = (),
+        unattributed: bool = False,
+    ) -> Rows: ...
+
+    async def get_project_buckets(
+        self, f: LocalAnalyticsFilter, rates: Sequence[ModelRates] = (), by_project: bool = True
+    ) -> Rows:
+        """The funding and personal-billed estimates of the selection, per project or (`by_project` False) over all of
+        it, as rows of `part` `bucket` (`b_route` / `b_billed`)."""
+        ...
+
+    async def get_repository_facts(
+        self,
+        f: LocalAnalyticsFilter,
+        include_branches: bool = False,
+        search: str | None = None,
+        repositories: Sequence[str] = (),
+        unattributed: bool = False,
+    ) -> Rows: ...
+
+    async def get_efficiency_facts(self, f: LocalAnalyticsFilter) -> Rows: ...
+
+    async def get_efficiency_money(self, f: LocalAnalyticsFilter, rates: Sequence[ModelRates] = ()) -> Rows: ...
 
     async def get_active_ms_by_session(self, f: LocalAnalyticsFilter) -> Rows: ...
 
@@ -352,7 +756,7 @@ class CliAnalyticsReader(Protocol):
         include_costless: bool = False,
     ) -> Rows: ...
 
-    async def get_session_page(
+    async def get_session_page(  # noqa: PLR0913 - port signature mirrors the SQL page statement's parameters
         self,
         f: LocalAnalyticsFilter,
         sort_by: str,
@@ -380,7 +784,21 @@ class CliAnalyticsReader(Protocol):
         """One cost-ordered page `(total, session_ids, model_flags)`; the flags cover the whole filtered window."""
         ...
 
-    async def get_framework_page(
+    async def get_project_page(  # noqa: PLR0913 - the port signature of the SQL page statement
+        self,
+        f: LocalAnalyticsFilter,
+        page: int,
+        per_page: int,
+        rates: Sequence[ModelRates],
+        search: str | None = None,
+        drilldown: bool = False,
+    ) -> ProjectPage:
+        """One spend-ordered page of projects (unattributed last); `search` matches a project or repository name.
+        With `drilldown`, `search` matches project names only and the unattributed project is not ranked or counted:
+        its sessions are returned apart on the last page (never under a search)."""
+        ...
+
+    async def get_framework_page(  # noqa: PLR0913 - the port signature of the SQL page statement
         self,
         f: LocalAnalyticsFilter,
         sort_by: str,

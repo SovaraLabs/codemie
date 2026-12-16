@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 from datetime import datetime
 from unittest.mock import patch, MagicMock
 from uuid import UUID
@@ -224,6 +225,26 @@ def test_get_workflow_parses_null_skill_ids_from_yaml(mock_get_by_id, workflow_s
     assert len(result.assistants) == 1
     # null skill_ids must be coerced to empty list, not left as None
     assert result.assistants[0].skill_ids == []
+
+
+@pytest.mark.parametrize("yaml_mode", ["Legacy", "Autonomous", "42"])
+@patch('codemie.core.workflow_models.WorkflowConfig.get_by_id')
+def test_get_workflow_ignores_mode_key_in_yaml(mock_get_by_id, workflow_service, yaml_mode):
+    """A top-level `mode` in stored yaml_config was accepted on save and never applied; loading must ignore it."""
+    import yaml
+
+    wf = WorkflowConfig(
+        id="workflow_with_yaml_mode",
+        name="Workflow With Yaml Mode",
+        description="Test",
+        yaml_config=f"mode: {yaml_mode}\n" + yaml.dump({"assistants": [{"id": "assistant_1"}], "states": []}),
+    )
+    mock_get_by_id.return_value = wf
+
+    result = workflow_service.get_workflow(wf.id)
+
+    assert result.mode == WorkflowMode.SEQUENTIAL
+    assert [assistant.id for assistant in result.assistants] == ["assistant_1"]
 
 
 @patch('codemie.core.workflow_models.WorkflowConfig.get_by_id')
@@ -575,6 +596,8 @@ def test_invalid_yaml_logs_error(
     assert f"{expected_log_error_substring}{expected_error_substring}" in mock_logger.error.call_args[0][0]
 
 
+# Pinned off: a local .env may turn runtime checks on, and the mocked rows have no real findings_total
+@patch('codemie.service.workflow_service.runtime_checks_enabled', return_value=False)
 @patch('codemie.core.workflow_models.WorkflowExecution.get_engine')
 @patch('codemie.service.workflow_service.Session')
 @patch('codemie.service.workflow_service.select')
@@ -588,6 +611,7 @@ def test_get_workflow_execution_list_admin_user(
     mock_select,
     mock_session_class,
     mock_get_engine,
+    _runtime_checks_enabled,
     admin_user,
     mock_workflow_executions,
     user,
@@ -1968,3 +1992,32 @@ class TestCreateWorkflowExecutionRegistersRunFiles:
             pytest.raises(ValidationException),
         ):
             WorkflowService.create_workflow_execution(workflow_config, user_model, "x", file_names=[token])
+
+
+def test_create_workflow_execution_stores_config_hash_when_runtime_checks_enabled(
+    workflow_service: WorkflowService,
+    workflow_config: WorkflowConfig,
+    user_model: UserEntity,
+) -> None:
+    expected_hash = hashlib.sha256(workflow_config.yaml_config.encode("utf-8")).hexdigest()
+
+    with patch('codemie.service.workflow_service.runtime_checks_enabled', return_value=True):
+        with patch.object(WorkflowExecution, 'save'):
+            result = workflow_service.create_workflow_execution(workflow_config, user_model, "input")
+
+    assert result.config_hash == expected_hash
+
+    workflow_config.yaml_config = workflow_config.yaml_config + "\n# edited"
+    assert result.config_hash == expected_hash
+
+
+def test_create_workflow_execution_leaves_config_hash_null_when_runtime_checks_disabled(
+    workflow_service: WorkflowService,
+    workflow_config: WorkflowConfig,
+    user_model: UserEntity,
+) -> None:
+    with patch('codemie.service.workflow_service.runtime_checks_enabled', return_value=False):
+        with patch.object(WorkflowExecution, 'save'):
+            result = workflow_service.create_workflow_execution(workflow_config, user_model, "input")
+
+    assert result.config_hash is None

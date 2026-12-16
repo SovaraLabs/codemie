@@ -30,8 +30,10 @@ from codemie.core.constants import (
     BRANCH,
     REPOSITORY,
     PROJECT,
+    SPEND_ATTRIBUTION_PROJECT,
 )
 from codemie.rest_api.security.user import User
+from codemie.service.budget.attribution_resolver import FallbackKind
 from codemie.service.monitoring.base_monitoring_service import BaseMonitoringService, limit_string
 from codemie.service.monitoring.metrics_constants import MetricsAttributes
 
@@ -165,6 +167,7 @@ class LLMProxyMonitoringService(BaseMonitoringService):
             # Add sanitized request context attributes
             sanitized_info = cls._sanitize_request_info(request_info, endpoint)
             attributes.update(sanitized_info)
+            cls._set_reported_project(attributes, request_info, user)
 
             if status_code == 400 and LLM_MODEL in request_info:
                 is_valid = cls._is_valid_model(request_info[LLM_MODEL])
@@ -215,6 +218,7 @@ class LLMProxyMonitoringService(BaseMonitoringService):
             # Add sanitized request context attributes
             sanitized_info = cls._sanitize_request_info(request_info, endpoint)
             attributes.update(sanitized_info)
+            cls._set_reported_project(attributes, request_info, user)
 
             # Add error message if provided
             if error_message:
@@ -354,7 +358,7 @@ class LLMProxyMonitoringService(BaseMonitoringService):
 
     # Keys in request_info that must never appear in logs or metric attributes.
     _SENSITIVE_REQUEST_INFO_KEYS = frozenset(
-        {"budget_provider_api_key", "budget_provider_headers", "budget_provider_base_url"}
+        {"budget_provider_api_key", "budget_provider_headers", "budget_provider_base_url", "cli_requested_project"}
     )
 
     @classmethod
@@ -429,6 +433,23 @@ class LLMProxyMonitoringService(BaseMonitoringService):
         except Exception as e:
             logger.warning(f"Error validating model {model_name}: {e}")
             return False  # Can't validate, assume invalid
+
+    @staticmethod
+    def reported_project(request_info: dict, user: User) -> str | None:
+        """The project metrics name: the one the spend row names, else the personal project when it paid for a
+        fallback, else the request's own."""
+        if project := request_info.get(SPEND_ATTRIBUTION_PROJECT):
+            return project
+        paid_personally = (
+            request_info.get(MetricsAttributes.BUDGET_FALLBACK_FROM)
+            and request_info.get(MetricsAttributes.BUDGET_FALLBACK_KIND) != FallbackKind.DEFAULT_PROJECT
+        )
+        return (user.email or user.username) if paid_personally else request_info.get(PROJECT)
+
+    @classmethod
+    def _set_reported_project(cls, attributes: dict, request_info: dict, user: User) -> None:
+        if project := cls.reported_project(request_info, user):
+            attributes[MetricsAttributes.PROJECT] = project
 
     @staticmethod
     def _is_cli_request(request_info: dict) -> bool:
@@ -523,10 +544,7 @@ class LLMProxyMonitoringService(BaseMonitoringService):
             # explicit llm_model argument (e.g. a LiteLLM-router-routed model) with
             # request_info's pre-request snapshot. The explicit argument must win.
             attributes[MetricsAttributes.LLM_MODEL] = llm_model
-            if request_info.get(MetricsAttributes.BUDGET_FALLBACK_FROM):
-                # The project had no budget for this user: personal/default paid, so analytics
-                # must show the personal identity; the original project stays in budget_fallback_from.
-                attributes[MetricsAttributes.PROJECT] = user.username
+            cls._set_reported_project(attributes, request_info, user)
 
             cls.send_count_metric(
                 name=LLM_PROXY_USAGE,

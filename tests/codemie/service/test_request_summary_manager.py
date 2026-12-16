@@ -399,3 +399,84 @@ def test_request_summary_calculate_all_settled_is_not_pending(sample_request_id,
 
     assert request_summary.tokens_usage.money_spent_pending is False
     assert request_summary.tokens_usage.money_spent_unavailable is False
+
+
+def _savings(original, compacted, strategy="balanced"):
+    from codemie.core.headroom_savings import HeadroomSavings
+
+    return HeadroomSavings(
+        tokens_original=original,
+        tokens_compacted=compacted,
+        tokens_saved=original - compacted,
+        mode="sdk",
+        strategy=strategy,
+    )
+
+
+def test_calculate_without_headroom_events_leaves_headroom_none(sample_request_id):
+    summary = RequestSummary(request_id=sample_request_id)
+    summary.calculate()
+
+    assert summary.tokens_usage.headroom is None
+
+
+def test_calculate_sums_two_headroom_events(sample_request_id):
+    manager = request_summary_manager
+    manager.clear_summary(sample_request_id)
+    manager.add_headroom(sample_request_id, _savings(1000, 400))
+    manager.add_headroom(sample_request_id, _savings(500, 300))
+
+    summary = manager.get_summary(sample_request_id)
+
+    headroom = summary.tokens_usage.headroom
+    assert (headroom.tokens_original, headroom.tokens_compacted, headroom.tokens_saved) == (1500, 700, 800)
+    assert headroom.calls == 2
+    assert headroom.mode == "sdk"
+    assert headroom.strategy == "balanced"
+    manager.clear_summary(sample_request_id)
+
+
+def test_headroom_merge_drops_strategy_when_it_differs():
+    merged = _savings(100, 50, "lossless").merged(_savings(100, 50, "aggressive"))
+
+    assert merged.strategy is None
+    assert merged.tokens_saved == 100
+
+
+def test_calculate_sums_cache_read_and_write_across_runs():
+    summary = RequestSummary(
+        request_id="cache-counts",
+        llm_runs=[
+            LLMRun(
+                run_id="run-1",
+                input_tokens=5141,
+                output_tokens=6,
+                cached_tokens=5131,
+                cache_creation_tokens=8,
+                money_spent=0.001,
+                llm_model="claude-sonnet-5",
+            ),
+            LLMRun(
+                run_id="run-2",
+                input_tokens=400,
+                output_tokens=6,
+                cached_tokens=100,
+                cache_creation_tokens=300,
+                money_spent=0.001,
+                llm_model="claude-sonnet-5",
+            ),
+        ],
+    )
+
+    summary.calculate()
+
+    assert summary.tokens_usage.cached_tokens == 5231
+    assert summary.tokens_usage.cache_creation_tokens == 308
+
+
+def test_tokens_usage_without_cache_creation_field_loads_as_zero():
+    from codemie.core.models import TokensUsage
+
+    stored = TokensUsage.model_validate({"input_tokens": 1, "output_tokens": 1, "money_spent": 0.0})
+
+    assert stored.cache_creation_tokens == 0

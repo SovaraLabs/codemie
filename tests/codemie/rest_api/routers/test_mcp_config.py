@@ -35,7 +35,7 @@ CLONE_PAYLOAD = {
 
 @pytest.fixture
 def admin() -> User:
-    # is_maintainer keeps admin_access_only satisfied regardless of ENV / ENABLE_USER_MANAGEMENT leaked by other tests.
+    # is_maintainer keeps admin_access_only satisfied regardless of ENV leaked by other tests.
     return User(id="admin-1", username="admin", name="Admin", is_maintainer=True)
 
 
@@ -77,7 +77,6 @@ def _clone_response(**overrides) -> MCPConfigResponse:
         "is_public": True,
         "is_system": False,
         "created_by": None,
-        "usage_count": 0,
         "is_active": True,
         "date": None,
         "update_date": None,

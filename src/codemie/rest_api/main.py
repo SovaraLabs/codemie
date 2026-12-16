@@ -18,7 +18,7 @@ import uuid
 import contextlib
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from elasticsearch import ApiError
@@ -39,6 +39,7 @@ from codemie.enterprise.litellm import (
     is_litellm_enabled,
     set_global_litellm_service,
 )
+from codemie.enterprise.litellm.project_member_sync_executor import shutdown_project_member_sync_executor
 from codemie.enterprise.plugin import (
     initialize_plugin_from_config,
     set_global_plugin_service,
@@ -78,6 +79,7 @@ from codemie.rest_api.routers import (
     skill,
     schedulers,
     agent_workspace,
+    idp_sync,
     guardrail,
     index,
     common,
@@ -117,6 +119,7 @@ from codemie.rest_api.routers import gitlab_oauth
 from codemie.rest_api.routers import jira_oauth
 from codemie.rest_api.routers import confluence_oauth
 from codemie.rest_api.routers.provisioning import mount_provisioning_api
+from codemie.service.llm.user_override_cache import request_override_cache
 from codemie.service.oauth_security import (
     assert_oauth_state_signing_secret_configured,
     assert_token_vault_available,
@@ -141,6 +144,13 @@ from codemie.rest_api.routers import user_profile_router
 from codemie.rest_api.routers import user_preferences_router
 from codemie.rest_api.routers import user_profile_settings_router
 from codemie.rest_api.routers import activity_events_router
+from codemie.rest_api.routers import project_activity_events_router
+from codemie.rest_api.routers import codeminions_admin_projects as codeminions_admin_projects_router
+from codemie.rest_api.routers import codeminions_projects as codeminions_projects_router
+from codemie.rest_api.routers import codeminions_public_hosts as codeminions_public_hosts_router
+from codemie.rest_api.routers import codeminions_admin_sessions as codeminions_admin_sessions_router
+from codemie.rest_api.routers import codeminions_snapshots as codeminions_snapshots_router
+from codemie.rest_api.routers.internal import integrations as internal_integrations_router
 from codemie.rest_api.utils.state_import import StateImportService
 from codemie.rest_api.utils.default_applications import create_default_applications
 from codemie.triggers.node_controller import NodeController
@@ -152,9 +162,13 @@ from codemie.clients.postgres import alembic_upgrade_enterprise_postgres, alembi
 from codemie.service.analytics.cli_analytics_jobs import start_cli_analytics_runtime, stop_cli_analytics_runtime
 from codemie.service.budget.startup_reconciliation_service import budget_startup_reconciliation_service
 from codemie.service.customer_config_service import override_cache, refresh_overrides
+from codemie.service.integration_audit.retention import (
+    setup_retention_scheduler as setup_integration_gateway_audit_retention_scheduler,
+)
 
 # Rate limiting imports (EPMCDME-10160)
 from slowapi.middleware import SlowAPIMiddleware
+from codemie.rest_api.middleware.disconnect import install_disconnect_hooks
 from codemie.rest_api.middleware.security_headers import HSTS_HEADER_VALUE, SecurityHeadersMiddleware
 from slowapi.errors import RateLimitExceeded
 from codemie.rest_api.rate_limit import limiter
@@ -165,6 +179,21 @@ from codemie.rest_api.litellm_models_recovery import (
     initialize_litellm_models as _initialize_litellm_models,
     schedule_litellm_models_recovery as _schedule_litellm_models_recovery,
 )
+from codemie.service.codeminions_chat.registration import register as register_codeminions_chat
+from codemie.service.conversation.assistant_decisions import register as register_assistant_decisions
+from codemie.service.conversation.assistant_turns import ASSISTANT_SOURCE, register as register_assistant_turns
+from codemie.service.conversation import turn_owner
+
+# The assistant decision source is always on, outside the CodeMinions wiring (spec Part 3, AR-11).
+register_assistant_decisions()
+# The assistant chat is the default turn sender and an always-on live source of the conversation stream (AR-3).
+register_assistant_turns()
+# The owner pod aborts its turns flagged to stop or taken over: re-checked after every listener connect (AC5, AC6).
+turn_owner.register(ASSISTANT_SOURCE)
+
+# The bridge plugs the CodeMinion assistant kind into the registry whatever the feature flag says: stored CodeMinion
+# rows must keep their refusals and checks even while the feature is off.
+register_codeminions_chat()
 
 
 def _setup_litellm_cache_cleanup_scheduler():
@@ -497,6 +526,13 @@ def _schedule_customer_config_refresh(tasks: list[asyncio.Task]) -> None:
     tasks.append(asyncio.create_task(_loop(), name="customer_config_refresh"))
 
 
+def _start_sharepoint_fetch_sweep() -> asyncio.Task:
+    """Enforce the SharePoint fetch time limit for the life of the app, trigger engine or not (EPMCDME-13219)."""
+    from codemie.service.index.sharepoint_fetch_sweep import run_sharepoint_fetch_sweep
+
+    return asyncio.create_task(run_sharepoint_fetch_sweep(), name="sharepoint_fetch_sweep")
+
+
 def _schedule_event_loop_lag_monitor(tasks: list[asyncio.Task]) -> None:
     """Sample event-loop lag for the life of the app unless the interval is 0 (EPMCDME-15537).
 
@@ -820,47 +856,31 @@ def _setup_activity_events_retention_scheduler(app: FastAPI):
 
     from datetime import datetime, timedelta, timezone
 
-    from apscheduler.schedulers.asyncio import AsyncIOScheduler
-    from apscheduler.triggers.cron import CronTrigger
     from sqlmodel import Session
 
     from codemie.clients.postgres import PostgresClient
     from codemie.service.activity.activity_repository import activity_event_repository
-    from codemie.utils.leader_lock import async_leader_lock
+    from codemie.utils.daily_purge import schedule_daily_purge
 
-    _lock_id = 987654326
+    def _purge() -> str:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=config.ACTIVITY_EVENTS_RETENTION_DAYS)
+        with Session(PostgresClient.get_engine()) as session:
+            deleted = activity_event_repository.delete_older_than(cutoff, session)
+            session.commit()
+        return (
+            f"[activity_events] retention purge: deleted {deleted} event(s) older than {cutoff.date()} "
+            f"(retention={config.ACTIVITY_EVENTS_RETENTION_DAYS} days)"
+        )
 
-    async def _purge():
-        async with async_leader_lock(_lock_id) as acquired:
-            if not acquired:
-                logger.info("[activity_events] retention purge: not the leader, skipping")
-                return
-
-            def _do_purge():
-                cutoff = datetime.now(timezone.utc) - timedelta(days=config.ACTIVITY_EVENTS_RETENTION_DAYS)
-                with Session(PostgresClient.get_engine()) as session:
-                    deleted = activity_event_repository.delete_older_than(cutoff, session)
-                    session.commit()
-                return deleted, cutoff.date()
-
-            try:
-                deleted, cutoff_date = await asyncio.to_thread(_do_purge)
-                logger.info(
-                    f"[activity_events] retention purge: deleted {deleted} event(s) older than {cutoff_date} "
-                    f"(retention={config.ACTIVITY_EVENTS_RETENTION_DAYS} days)"
-                )
-            except Exception as exc:
-                logger.error(f"[activity_events] retention purge failed: {exc}", exc_info=True)
-
-    retention_scheduler = AsyncIOScheduler()
-    retention_scheduler.add_job(
-        _purge,
-        CronTrigger.from_crontab("0 2 * * *", timezone="UTC"),
-        id="activity_events_retention_purge",
-        replace_existing=True,
+    schedule_daily_purge(
+        app,
+        state_attr="activity_events_retention_scheduler",
+        job_id="activity_events_retention_purge",
+        lock_id=987654326,
+        log_tag="[activity_events]",
+        purge=_purge,
+        failure_exc_info=True,
     )
-    retention_scheduler.start()
-    app.state.activity_events_retention_scheduler = retention_scheduler
     logger.info(
         f"Activity events retention scheduler started "
         f"(retention={config.ACTIVITY_EVENTS_RETENTION_DAYS} days, runs daily at 02:00 UTC)"
@@ -964,57 +984,41 @@ def _setup_marketplace_audit_retention_scheduler(app: FastAPI):
 
     from datetime import datetime, timedelta, timezone
 
-    from apscheduler.schedulers.asyncio import AsyncIOScheduler
-    from apscheduler.triggers.cron import CronTrigger
+    from codemie.utils.daily_purge import schedule_daily_purge
 
-    # Dedicated to this purge: see MR !4070 review comment #15 — reusing
-    # 987654327 (metrics rotation, inactive-cost-center budget stop) silently
-    # starved those jobs whenever this one held the advisory lock.
-    _lock_id = 987654330
+    def _purge() -> str:
+        import sqlmodel
 
-    async def _purge():
-        from codemie.utils import leader_lock as leader_lock_module
+        from codemie.clients.postgres import PostgresClient
+        from codemie.service.marketplace_management import audit_retention
 
-        async with leader_lock_module.async_leader_lock(_lock_id) as acquired:
-            if not acquired:
-                logger.info("[marketplace_audit] retention purge: not the leader, skipping")
-                return
-
-            def _do_purge():
-                import sqlmodel
-
-                from codemie.clients.postgres import PostgresClient
-                from codemie.service.marketplace_management import audit_retention
-
-                cutoff = datetime.now(timezone.utc) - timedelta(days=config.MARKETPLACE_AUDIT_RETENTION_DAYS)
-                removed = 0
-                with sqlmodel.Session(PostgresClient.get_engine()) as session:
-                    for entity_kind in ("ASSISTANT", "WORKFLOW"):
-                        removed += audit_retention.marketplace_audit_retention_repository.delete_older_than(
-                            entity_kind=entity_kind, cutoff=cutoff, session=session
-                        )
-                    session.commit()
-                return removed, cutoff.date()
-
-            try:
-                removed, cutoff_date = await asyncio.to_thread(_do_purge)
-                logger.info(
-                    f"[marketplace_audit] retention purge: deleted {removed} audit run(s) "
-                    f"older than {cutoff_date} "
-                    f"(retention={config.MARKETPLACE_AUDIT_RETENTION_DAYS} days)"
+        cutoff = datetime.now(timezone.utc) - timedelta(days=config.MARKETPLACE_AUDIT_RETENTION_DAYS)
+        removed = 0
+        with sqlmodel.Session(PostgresClient.get_engine()) as session:
+            for entity_kind in ("ASSISTANT", "WORKFLOW"):
+                removed += audit_retention.marketplace_audit_retention_repository.delete_older_than(
+                    entity_kind=entity_kind, cutoff=cutoff, session=session
                 )
-            except Exception as exc:
-                logger.error(f"[marketplace_audit] retention purge failed: {exc}", exc_info=True)
+            session.commit()
+        return (
+            f"[marketplace_audit] retention purge: deleted {removed} audit run(s) "
+            f"older than {cutoff.date()} "
+            f"(retention={config.MARKETPLACE_AUDIT_RETENTION_DAYS} days)"
+        )
 
-    retention_scheduler = AsyncIOScheduler()
-    retention_scheduler.add_job(
-        _purge,
-        CronTrigger.from_crontab("30 2 * * *", timezone="UTC"),
-        id="marketplace_audit_retention_purge",
-        replace_existing=True,
+    schedule_daily_purge(
+        app,
+        state_attr="marketplace_audit_retention_scheduler",
+        job_id="marketplace_audit_retention_purge",
+        # Dedicated to this purge: see MR !4070 review comment #15 — reusing
+        # 987654327 (metrics rotation, inactive-cost-center budget stop) silently
+        # starved those jobs whenever this one held the advisory lock.
+        lock_id=987654330,
+        log_tag="[marketplace_audit]",
+        purge=_purge,
+        cron="30 2 * * *",
+        failure_exc_info=True,
     )
-    retention_scheduler.start()
-    app.state.marketplace_audit_retention_scheduler = retention_scheduler
     logger.info(
         f"Marketplace audit retention scheduler started "
         f"(retention={config.MARKETPLACE_AUDIT_RETENTION_DAYS} days, runs daily at 02:30 UTC)"
@@ -1119,7 +1123,7 @@ def _setup_metrics_rotation_scheduler(app: FastAPI):
 
 def _initialize_jwt_keys():
     """Auto-generate RSA keys for local auth if not present (EPMCDME-10160)"""
-    if config.IDP_PROVIDER == "local" and config.ENABLE_USER_MANAGEMENT:
+    if config.IDP_PROVIDER == "local":
         try:
             from codemie.service.jwt_service import jwt_service
 
@@ -1132,12 +1136,7 @@ def _initialize_jwt_keys():
 
 def _bootstrap_superadmin():
     """Bootstrap SuperAdmin user if configured and none exists (EPMCDME-10160)"""
-    if not (
-        config.ENABLE_USER_MANAGEMENT
-        and config.SUPERADMIN_EMAIL
-        and config.SUPERADMIN_PASSWORD
-        and config.IDP_PROVIDER == "local"
-    ):
+    if not (config.SUPERADMIN_EMAIL and config.SUPERADMIN_PASSWORD and config.IDP_PROVIDER == "local"):
         return
 
     try:
@@ -1154,7 +1153,7 @@ def _bootstrap_superadmin():
 
 async def _run_keycloak_migration() -> None:
     """Bulk-migrate Keycloak users to DB at startup (cluster-safe, idempotent)."""
-    if not (config.KEYCLOAK_MIGRATION_ENABLED and config.IDP_PROVIDER == "keycloak" and config.ENABLE_USER_MANAGEMENT):
+    if not (config.KEYCLOAK_MIGRATION_ENABLED and config.IDP_PROVIDER == "keycloak"):
         return
     try:
         from codemie.enterprise.migration.coordinator import run_keycloak_migration
@@ -1172,7 +1171,15 @@ def _stop_scheduler(app: FastAPI, attr_name: str, display_name: str, method: str
         logger.info(f"{display_name} shutdown complete")
 
 
-async def _shutdown_services(app: FastAPI, tasks: list):
+async def _shutdown_project_member_sync_executor() -> None:
+    try:
+        await shutdown_project_member_sync_executor()
+        logger.info("Project member sync executors (batch and single-member) shutdown complete")
+    except Exception as e:
+        logger.error(f"Error shutting down project member sync executors: {e}", exc_info=True)
+
+
+async def _shutdown_services(app: FastAPI, tasks: list):  # noqa: PLR0915  # one ordered shutdown sequence
     """Shutdown all services and background tasks."""
     from codemie.service.llm_proxy.provider_registry import get_active_llm_proxy_provider
 
@@ -1184,6 +1191,8 @@ async def _shutdown_services(app: FastAPI, tasks: list):
     if observability_provider is not None:
         observability_provider.shutdown()
         logger.info("Observability provider shutdown complete")
+
+    await _shutdown_project_member_sync_executor()
 
     get_active_llm_proxy_provider().close()
 
@@ -1202,6 +1211,12 @@ async def _shutdown_services(app: FastAPI, tasks: list):
     _stop_scheduler(app, 'stale_datasource_scheduler', 'Stale datasource scheduler')
     _stop_scheduler(
         app, 'activity_events_retention_scheduler', 'Activity events retention scheduler', method='shutdown'
+    )
+    _stop_scheduler(
+        app,
+        'integration_gateway_audit_retention_scheduler',
+        'Integration gateway audit retention scheduler',
+        method='shutdown',
     )
     _stop_scheduler(
         app, 'marketplace_audit_retention_scheduler', 'Marketplace audit retention scheduler', method='shutdown'
@@ -1246,6 +1261,16 @@ async def _shutdown_services(app: FastAPI, tasks: list):
         otel_provider.shutdown()
 
 
+def _validate_email_brand() -> None:
+    from codemie.service.email_brand import BrandConfigError, get_email_brand, validate_templates
+
+    try:
+        validate_templates(get_email_brand())
+    except BrandConfigError as e:
+        logger.error(f"Invalid brand configuration, aborting startup: {e}")
+        raise
+
+
 def _instrument_sqlalchemy_engines() -> None:
     # Instrument SQLAlchemy engines explicitly after they are created.
     # PostgresClient uses from-imports (sqlmodel.create_engine /
@@ -1283,7 +1308,7 @@ def _instrument_sqlalchemy_engines() -> None:
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
+async def lifespan(app: FastAPI):  # noqa: PLR0915 - startup sequence; already above the limit before the brand check
     logger.info(f"Starting CodeMie application. Config={config.to_safe_dict()}")
 
     if config.STANDALONE and not retrieval_available(config):
@@ -1301,6 +1326,9 @@ async def lifespan(app: FastAPI):
     from codemie.core.event_loop import set_main_event_loop
 
     set_main_event_loop(asyncio.get_running_loop())
+
+    # Validate the email brand first: an invalid brand file must stop startup (fail fast).
+    _validate_email_brand()
 
     # Initialize database and default data
     _initialize_database_and_defaults()
@@ -1357,7 +1385,7 @@ async def lifespan(app: FastAPI):
     _initialize_deployment_version()
 
     # Start background tasks
-    tasks = []
+    tasks = [_start_sharepoint_fetch_sweep()]
     _schedule_customer_config_refresh(tasks)
     _schedule_litellm_models_recovery(app, tasks)
     if config.TRIGGER_ENGINE_ENABLED:
@@ -1382,6 +1410,7 @@ async def lifespan(app: FastAPI):
     _setup_leaderboard_scheduler(app)
     _setup_stale_datasource_scheduler(app)
     _setup_activity_events_retention_scheduler(app)
+    setup_integration_gateway_audit_retention_scheduler(app)
     _setup_marketplace_audit_retention_scheduler(app)
     _setup_marketplace_moderation_purge_scheduler(app)
     _setup_marketplace_audit_reaper_scheduler(app)
@@ -1393,7 +1422,7 @@ async def lifespan(app: FastAPI):
     # CLI Analytics storage: PostgreSQL prepares its schema and runs rollup/partition jobs.
     app.state.cli_analytics_jobs = await start_cli_analytics_runtime()
 
-    await _start_hosted_applications(app)
+    await _start_sandbox_runtimes(app)
 
     # Last, so the blocking startup work above is not reported as event-loop lag (EPMCDME-15537).
     _schedule_event_loop_lag_monitor(tasks)
@@ -1401,7 +1430,7 @@ async def lifespan(app: FastAPI):
     yield
 
     # Cleanup on shutdown
-    await _stop_hosted_applications(app)
+    await _stop_sandbox_runtimes(app)
     await _shutdown_services(app, tasks)
 
 
@@ -1430,6 +1459,200 @@ async def _start_hosted_applications(app: FastAPI) -> None:
                 logger.warning(f"Hosted applications cleanup after a failed start: {type(close_error).__name__}")
         return
     app.state.hosted_applications = hosted
+
+
+async def _start_sandbox_runtimes(app: FastAPI) -> None:
+    """The feed wake, hosted applications, then CodeMinions, then the integration gateway listener; none blocks platform
+    startup."""
+    await _start_feed_wake()
+    await _start_hosted_applications(app)
+    await _start_codeminions(app)
+    await _start_integration_gateway_listener(app)
+
+
+async def _stop_sandbox_runtimes(app: FastAPI) -> None:
+    """Reverse of ``_start_sandbox_runtimes``: the gateway listener, then CodeMinions, then hosted applications, then
+    the feed wake."""
+    await _stop_integration_gateway_listener(app)
+    await _stop_codeminions(app)
+    await _stop_hosted_applications(app)
+    await _stop_feed_wake()
+
+
+async def _start_feed_wake() -> None:
+    """The conversation feed's wake, always on: the hub the commit hook wakes and, on PostgreSQL, the cross-process
+    listener. A failure is logged by type name only and leaves the feed not live (503 on /events until the listener
+    connects)."""
+    from codemie.service.live_wake import runtime as feed_wake_runtime
+
+    try:
+        await feed_wake_runtime.start(listen=feed_wake_runtime.listens_on_postgres())
+    except Exception as exc:
+        logger.warning(f"Feed wake failed to start; the feed stays not live: {type(exc).__name__}")
+    # The owner's turn-stop waiter runs on the installed hub (nothing starts without one) until the feed wake stops.
+    turn_owner.start(ASSISTANT_SOURCE)
+
+
+async def _stop_feed_wake() -> None:
+    from codemie.service.live_wake import runtime as feed_wake_runtime
+
+    try:
+        await feed_wake_runtime.stop()
+    except Exception as exc:
+        logger.warning(f"Feed wake stop failed: {type(exc).__name__}")
+
+
+async def _start_integration_gateway_listener(app: FastAPI) -> None:
+    """The internal mTLS listener; any failure is logged and leaves it stopped."""
+    app.state.integration_gateway_listener = None
+    try:
+        from codemie.rest_api import integration_gateway_listener
+
+        app.state.integration_gateway_listener = await integration_gateway_listener.start_gateway_listener(config)
+    except Exception as exc:
+        logger.error(f"Integration gateway listener failed to start: {type(exc).__name__}")
+
+
+async def _stop_integration_gateway_listener(app: FastAPI) -> None:
+    listener = getattr(app.state, "integration_gateway_listener", None)
+    app.state.integration_gateway_listener = None
+    if listener is None:
+        return
+    try:
+        await listener.stop()
+    except Exception as exc:
+        logger.warning(f"Integration gateway listener stop failed: {type(exc).__name__}")
+
+
+async def _stop_codeminions(app: FastAPI) -> None:
+    """The owner supervisor first (its poll tasks use the channel and the port), then the reconcile task, then the
+    background steps, then the shared channel, then the runtime. One deadline, CODEMINIONS_SHUTDOWN_DRAIN_S from the
+    start, covers it all: the senders' decision notice tasks and the core's tracked steps (the chat Stop ones too) are
+    awaited before the channel and the runtime close (they use both), the senders' leftovers are cancelled, and the
+    channel drain gets what is left of the budget (its own leftovers cancelled, then its transport closed)."""
+    from codemie.service.codeminions import wiring
+    from codemie.service.codeminions_chat import wiring as chat_wiring
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + config.CODEMINIONS_SHUTDOWN_DRAIN_S
+    owner = getattr(app.state, "codeminions_owner", None)
+    app.state.codeminions_owner = None
+    if owner is not None:
+        try:
+            await owner.stop()
+        except Exception as exc:
+            logger.warning(f"CodeMinions owner stop failed: {type(exc).__name__}")
+    task = getattr(app.state, "codeminions_reconcile", None)
+    app.state.codeminions_reconcile = None
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    try:
+        await chat_wiring.stop_pairs()
+    except Exception as exc:
+        logger.warning(f"CodeMinions history pair schedule stop failed: {type(exc).__name__}")
+    await _drain_codeminions_steps(deadline)
+    try:
+        await wiring.close_wiring(max(0.0, deadline - loop.time()))
+    except Exception as exc:
+        logger.warning(f"CodeMinions channel close failed: {type(exc).__name__}")
+    runtime = getattr(app.state, "codeminions", None)
+    if runtime is None:
+        return
+    try:
+        await runtime.close()
+    except Exception as exc:
+        logger.warning(f"CodeMinions runtime close failed: {type(exc).__name__}")
+
+
+async def _drain_codeminions_steps(deadline: float) -> None:
+    """Await, until ``deadline`` (loop time), the tasks each turn sender holds (``drain``: the decision notice steps)
+    together with the core's tracked steps (``SnapshotEngine.drain``: the chat Stop steps among them), then cancel the
+    senders' leftovers. The core's leftovers are ``close_wiring``'s to cancel. A failure is logged by type name."""
+    from codemie.service.codeminions import wiring
+    from codemie.service.conversation import turn_senders
+
+    remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+    senders = [sender for sender in turn_senders.all_senders() if callable(getattr(sender, "drain", None))]
+    drains = [sender.drain(remaining) for sender in senders]
+    core = wiring.current()
+    if core is not None:
+        drains.append(core.snapshots.drain(remaining))
+    results = await asyncio.gather(*drains, return_exceptions=True)
+    for result in results:
+        if isinstance(result, Exception):
+            logger.warning(f"CodeMinions shutdown drain failed: {type(result).__name__}")
+    pending = sum(result for result in results[: len(senders)] if isinstance(result, int))
+    if pending:
+        logger.warning(f"CodeMinions shutdown drain: {pending} sender tasks still pending, cancelling")
+    for sender in senders:
+        try:
+            await sender.cancel_pending()
+        except Exception as exc:
+            logger.warning(f"CodeMinions shutdown cancel of sender tasks failed: {type(exc).__name__}")
+
+
+async def _start_codeminions(app: FastAPI) -> None:
+    """CodeMinions never blocks platform startup; an unavailable provider is logged by setting name only."""
+    from codemie.service.codeminions import feature, wiring
+    from codemie.service.codeminions.runtime import CodeMinionsRuntime
+
+    app.state.codeminions = None
+    app.state.codeminions_reconcile = None
+    app.state.codeminions_owner = None
+    configured = False
+    try:
+        runtime = CodeMinionsRuntime(config)
+        app.state.codeminions = runtime
+        configured = runtime.configured
+        verdict = runtime.availability_nowait()
+        if configured:
+            verdict = await runtime.availability()
+        if not verdict.available:
+            logger.warning(f"CodeMinions unavailable: {verdict.reason}")
+        app.state.codeminions_reconcile = asyncio.create_task(wiring.reconcile_forever(runtime))
+    except Exception as exc:
+        logger.error(f"CodeMinions failed to start and stays unavailable: {type(exc).__name__}")
+        return
+    if not configured:
+        return
+    if not feature.codeminions_enabled():
+        logger.info("CodeMinions feature is off; the owner is not started and nothing is claimed, renewed or polled")
+        return
+    await _start_codeminions_pairs(runtime)
+    await _start_codeminions_owner(app, runtime)
+
+
+if TYPE_CHECKING:
+    from codemie.service.codeminions.runtime import CodeMinionsRuntime
+
+
+async def _start_codeminions_pairs(runtime: "CodeMinionsRuntime") -> None:
+    """Hand the commits that stored events to the history pair writer (the feed wake's commit hook calls it); a
+    failure is logged by type name only and leaves the pairs to the reconcile repair."""
+    from codemie.service.codeminions_chat import wiring as chat_wiring
+
+    try:
+        await chat_wiring.chat_wiring_for(runtime).start_pairs()
+    except Exception as exc:
+        logger.warning(f"CodeMinions history pair schedule failed to start: {type(exc).__name__}")
+
+
+async def _start_codeminions_owner(app: FastAPI, runtime: "CodeMinionsRuntime") -> None:
+    """The owner supervisor beside the reconcile task, on the process's shared channel; a failure leaves the
+    sessions unpolled (logged) and never blocks startup."""
+    from codemie.service.codeminions import wiring
+    from codemie.service.codeminions.channel import tokens
+
+    try:
+        tokens.warn_if_weak()
+        owner = wiring.wiring_for(runtime).owner()
+        await owner.start()
+    except Exception as exc:
+        logger.error(f"CodeMinions owner failed to start; sessions are not polled: {type(exc).__name__}")
+        return
+    app.state.codeminions_owner = owner
 
 
 def custom_openapi():
@@ -1549,6 +1772,7 @@ app.include_router(skill.router)
 app.include_router(schedulers.router)
 app.include_router(background_tasks.router)
 app.include_router(user.router)
+app.include_router(idp_sync.router)
 app.include_router(user_settings.router)
 app.include_router(project_settings.router)
 app.include_router(settings.router)
@@ -1591,16 +1815,22 @@ app.include_router(jira_oauth.router)
 app.include_router(confluence_oauth.router)
 app.include_router(user_preferences_router.router)
 app.include_router(user_profile_settings_router.router)
+app.include_router(codeminions_admin_sessions_router.router)
+app.include_router(codeminions_snapshots_router.router)
+app.include_router(codeminions_projects_router.router)
+app.include_router(codeminions_public_hosts_router.router)
+app.include_router(codeminions_admin_projects_router.router)
 
 # User management routers (EPMCDME-10160)
-if config.ENABLE_USER_MANAGEMENT:
-    app.include_router(user_management_router.router)
-    app.include_router(user_profile_router.router)
-    if config.IDP_PROVIDER == "local":
-        app.include_router(local_auth_router.router)
-    app.include_router(activity_events_router.router)
+app.include_router(user_management_router.router)
+app.include_router(user_profile_router.router)
+if config.IDP_PROVIDER == "local":
+    app.include_router(local_auth_router.router)
+app.include_router(activity_events_router.router)
+app.include_router(project_activity_events_router.router)
 
 mount_provisioning_api(app)
+app.include_router(internal_integrations_router.router)
 
 app.include_router(get_mcp_auth_router())
 app.include_router(get_cimd_router())
@@ -1608,26 +1838,15 @@ app.include_router(get_cimd_router())
 
 @app.middleware("http")
 async def add_disconnect_handler(request: Request, call_next):
-    async def wait_for_disconnect():
-        while True:
-            if await request.is_disconnected():
-                break
-            message = await request.receive()
-            if message["type"] == "http.disconnect":
-                break
-        if request.state.disconnect_handler:
-            request.state.disconnect_handler()
-
-    def on_disconnect(handler):
-        request.state.disconnect_handler = handler
-        if request._is_disconnected:
-            handler()
-
-    request.state.disconnect_handler = None
-    request.state.wait_for_disconnect = wait_for_disconnect
-    request.state.on_disconnect = on_disconnect
-
+    install_disconnect_hooks(request)
     return await call_next(request)
+
+
+@app.middleware("http")
+async def remember_user_model_overrides_per_request(request: Request, call_next):
+    """Let a request read a user's model override once, however many times the model is resolved."""
+    with request_override_cache():
+        return await call_next(request)
 
 
 @app.middleware("http")
@@ -1669,6 +1888,10 @@ async def handle_exceptions(request: Request, call_next):
     try:
         return await call_next(request)
     except Exception as e:
+        # configure_logging runs in an inner task, so its context vars don't reach this handler.
+        # Re-bind the request id so the traceback log carries the id returned to the client.
+        if request_id := getattr(request.state, "uuid", None):
+            set_logging_info(uuid=request_id, user_id="", conversation_id="-")
         logger.error(e, exc_info=True)
 
         if config.is_local:
@@ -1840,6 +2063,9 @@ def _json_safe(value: Any) -> Any:
 
 
 def _sanitize_error(error: dict) -> dict:
+    if "codeminion" in error.get("loc", ()):
+        # A CodeMinion repository URL may carry credentials: the 422 names the field, never echoes the value.
+        error = {key: value for key, value in error.items() if key != "input"}
     ctx = error.get("ctx")
     if ctx and isinstance(ctx, dict):
         sanitized_ctx = {
@@ -1919,7 +2145,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["Content-Disposition", "ETag", "Retry-After"],
+    expose_headers=["Content-Disposition", "ETag", "Retry-After", "X-Workspace-Skipped-Count"],
 )
 app.add_middleware(SecurityHeadersMiddleware)
 

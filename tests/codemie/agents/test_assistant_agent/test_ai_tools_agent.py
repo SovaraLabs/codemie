@@ -20,7 +20,7 @@ from langchain_core.tools import BaseTool
 from pydantic import BaseModel
 
 from codemie.rest_api.security.workflow_context import set_current_workflow_id
-from codemie.agents.assistant_agent import AIToolsAgent, TaskResult
+from codemie.agents.assistant_agent import AIToolsAgent, TaskResult, get_react_json_prompt_template
 from codemie.agents.callbacks.agent_streaming_callback import AgentStreamingCallback
 from codemie.agents.callbacks.monitoring_callback import MonitoringCallback
 from codemie.core.constants import ASSISTANT_ID, ChatRole
@@ -115,6 +115,41 @@ def structured_agent(
     )
 
 
+def test_react_prompt_keeps_unescaped_json_in_system_prompt_literal() -> None:
+    system_prompt = 'Return {"file_path": "x", "comment": "y"}'
+    prompt = get_react_json_prompt_template(system_prompt)
+
+    messages = prompt.format_messages(
+        input="hello",
+        tools="TOOL_DESCRIPTION_MARKER",
+        tool_names="tool_a",
+        agent_scratchpad=[],
+    )
+
+    system_content = messages[0].content
+    assert 'Return {"file_path": "x", "comment": "y"}' in system_content
+    assert "TOOL_DESCRIPTION_MARKER" in system_content
+
+
+def test_react_prompt_substitutes_tools_and_tool_names_placeholders() -> None:
+    prompt = get_react_json_prompt_template("Be helpful.")
+
+    messages = prompt.format_messages(
+        input="hello",
+        tools="TOOL_DESCRIPTION_MARKER",
+        tool_names="tool_a, tool_b",
+        agent_scratchpad=[],
+    )
+
+    system_content = messages[0].content
+    assert "{tools}" not in system_content
+    assert "{tool_names}" not in system_content
+    assert "TOOL_DESCRIPTION_MARKER" in system_content
+    assert "The only values that should be in the \"action\" field are: tool_a, tool_b" in system_content
+    # The framework's literal JSON examples (escaped as {{ }} in the template) render as single braces.
+    assert '"action": "Final Answer"' in system_content
+
+
 def test_init_agent(
     agent,
     mock_thread_generator: MagicMock,
@@ -189,6 +224,63 @@ def test_configure_tools_stamps_the_trusted_ids_over_request_metadata(
 
     assert mock_tools[0].metadata["assistant_id"] == "assistant-1"
     assert mock_tools[0].metadata["workflow_id"] == "wf-1"
+
+
+@pytest.mark.parametrize(
+    ("assistant_limit", "expected_limit", "expected_source"),
+    [(10, 10, "assistant tools_tokens_size_limit"), (None, 30000, "tool default")],
+)
+def test_configure_tools_labels_the_limit_source(
+    agent: AIToolsAgent, assistant_limit: typing.Optional[int], expected_limit: int, expected_source: str
+) -> None:
+    from codemie_tools.base.codemie_tool import CodeMieTool
+
+    class LimitedTool(CodeMieTool):
+        name: str = "limited_tool"
+        description: str = "tool"
+        tokens_size_limit: int = 30000
+
+        def execute(self, *args: typing.Any, **kwargs: typing.Any) -> str:
+            return "ok"
+
+    tool = LimitedTool()
+    agent.assistant = MagicMock(id="assistant-1", project="proj", tools_tokens_size_limit=assistant_limit)
+    agent.tools = [tool]
+
+    with (
+        patch("codemie.agents.assistant_agent.create_tool_calling_agent", return_value=MagicMock()),
+        patch.object(AIToolsAgent, "get_prompt_template"),
+    ):
+        agent._configure_tools([])
+
+    assert tool.tokens_size_limit == expected_limit
+    assert tool.tokens_size_limit_source == expected_source
+
+
+def test_configure_tools_keeps_workflow_limit_over_assistant_limit(agent: AIToolsAgent) -> None:
+    from codemie_tools.base.codemie_tool import CodeMieTool
+
+    class LimitedTool(CodeMieTool):
+        name: str = "limited_tool"
+        description: str = "tool"
+
+        def execute(self, *args: typing.Any, **kwargs: typing.Any) -> str:
+            return "ok"
+
+    tool = LimitedTool()
+    tool.tokens_size_limit = 100000
+    tool.tokens_size_limit_source = "workflow limit_tool_output_tokens"
+    agent.assistant = MagicMock(id="assistant-1", project="proj", tools_tokens_size_limit=10)
+    agent.tools = [tool]
+
+    with (
+        patch("codemie.agents.assistant_agent.create_tool_calling_agent", return_value=MagicMock()),
+        patch.object(AIToolsAgent, "get_prompt_template"),
+    ):
+        agent._configure_tools([])
+
+    assert tool.tokens_size_limit == 100000
+    assert tool.tokens_size_limit_source == "workflow limit_tool_output_tokens"
 
 
 def test_configure_callbacks_with_stream_steps(

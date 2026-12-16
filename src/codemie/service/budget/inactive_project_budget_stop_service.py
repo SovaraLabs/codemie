@@ -55,6 +55,10 @@ class InactiveProjectBudgetStopService:
                         event_type=BudgetManagementEvent.PROJECT_BUDGET_STOPPED,
                         entity_type=ActivityEntityType.BUDGET,
                         entity_id=budget.budget_id,
+                        entity_label=budget.name,
+                        project_name=project_name,
+                        actor_email=None,
+                        actor_display_name=None,
                     ),
                     session,
                 )
@@ -96,19 +100,13 @@ class InactiveProjectBudgetStopService:
         admin_emails = result.scalars().all()
 
         for email_addr in admin_emails:
-            subject = f"Project budget stopped: {project_name}"
-            html_body = (
-                f"<p>The budget for project <strong>{project_name}</strong> has been stopped "
-                f"because the project is marked as inactive.</p>"
-                f"<p>All resource spend will now be redirected to personal budgets until "
-                f"the project is reactivated.</p>"
-            )
             try:
-                await email_service.send_email(email_addr, subject, html_body)
+                await email_service.send_budget_stopped_email(email_addr, project_name, cause="project")
             except Exception:
                 logger.warning(
                     f"component=inactive_project_budget_stop event=admin_notify_failed "
-                    f"project={project_name!r} email={email_addr!r}"
+                    f"project={project_name!r} email={email_addr!r}",
+                    exc_info=True,
                 )
 
 

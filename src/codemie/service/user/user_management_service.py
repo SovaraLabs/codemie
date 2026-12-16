@@ -37,7 +37,11 @@ from codemie.enterprise.mcp_auth.dependencies import enqueue_mcp_auth_cleanup
 from codemie.repository.user_repository import user_repository
 from codemie.rest_api.security.permissions import is_admin_or_maintainer
 from codemie.rest_api.security.user import User, resolve_membership_default
-from codemie.rest_api.security.user_type_validator import VALID_USER_TYPES
+from codemie.rest_api.security.user_type_validator import (
+    SERVICE_ACCOUNT_USER_TYPE,
+    VALID_USER_TYPES,
+    _describe_valid_user_types,
+)
 from codemie.service.user.active_user import require_active_user
 from codemie.service.user.authentication_service import invalidate_user_from_cache
 from codemie.rest_api.models.user_management import (
@@ -205,6 +209,7 @@ class UserManagementService:
         is_admin: bool = False,
         is_maintainer: bool = False,
         is_auditor: bool = False,
+        actor: Optional[User] = None,
     ) -> UserDB:
         """Create a local user (admin only)
 
@@ -216,6 +221,7 @@ class UserManagementService:
             name: Display name
             is_admin: Grant admin status
             is_auditor: Grant auditor status
+            actor: Admin creating the user; snapshotted on the event. None for system-initiated creation (bootstrap)
 
         Returns:
             Created UserDB
@@ -261,6 +267,11 @@ class UserManagementService:
                 event_type=UserManagementEvent.USER_CREATED,
                 entity_type=ActivityEntityType.USER,
                 entity_id=user.id,
+                entity_label=user.name or user.email,
+                project_name=None,
+                actor_id=actor.id if actor else None,
+                actor_email=actor.email if actor else None,
+                actor_display_name=(actor.name or None) if actor else None,
             ),
             session,
         )
@@ -356,13 +367,13 @@ class UserManagementService:
         )
 
     @staticmethod
-    def update_user(session: Session, user_id: str, actor_user_id: str, **fields) -> Optional[UserDB]:
+    def update_user(session: Session, user_id: str, actor_user: User, **fields) -> Optional[UserDB]:
         """Update user fields (admin action)
 
         Args:
             session: Database session
             user_id: Target user UUID
-            actor_user_id: User performing the action (for audit)
+            actor_user: User performing the action (for audit)
             **fields: Fields to update
 
         Returns:
@@ -375,7 +386,7 @@ class UserManagementService:
             role_detail = ", ".join(f"{k}={v}" for k, v in role_fields.items())
             suffix = f", {role_detail}" if role_detail else ""
             logger.info(
-                f"user_updated: actor_user_id={actor_user_id}, target_user_id={user_id}{suffix}, domain=user_management"
+                f"user_updated: actor_user_id={actor_user.id}, target_user_id={user_id}{suffix}, domain=user_management"
             )
             activity_event_repository.insert(
                 ActivityEventCreate(
@@ -383,8 +394,12 @@ class UserManagementService:
                     event_type=UserManagementEvent.USER_UPDATED,
                     entity_type=ActivityEntityType.USER,
                     entity_id=user_id,
-                    actor_id=actor_user_id,
+                    entity_label=user.name or user.email,
+                    actor_id=actor_user.id,
                     attributes=dict(fields) or None,
+                    project_name=None,
+                    actor_email=actor_user.email,
+                    actor_display_name=actor_user.name or None,
                 ),
                 session,
             )
@@ -392,13 +407,13 @@ class UserManagementService:
         return user
 
     @staticmethod
-    def deactivate_user(session: Session, user_id: str, actor_user_id: str) -> UserDB:
+    def deactivate_user(session: Session, user_id: str, actor_user: User) -> UserDB:
         """Deactivate (soft delete) user
 
         Args:
             session: Database session
             user_id: Target user UUID
-            actor_user_id: User performing the action
+            actor_user: User performing the action
 
         Returns:
             Deactivated UserDB
@@ -410,11 +425,11 @@ class UserManagementService:
         if not user:
             raise ExtendedHTTPException(code=404, message=_USER_NOT_FOUND)
 
-        UserManagementService._check_status_change_allowed(session, user, actor_user_id, "deactivate")
+        UserManagementService._check_status_change_allowed(session, user, actor_user.id, "deactivate")
 
         if user.is_maintainer and user_repository.count_active_maintainers(session) <= 1:
             logger.warning(
-                f"blocked_last_maintainer_deactivation: actor_user_id={actor_user_id}, "
+                f"blocked_last_maintainer_deactivation: actor_user_id={actor_user.id}, "
                 f"target_user_id={user_id}, action=deactivate, domain=user_management"
             )
             raise ExtendedHTTPException(
@@ -427,7 +442,7 @@ class UserManagementService:
             count = user_repository.count_active_admins(session)
             if count <= 1:
                 msg = (
-                    f"blocked_last_admin_deactivation: actor_user_id={actor_user_id}, "
+                    f"blocked_last_admin_deactivation: actor_user_id={actor_user.id}, "
                     f"target_user_id={user_id}, action=deactivate, "
                     f"timestamp={datetime.now(UTC)}, domain=user_management"
                 )
@@ -445,13 +460,63 @@ class UserManagementService:
                 event_type=UserManagementEvent.USER_DEACTIVATED,
                 entity_type=ActivityEntityType.USER,
                 entity_id=user_id,
-                actor_id=actor_user_id,
+                entity_label=user.name or user.email,
+                actor_id=actor_user.id,
+                project_name=None,
+                actor_email=actor_user.email,
+                actor_display_name=actor_user.name or None,
             ),
             session,
         )
 
         # Refresh user
         return user_repository.get_by_id(session, user_id)
+
+    @staticmethod
+    def _enforce_list_users_visibility(
+        session: Session, requesting_user_id: str, resolved_filters: UserListFilters
+    ) -> bool:
+        """Apply non-privileged visibility rules for list_users.
+
+        Returns:
+            True if service accounts must be excluded from the query (user_type left unset and the
+            caller is not admin of every listed project).
+
+        Raises:
+            ExtendedHTTPException: 403 if the caller filters by a project they are not a member of,
+                or lists service accounts by project without being that project's admin
+        """
+        from codemie.repository.user_project_repository import user_project_repository
+
+        admin_projects = (
+            {up.project_name for up in user_project_repository.get_admin_projects(session, requesting_user_id)}
+            if resolved_filters.projects
+            else set()
+        )
+        listed_projects = set(resolved_filters.projects or [])
+
+        if resolved_filters.user_type == SERVICE_ACCOUNT_USER_TYPE:
+            if not listed_projects or not listed_projects <= admin_projects:
+                raise ExtendedHTTPException(
+                    code=403,
+                    message="Access denied: service accounts can only be listed by project admins of that project",
+                )
+            return False
+
+        if listed_projects:
+            member_projects = user_project_repository.get_project_names_for_user(session, requesting_user_id)
+            if not listed_projects <= member_projects:
+                raise ExtendedHTTPException(
+                    code=403, message="Access denied: you can only list members of your projects"
+                )
+
+        if resolved_filters.user_type is not None:
+            return False
+
+        # Leaving user_type unset must not silently surface service accounts (and their
+        # budget_assignments) to a caller who never asked for, or was vetted for, them.
+        # A project admin listing only projects they administer already sees those members.
+        return not (listed_projects and listed_projects <= admin_projects)
 
     @staticmethod
     def reactivate_user(session: Session, user_id: str, actor_user_id: str) -> None:
@@ -491,7 +556,7 @@ class UserManagementService:
             )
 
     @staticmethod
-    def list_users(
+    def list_users(  # noqa: PLR0913 - flat keyword args mirror the call sites; a wrapper only moves the count
         session: Session,
         requesting_user_id: str,
         is_project_admin: bool,
@@ -500,6 +565,7 @@ class UserManagementService:
         search: Optional[str] = None,
         filters: Optional[UserListFilters] = None,
         *,
+        is_privileged: bool = False,
         sort_by: Literal["name"] | None = None,
         sort_order: Literal["asc", "desc"] = "asc",
     ) -> PaginatedUserListResponse:
@@ -513,27 +579,52 @@ class UserManagementService:
             per_page: Items per page
             search: Search term
             filters: Structured filter object (projects, user_type, platform_role)
+            is_privileged: Whether requesting user is admin, maintainer or auditor (may list any project)
             sort_by: Optional sort field ("name"); default is A to Z by name (falls back to username),
                 ties broken by email then id
             sort_order: Direction for sort_by ("asc" or "desc"); ignored without sort_by
 
         Returns:
             PaginatedUserListResponse
+
+        Raises:
+            ExtendedHTTPException: 403 if a non-privileged caller filters by a project they are not a member of,
+                or lists service accounts by project without being that project's admin
         """
         from codemie.repository.user_project_repository import user_project_repository
 
         resolved_filters = filters or UserListFilters()
+        if not resolved_filters.user_type:
+            # An empty string must be treated like an unset filter, not like a distinct type that
+            # skips both the explicit service-account guard and the exclusion default below.
+            resolved_filters = resolved_filters.model_copy(update={"user_type": None})
+        exclude_service_accounts = False
 
-        if not is_project_admin and resolved_filters.platform_role == PlatformRole.ADMIN:
-            if not resolved_filters.projects:
-                raise ExtendedHTTPException(code=403, message="Access denied: only admins can filter by admin role")
-            user_project_names = user_project_repository.get_project_names_for_user(session, requesting_user_id)
-            if not any(p in user_project_names for p in resolved_filters.projects):
-                raise ExtendedHTTPException(code=403, message="Access denied: only admins can filter by admin role")
+        if not is_privileged:
+            exclude_service_accounts = UserManagementService._enforce_list_users_visibility(
+                session, requesting_user_id, resolved_filters
+            )
 
-        total = user_repository.count_users(session, search, resolved_filters)
+        # With projects present, the membership guard above has already run.
+        if (
+            not is_project_admin
+            and resolved_filters.platform_role == PlatformRole.ADMIN
+            and not resolved_filters.projects
+        ):
+            raise ExtendedHTTPException(code=403, message="Access denied: only admins can filter by admin role")
+
+        total = user_repository.count_users(
+            session, search, resolved_filters, exclude_service_accounts=exclude_service_accounts
+        )
         users = user_repository.query_users(
-            session, search, resolved_filters, page, per_page, sort_by=sort_by, sort_order=sort_order
+            session,
+            search,
+            resolved_filters,
+            page,
+            per_page,
+            sort_by=sort_by,
+            sort_order=sort_order,
+            exclude_service_accounts=exclude_service_accounts,
         )
 
         if not users:
@@ -708,7 +799,7 @@ class UserManagementService:
         return filters.model_copy(update={"is_active": True})
 
     @staticmethod
-    def list_users_with_flow(
+    def list_users_with_flow(  # noqa: PLR0913 - flat keyword args mirror the call sites
         requesting_user_id: str,
         is_project_admin: bool,
         page: int = 0,
@@ -716,6 +807,7 @@ class UserManagementService:
         search: Optional[str] = None,
         filters: Optional[UserListFilters] = None,
         *,
+        is_privileged: bool = False,
         sort_by: Literal["name"] | None = None,
         sort_order: Literal["asc", "desc"] = "asc",
     ) -> PaginatedUserListResponse:
@@ -732,6 +824,7 @@ class UserManagementService:
             per_page: Items per page
             search: Search term
             filters: Structured filter object (projects, user_type, platform_role)
+            is_privileged: Whether requesting user is admin, maintainer or auditor (may list any project)
             sort_by: Optional sort field ("name"); default is A to Z by name (falls back to username),
                 ties broken by email then id
             sort_order: Direction for sort_by ("asc" or "desc"); ignored without sort_by
@@ -750,6 +843,7 @@ class UserManagementService:
                 per_page=per_page,
                 search=search,
                 filters=filters,
+                is_privileged=is_privileged,
                 sort_by=sort_by,
                 sort_order=sort_order,
             )
@@ -790,7 +884,7 @@ class UserManagementService:
             return user_detail
 
     @staticmethod
-    def create_local_user_with_flow(
+    def create_local_user_with_flow(  # noqa: PLR0913 - flat keyword args mirror the call sites; a wrapper only moves the count
         email: str,
         username: str,
         password: str,
@@ -799,6 +893,7 @@ class UserManagementService:
         is_maintainer: bool = False,
         is_auditor: bool = False,
         actor_user_id: str = "system",
+        actor: Optional[User] = None,
     ) -> CodeMieUserDetail:
         """Create local user (admin action)
 
@@ -813,6 +908,7 @@ class UserManagementService:
             is_admin: Grant admin status
             is_auditor: Grant auditor status
             actor_user_id: User performing the action
+            actor: The acting admin, snapshotted on the USER_CREATED event
 
         Returns:
             CodeMieUserDetail with full user information
@@ -836,6 +932,7 @@ class UserManagementService:
                 is_admin=is_admin,
                 is_maintainer=is_maintainer,
                 is_auditor=is_auditor,
+                actor=actor,
             )
 
             # Extract values before commit to avoid expired attribute access
@@ -843,23 +940,9 @@ class UserManagementService:
 
             session.commit()
 
-            # Provision budget immediately upon user creation (fail-open)
-            import asyncio
+            from codemie.service.budget.budget_service import budget_service
 
-            from codemie.service.budget.provider_registry import get_active_provider
-
-            try:
-                asyncio.run(
-                    get_active_provider().provision_global_user(
-                        user_id=new_user_id,
-                        username=username,
-                    )
-                )
-                logger.debug(f"Budget provider provisioned new user: {new_user_id}")
-            except Exception as e:
-                logger.warning(
-                    f"Failed to provision budget for new user {new_user_id}, will retry on first LLM request: {e}"
-                )
+            budget_service.schedule_default_budget_provisioning(new_user_id, username)
 
             logger.info(
                 f"user_created: actor_user_id={actor_user_id}, target_user_id={new_user_id}, domain=user_management"
@@ -931,6 +1014,30 @@ class UserManagementService:
             raise ExtendedHTTPException(code=400, message="Maintainers must also be admins")
 
         return is_admin, is_maintainer
+
+    @staticmethod
+    def _reject_idp_admin_change(
+        session: Session, user_id: str, requested_is_admin: bool | None, requested_is_maintainer: bool | None = None
+    ) -> None:
+        """In IDP managed mode the Admin role comes from the identity provider and cannot be changed here.
+
+        Not rejected: a value equal to the stored one (clients echo the current flags back), and
+        is_admin=True for a user who is or becomes a maintainer, since a maintainer is always an admin.
+        Maintainer and Auditor stay editable: they are platform roles.
+        """
+        if not config.IDP_MANAGED_ENABLED or requested_is_admin is None:
+            return
+        target = user_repository.get_by_id(session, user_id)
+        if target is None or bool(target.is_admin) == requested_is_admin:
+            return
+        will_be_maintainer = bool(target.is_maintainer) if requested_is_maintainer is None else requested_is_maintainer
+        if requested_is_admin and will_be_maintainer:
+            return
+        raise ExtendedHTTPException(
+            code=403,
+            message="The Admin role is controlled by the identity provider.",
+            details="Change the user's admin role in the identity provider instead.",
+        )
 
     @staticmethod
     def _validate_role_change_permissions(
@@ -1230,7 +1337,7 @@ class UserManagementService:
                 "Only local auth mode allows email changes.",
             )
 
-        # Rule 3: user_type is conditional - editable by admin in local mode only (Story 8)
+        # Rule 3: user_type is conditional - editable by admin only (all auth modes)
         if user_type is not None and not actor_is_admin:
             raise ExtendedHTTPException(
                 code=403,
@@ -1273,19 +1380,19 @@ class UserManagementService:
             raise ExtendedHTTPException(
                 code=400,
                 message="Invalid user_type",
-                details="user_type must be either 'regular' or 'external'",
+                details=f"user_type must be one of {_describe_valid_user_types()}",
             )
 
         return normalized
 
     @staticmethod
-    def _handle_deactivation_flow(session: Session, user_id: str, actor_user_id: str) -> CodeMieUserDetail:
+    def _handle_deactivation_flow(session: Session, user_id: str, actor_user: User) -> CodeMieUserDetail:
         """Handle user deactivation as separate flow (complexity reduction).
 
         Args:
             session: Database session
             user_id: Target user UUID
-            actor_user_id: User performing the action
+            actor_user: User performing the action
 
         Returns:
             CodeMieUserDetail after deactivation
@@ -1293,20 +1400,20 @@ class UserManagementService:
         Raises:
             ExtendedHTTPException: 404, 403 from deactivate_user
         """
-        UserManagementService.deactivate_user(session, user_id, actor_user_id)
+        UserManagementService.deactivate_user(session, user_id, actor_user)
         session.commit()
-        UserManagementService._after_status_change(user_id, actor_user_id, "user_deactivated", cleanup_mcp=True)
+        UserManagementService._after_status_change(user_id, actor_user.id, "user_deactivated", cleanup_mcp=True)
 
         # Story 10: Get actor's admin status for visibility filtering
-        actor = user_repository.get_by_id(session, actor_user_id)
+        actor = user_repository.get_by_id(session, actor_user.id)
         actor_is_admin = actor.is_admin if actor else False
 
-        return UserManagementService.get_user_with_relationships(session, user_id, actor_user_id, actor_is_admin)
+        return UserManagementService.get_user_with_relationships(session, user_id, actor_user.id, actor_is_admin)
 
     @staticmethod
     def update_user_fields(
         user_id: str,
-        actor_user_id: str,
+        actor_user: User,
         name: Optional[str] = None,
         picture: Optional[str] = None,
         email: Optional[str] = None,
@@ -1315,8 +1422,8 @@ class UserManagementService:
         is_admin: Optional[bool] = None,
         is_maintainer: Optional[bool] = None,
         is_auditor: Optional[bool] = None,
-        is_active: Optional[bool] = None,
-        project_limit: Optional[int] = None,
+        is_active: bool | None = None,
+        project_limit: int | None = None,
         project_limit_provided: bool = False,
     ) -> CodeMieUserDetail:
         """Update user fields (admin action)
@@ -1332,16 +1439,16 @@ class UserManagementService:
         Conditional Field Editability (Story 8):
         - username: Immutable - cannot be changed by anyone
         - email: Editable only in local auth mode (IDP mode: error)
-        - user_type: Editable only in local auth mode (IDP mode: error)
+        - user_type: Editable by admin in all auth modes
 
         Args:
             user_id: Target user UUID
-            actor_user_id: User performing the action
+            actor_user: User performing the action
             name: New name
             picture: New picture URL
             email: New email (Story 8: local mode only)
             username: Username cannot be changed (Story 8: always rejected)
-            user_type: New user type (Story 8: local mode only, 'regular' or 'external')
+            user_type: New user type (Story 8: local mode only, 'regular', 'external', or 'service_account')
             is_admin: New admin status
             is_maintainer: New maintainer status
             is_auditor: New auditor status
@@ -1357,6 +1464,7 @@ class UserManagementService:
         """
         from codemie.clients.postgres import get_session
 
+        actor_user_id = actor_user.id
         with get_session() as session:
             # Handle deactivation as separate flow (early exit reduces complexity)
             if is_active is not None:
@@ -1365,7 +1473,7 @@ class UserManagementService:
                         code=400,
                         message="Cannot reactivate user via update. Use POST /v1/admin/users/{user_id}/reactivate.",
                     )
-                return UserManagementService._handle_deactivation_flow(session, user_id, actor_user_id)
+                return UserManagementService._handle_deactivation_flow(session, user_id, actor_user)
 
             # Granting a platform role to a deactivated user is refused; revoking stays allowed for cleanup
             if is_admin or is_maintainer or is_auditor:
@@ -1373,6 +1481,8 @@ class UserManagementService:
 
             # Story 8: Resolve actor's admin status for user_type validation
             actor_is_admin = UserManagementService._resolve_actor_admin_status(session, actor_user_id, user_type)
+
+            UserManagementService._reject_idp_admin_change(session, user_id, is_admin, is_maintainer)
 
             is_admin, is_maintainer = UserManagementService._validate_role_change_permissions(
                 session, actor_user_id, is_admin, is_maintainer
@@ -1421,7 +1531,7 @@ class UserManagementService:
                     ),
                 )
 
-            updated_user = UserManagementService.update_user(session, user_id, actor_user_id, **updates)
+            updated_user = UserManagementService.update_user(session, user_id, actor_user, **updates)
 
             if not updated_user:
                 raise ExtendedHTTPException(code=404, message=_USER_NOT_FOUND)
@@ -1437,14 +1547,14 @@ class UserManagementService:
             return UserManagementService.get_user_with_relationships(session, user_id, actor_user_id, actor_is_admin)
 
     @staticmethod
-    def deactivate_user_flow(user_id: str, actor_user_id: str) -> dict[str, str]:
+    def deactivate_user_flow(user_id: str, actor_user: User) -> dict[str, str]:
         """Deactivate user (admin action)
 
         Handles complete user deactivation flow with session management.
 
         Args:
             user_id: Target user UUID
-            actor_user_id: User performing the action
+            actor_user: User performing the action
 
         Returns:
             Dict with "message"
@@ -1455,14 +1565,14 @@ class UserManagementService:
         from codemie.clients.postgres import get_session
 
         with get_session() as session:
-            UserManagementService.deactivate_user(session, user_id, actor_user_id)
+            UserManagementService.deactivate_user(session, user_id, actor_user)
             session.commit()
-            UserManagementService._after_status_change(user_id, actor_user_id, "user_deactivated", cleanup_mcp=True)
+            UserManagementService._after_status_change(user_id, actor_user.id, "user_deactivated", cleanup_mcp=True)
 
             return {"message": "User deactivated successfully"}
 
     @staticmethod
-    def reactivate_user_flow(user_id: str, actor_user_id: str) -> CodeMieUserDetail:
+    def reactivate_user_flow(user_id: str, actor_user: User) -> CodeMieUserDetail:
         """Reactivate user (admin action)
 
         The USER_REACTIVATED event is staged in the same session as the reactivation and
@@ -1471,7 +1581,7 @@ class UserManagementService:
 
         Args:
             user_id: Target user UUID
-            actor_user_id: User performing the action
+            actor_user: User performing the action
 
         Returns:
             CodeMieUserDetail of the reactivated user
@@ -1482,7 +1592,8 @@ class UserManagementService:
         from codemie.clients.postgres import get_session
 
         with get_session() as session:
-            UserManagementService.reactivate_user(session, user_id, actor_user_id)
+            UserManagementService.reactivate_user(session, user_id, actor_user.id)
+            target = user_repository.get_by_id(session, user_id)
 
             activity_event_repository.insert(
                 ActivityEventCreate(
@@ -1490,17 +1601,21 @@ class UserManagementService:
                     event_type=UserManagementEvent.USER_REACTIVATED,
                     entity_type=ActivityEntityType.USER,
                     entity_id=user_id,
-                    actor_id=actor_user_id,
+                    entity_label=target.name or target.email,
+                    project_name=None,
+                    actor_id=actor_user.id,
+                    actor_email=actor_user.email,
+                    actor_display_name=actor_user.name or None,
                 ),
                 session,
             )
             session.commit()
-            UserManagementService._after_status_change(user_id, actor_user_id, "user_reactivated")
+            UserManagementService._after_status_change(user_id, actor_user.id, "user_reactivated")
 
-            actor = user_repository.get_by_id(session, actor_user_id)
+            actor = user_repository.get_by_id(session, actor_user.id)
             actor_is_admin = is_admin_or_maintainer(actor) if actor else False
 
-            return UserManagementService.get_user_with_relationships(session, user_id, actor_user_id, actor_is_admin)
+            return UserManagementService.get_user_with_relationships(session, user_id, actor_user.id, actor_is_admin)
 
     @staticmethod
     def _after_status_change(user_id: str, actor_user_id: str, event: str, *, cleanup_mcp: bool = False) -> None:

@@ -16,7 +16,7 @@ import json
 import re
 from collections import deque
 from time import time
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Annotated, Any, List, Optional
 import uuid
 from uuid import UUID
@@ -60,8 +60,16 @@ from codemie.agents.tools.agent import WorkspaceAwareAgent
 from codemie.agents.truncation_report import build_status_report
 from codemie.agents.truncation_run_log import checkpoint_messages, merge_turn_messages
 from codemie.core.models import ToolCallPolicy
+from codemie.core.empty_answer import (
+    EMPTY_ANSWER_ERROR_CODE,
+    describe_final_message,
+    is_empty_answer,
+    record_empty_answer,
+)
+from codemie.core.error_constants import ErrorCode
 from codemie.core.errors import AgentErrorDetails, ErrorCategory, ErrorDetailLevel, ErrorResponse
 from codemie.enterprise.litellm.proxy_router import handle_agent_exception
+from codemie_tools.base.codemie_tool import apply_assistant_tokens_limit
 from codemie_tools.base.file_object import FileObject
 from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models import BaseChatModel
@@ -89,6 +97,7 @@ from codemie.agents.assistant_agent import TaskResult
 from codemie.agents.callbacks.agent_streaming_callback import AgentStreamingCallback
 from codemie.agents.callbacks.tool_error_capture_callback import ToolErrorCaptureCallback
 from codemie.agents.smart_react_agent import create_smart_react_agent
+from codemie.agents.smart_tool_selector import TOOLS_LEFT_OUT_NOTICE, SmartToolSelector
 from codemie.agents.utils import suppress_stdout, validate_json_schema
 from codemie.agents.utils import get_run_config, ExecutionErrorEnum, mark_trace_cancelled_by_hedging
 from codemie.chains.base import StreamedGenerationResult, GenerationResult, ThoughtAuthorType
@@ -121,6 +130,8 @@ from codemie.service.constants import (
     AI_AGENT_MAX_CONSECUTIVE_TOOL_ERRORS_KEY,
 )
 from codemie.service.dynamic_config_service import DynamicConfigService
+from codemie.service.headroom.hook import build_headroom_pre_model_hook
+from codemie.service.headroom.models import ResolvedHeadroomConfig
 from codemie.service.file_service.image_service import ImageService
 from codemie.service.llm_service.llm_service import LLMService
 from codemie.service.llm_service.utils import set_llm_context
@@ -133,9 +144,37 @@ from codemie.core.exceptions import (
     StreamAbortedException,
     TokenLimitExceededException,
 )
+from codemie.core.not_given import NOT_GIVEN, ToolSelectionLimit, resolve_tool_selection_limit
 from codemie.core.otel_tracing import get_otel_context_for_thread, propagated_span, record_exception_on_span, traced
 
 __all__ = ["LangGraphAgent", "_SupervisorChunkContext", "_SupervisorHandoffTracker"]
+
+
+def _cap_supervisor_tools(
+    tools: list[BaseTool],
+    handoff_tools: list[BaseTool],
+    smart_tool_selection_enabled: bool,
+    max_tools: int,
+    on_dropped: Callable[[], None] | None = None,
+) -> list[BaseTool]:
+    """Supervisor toolset: under Smart ON, at most `max_tools` tools, keeping every handoff tool.
+
+    Handoff tools are what the supervisor delegates through, so their slots are reserved. The rest give way in
+    the selector's priority: the assistant's own tools (knowledge base, MCP, skills) first, then
+    `request_user_input`, then the ranked lookup tools. Smart OFF binds the toolset unchanged.
+    """
+    if not smart_tool_selection_enabled:
+        return tools + handoff_tools
+    room = max(max_tools - len(handoff_tools), 0)
+    tools = SmartToolSelector.order_by_ceiling_priority(tools)
+    if len(tools) > room:
+        logger.warning(
+            f"SmartToolSelection: Supervisor toolset capped at the provider tool ceiling. "
+            f"Max={max_tools}, Handoffs={len(handoff_tools)}, Dropped={len(tools) - room}"
+        )
+        if on_dropped is not None:
+            on_dropped()
+    return tools[:room] + handoff_tools
 
 
 class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
@@ -150,6 +189,10 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
     #: The origin in force where this agent was built, replayed on the thread that runs it. Class
     #: level so an agent assembled without `__init__` still answers None rather than raising.
     _origin: TrafficOrigin | None = None
+
+    #: The tools-left-out notice went out. Class level for the same reason as `_origin`.
+    _tools_left_out_notified: bool = False
+    tools_dropped_at_lookup: bool = False
 
     @staticmethod
     def _is_conversation_replay_v2_enabled() -> bool:
@@ -168,7 +211,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             self._max_consecutive_tool_errors_cache = max(1, value)
         return self._max_consecutive_tool_errors_cache
 
-    def __init__(
+    def __init__(  # noqa: PLR0913, PLR0915 - effort joins a signature that was already over the limit
         self,
         agent_name: str,
         description: str,
@@ -181,6 +224,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         output_schema: Optional[dict | BaseModel] = None,
         temperature: Optional[float] = None,
         top_p: Optional[float] = None,
+        effort: str | None = None,
         is_react: bool = False,
         callbacks=None,
         supervisor_callbacks: Optional[list[BaseCallbackHandler]] = None,
@@ -193,7 +237,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         assistant: Optional[AssistantBase] = None,
         override_global_checkpointer: bool = True,
         smart_tool_selection_enabled: Optional[bool] = False,
-        tool_selection_limit: Optional[int] = None,
+        tool_selection_limit: ToolSelectionLimit = NOT_GIVEN,
         subagents: Optional[list] = None,
         subagent_agents: list["LangGraphAgent"] | None = None,
         subagent_descriptions: Optional[dict[str, str]] = None,
@@ -204,6 +248,9 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         tree_requires_confirmation: bool = False,
         can_resume_pause: bool = False,
         received_request: AssistantChatRequest | None = None,
+        billing_assistant: Optional[AssistantBase] = None,
+        headroom_config: ResolvedHeadroomConfig | None = None,
+        tools_dropped_at_lookup: bool = False,
     ):
         ensure_langgraph_supervisor_compatibility()
 
@@ -223,6 +270,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         self.llm_model = llm_model
         self.temperature = temperature
         self.top_p = top_p
+        self.effort = effort
         self.request_uuid = request_uuid
         self.conversation_id = request.conversation_id
         self.handle_tool_error = handle_tool_error
@@ -241,6 +289,8 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         self.supervisor_callbacks = supervisor_callbacks or []
         self.output_schema = self._preprocess_output_schema(output_schema) if output_schema else None
         self.assistant = assistant
+        # A workflow node runs a global copy of a saved assistant; billing still follows the saved one (EPMCDME-16625).
+        self.billing_assistant = billing_assistant
         self.override_global_checkpointer = override_global_checkpointer
         self.trace_context = trace_context
         self._origin = current_origin()
@@ -256,6 +306,8 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             if self._is_conversation_replay_v2_enabled()
             else None
         )
+        # None unless a resolved Headroom config was passed; _compose_pre_model_hooks drops None.
+        self.headroom_pre_model_hook = build_headroom_pre_model_hook(headroom_config, llm_model, request_uuid)
         # Capture the active OTel context from the calling thread (Thread A / asyncio HTTP handler)
         # so that stream(), which runs in a bare threading.Thread with no inherited contextvars,
         # can attach it and become a child of the HTTP request span.
@@ -266,7 +318,9 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         # 1. Dynamic tool selection (selecting subset from available tools)
         # 2. Smart tool lookup (finding tools when no toolkits configured)
         self.smart_tool_selection_enabled = smart_tool_selection_enabled
-        self.tool_selection_limit = tool_selection_limit or config.TOOL_SELECTION_LIMIT
+        # None (smart mode) means uncapped and must survive construction. Omitted and 0 keep the pre-smart
+        # meaning of "no limit given" (as do negatives) and resolve to the config value.
+        self.tool_selection_limit = resolve_tool_selection_limit(tool_selection_limit, config.TOOL_SELECTION_LIMIT)
         self.require_tool_confirmation = require_tool_confirmation
         self.tool_call_policy = tool_call_policy
         self.is_subagent = is_subagent
@@ -278,6 +332,8 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         self.can_resume_pause = bool(can_resume_pause and thread_generator)
         # The request as the handler received it, before conversation overrides: what a pause stores (rule 4).
         self.received_request = received_request
+        # The Smart ON lookup ceiling already cut ranked tools off; init_agent tells the user.
+        self.tools_dropped_at_lookup = tools_dropped_at_lookup
         self._pending_tool_confirmation = False
         self.tool_pending_events: dict[str, ToolCallPendingEvent] = {}
 
@@ -310,6 +366,11 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         self._callback_bridge = LangGraphCallbackBridge(self, get_logger=lambda: logger)
         self._event_adapter = LangGraphEventAdapter(self)
         self._buffered_supervisor_contexts: dict[str, list[_SupervisorChunkContext]] = {}
+
+    @property
+    def llm_context_asset(self) -> Optional[AssistantBase]:
+        """The asset LLM requests are attributed to: the saved assistant when a workflow runs a global copy of it."""
+        return getattr(self, "billing_assistant", None) or self.assistant
 
     @property
     def _handoff_run_ids(self) -> dict[str, HandoffRunBinding]:
@@ -355,7 +416,14 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
 
     def _build_supervisor_agent(self, llm, system_prompt: str):
         handoff_tools = self._create_handoff_tools()
-        all_tools = (self.tools or []) + handoff_tools
+        # The supervisor binds its tools directly (no SmartToolSelector), so Smart ON caps them here.
+        all_tools = _cap_supervisor_tools(
+            self.tools or [],
+            handoff_tools,
+            smart_tool_selection_enabled=self.smart_tool_selection_enabled,
+            max_tools=config.TOOL_SELECTION_MAX_BOUND_TOOLS,
+            on_dropped=self._notify_tools_dropped,
+        )
         # EPMCDME-14859: a resolved handoff whose sub-agent itself called a tool is replayed to
         # the supervisor with that nested exchange positioned before the supervisor's own
         # handoff call (see _pop_matching_supervisor_call in supervisor/history.py) so nothing is
@@ -376,6 +444,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
                 _strip_handoff_back_messages_pre_model_hook,
                 _strip_subagent_task_messages_pre_model_hook,
                 _build_truncation_abort_pre_model_hook(self),
+                self.headroom_pre_model_hook,
             ),
             post_model_hook=self._guarded_post_model_hook(all_tools),
             # The gate's call identities must survive the graph's update reducer (see ConfirmationAgentState).
@@ -404,15 +473,30 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
                 # returns image artifacts (e.g. Jira with screenshots).
                 _image_artifact_pre_model_hook,
                 _build_truncation_abort_pre_model_hook(self),
+                # Last, so it compresses what the earlier hooks produced.
+                self.headroom_pre_model_hook,
             ),
             post_model_hook_factory=self._guarded_post_model_hook,
+            on_tools_dropped=self._notify_tools_dropped,
         )
 
     def _guarded_post_model_hook(self, tools: list[BaseTool]):
         """The confirmation gate behind a truncation check: a cut-off tool call is never executed (EPMCDME-16835)."""
         return with_truncation_guard(self, self._confirmation_hook(tools))
 
+    def _notify_tools_dropped(self) -> None:
+        """Stream the fixed notice that the tool ceiling left some tools out (no counts, names or provider details).
+
+        Sent once per agent, whichever ceiling (lookup, selector or supervisor) cuts tools first.
+        """
+        if self.thread_generator is None or self._tools_left_out_notified:
+            return
+        self._tools_left_out_notified = True
+        self.thread_generator.send(StreamedGenerationResult(generated_chunk=TOOLS_LEFT_OUT_NOTICE).model_dump_json())
+
     def init_agent(self):
+        if self.tools_dropped_at_lookup:
+            self._notify_tools_dropped()
         llm, parallel_tool_calling = self._prepare_llm_for_agent()
 
         self.callbacks = self.configure_callbacks()
@@ -712,7 +796,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             router,
             model_name=self.llm_model,
             request_id=self.request_uuid,
-            llm_params=LLMParams(temperature=self.temperature, top_p=self.top_p),
+            llm_params=LLMParams(temperature=self.temperature, top_p=self.top_p, effort=self.effort),
         )
 
     ###### Called by external entities ######
@@ -726,7 +810,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         if history is None:
             history = []
         try:
-            set_llm_context(self.assistant, None, self.user, self.llm_model)
+            set_llm_context(self.llm_context_asset, None, self.user, self.llm_model, credentials_asset=self.assistant)
             inputs = self._get_inputs(input, history)
             inputs.update(args)
             response = self._invoke_agent(inputs)
@@ -764,7 +848,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         # No lock needed: AgentNode.generate_execution_context always builds a fresh instance per call
         # (init_agent_node never passes assistant=), so _last_truncated is never shared across concurrent branches.
         self._last_truncated = False
-        set_llm_context(self.assistant, None, self.user, self.llm_model)
+        set_llm_context(self.llm_context_asset, None, self.user, self.llm_model, credentials_asset=self.assistant)
         logger.debug(
             f"Invoking workflow task. Agent={self.agent_name}, "
             f"Input={self._truncate_log_content(workflow_input)}, "
@@ -808,7 +892,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             # Clear previous errors before new execution
             self.tool_error_callback.clear()
 
-            set_llm_context(self.assistant, None, self.user, self.llm_model)
+            set_llm_context(self.llm_context_asset, None, self.user, self.llm_model, credentials_asset=self.assistant)
             response = self._invoke_agent(self._get_inputs())
             output = response.generated
 
@@ -826,6 +910,23 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
                         task_id=background_task_id, status=BackgroundTaskStatus.FAILED, final_output=output
                     )
                 return self._build_generation_result(output, success=False, time_elapsed=time_elapsed)
+
+            if self._is_empty_final_answer(output):
+                # EPMCDME-17344: an empty final answer is a failed turn with its own error text.
+                self._record_empty_answer()
+                time_elapsed = time() - start_time
+                if background_task_id:
+                    BackgroundTasksService().update(
+                        task_id=background_task_id,
+                        status=BackgroundTaskStatus.FAILED,
+                        final_output=config.AGENT_MSG_EMPTY_ANSWER,
+                    )
+                return self._build_generation_result(
+                    config.AGENT_MSG_EMPTY_ANSWER,
+                    success=False,
+                    time_elapsed=time_elapsed,
+                    agent_error=self._empty_answer_error_details(),
+                )
 
             self._persist_generated_workspace_files(
                 response=output,
@@ -891,7 +992,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
                 conversation_id=self.conversation_id,
                 username=self.user.username,
             )
-            set_llm_context(self.assistant, None, self.user, self.llm_model)
+            set_llm_context(self.llm_context_asset, None, self.user, self.llm_model, credentials_asset=self.assistant)
 
             execution_start = time()
             chunks_collector = []
@@ -910,6 +1011,11 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
                 time_elapsed = time() - execution_start
 
                 if self._pending_tool_confirmation:
+                    return
+                if self._is_empty_final_answer(result, chunks_collector):
+                    # EPMCDME-17344: same failure-chunk shape as _send_error_to_thread
+                    self._record_empty_answer()
+                    self.thread_generator.send(self._build_empty_answer_result(time_elapsed).model_dump_json())
                     return
                 result = json.dumps(result) if isinstance(result, (dict, BaseModel)) else result
 
@@ -976,6 +1082,44 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             return cfg.CUSTOM_STACKTRACE_MESSAGE, ExecutionErrorEnum.STACKTRACE.value
 
         return "".join(chunks_collector), None
+
+    @staticmethod
+    def _empty_answer_error_details() -> AgentErrorDetails:
+        return AgentErrorDetails(
+            error_code=ErrorCode.AGENT_EMPTY_ANSWER,
+            message=config.AGENT_MSG_EMPTY_ANSWER,
+        )
+
+    def _is_empty_final_answer(self, answer: Any, chunks_collector: list[str] | None = None) -> bool:
+        """True when the turn ended without an answer and nobody stopped it (EPMCDME-17344).
+
+        Text that was already streamed to the user counts as an answer, and a stop request
+        (user disconnect, hedging cancellation) is never reported as an empty answer.
+        """
+        if not is_empty_answer(answer):
+            return False
+        if chunks_collector is not None and not is_empty_answer("".join(chunks_collector)):
+            return False
+        return not self._should_stop_streaming()
+
+    def _record_empty_answer(self) -> None:
+        """Log and count one empty answer, describing the last AI message produced by this run."""
+        run_messages = getattr(self, "_run_messages", None) or []
+        new_messages = run_messages[getattr(self, "_run_input_count", 0) :]
+        last_ai = next((m for m in reversed(new_messages) if isinstance(m, AIMessage)), None)
+        record_empty_answer(self.llm_model, describe_final_message(last_ai))
+
+    def _build_empty_answer_result(self, time_elapsed: float) -> StreamedGenerationResult:
+        return StreamedGenerationResult(
+            generated=config.AGENT_MSG_EMPTY_ANSWER,
+            generated_chunk="",
+            last=True,
+            time_elapsed=time_elapsed,
+            context=self.thread_context,
+            execution_error=EMPTY_ANSWER_ERROR_CODE,
+            success=False,
+            agent_error=self._empty_answer_error_details(),
+        )
 
     def _send_error_to_thread(
         self,
@@ -1273,11 +1417,11 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         self._on_chain_end(last_message)
         logger.debug(f"Final result is: {last_message}")
 
-        if not last_message:
-            message = (
+        if is_empty_answer(last_message):
+            # The one user-visible warning is record_empty_answer's; this stays for debugging only
+            logger.debug(
                 f"Last AIMessage of agent is empty. Assistant: {self.agent_name}, request_uuid: {self.request_uuid}"
             )
-            logger.warning(message)
 
     ###### Helpers ######
 
@@ -1348,6 +1492,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         success: bool,
         time_elapsed: float | None = None,
         tokens_used: int | None = None,
+        agent_error: AgentErrorDetails | None = None,
     ) -> GenerationResult:
         return GenerationResult(
             generated=generated,
@@ -1355,13 +1500,13 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             input_tokens_used=None,
             tokens_used=tokens_used,
             success=success,
-            agent_error=None,
+            agent_error=agent_error,
             tool_errors=self._get_tool_errors(),
         )
 
     def _invoke_agent(self, inputs) -> GenerationResult:
         logger.debug(f"Invoking task. Agent={self.agent_name}. Inputs={self._serialize_inputs_for_log(inputs)}")
-        set_llm_context(self.assistant, None, self.user, self.llm_model)
+        set_llm_context(self.llm_context_asset, None, self.user, self.llm_model, credentials_asset=self.assistant)
         try:
             import contextlib
 
@@ -1459,6 +1604,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
         # The log keeps a reference to every message, so the id() of a logged object is never reused
         self._run_object_ids = {id(m) for m in self._run_messages}
         self._run_message_ids = {m.id for m in self._run_messages if m.id}
+        self._run_input_count = len(self._run_messages)
 
     def _checkpointed_messages(self, config: dict[str, Any] | None) -> list[BaseMessage] | None:
         """The messages of the checkpoint a resume continues; None when they cannot be read.
@@ -1581,9 +1727,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             if hasattr(tool, 'throw_truncated_error'):
                 tool.throw_truncated_error = self.throw_truncated_error
 
-            # Assistant-level tool output token limit overrides per-tool defaults (incl. per-MCP-server) when set
-            if self.assistant and self.assistant.tools_tokens_size_limit and hasattr(tool, 'tokens_size_limit'):
-                tool.tokens_size_limit = self.assistant.tools_tokens_size_limit
+            apply_assistant_tokens_limit(tool, self.assistant.tools_tokens_size_limit if self.assistant else None)
 
             tool.handle_tool_error = self.handle_tool_error
 

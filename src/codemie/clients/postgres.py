@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import atexit
 import hashlib
 import json
@@ -27,6 +28,7 @@ from sqlmodel import Session, create_engine
 from urllib.parse import quote_plus
 
 from codemie.configs import config
+from codemie.configs.logger import logger
 
 
 def _get_gcp_iam_token() -> str:
@@ -92,6 +94,8 @@ class PostgresClient:
     _engines = {}
     _async_engines = {}
     _ledger_async_engines = {}
+    _dedicated_async_engines = {}  # name -> {pid -> engine}
+    _ledger_stream_slots: dict[int, asyncio.BoundedSemaphore] = {}
     initial_pid = os.getpid()
 
     @classmethod
@@ -152,6 +156,7 @@ class PostgresClient:
                 echo=False,  # config.is_local
                 pool_pre_ping=True,
                 pool_size=config.PG_POOL_SIZE if cls.initial_pid == pid else 2,
+                max_overflow=config.PG_MAX_OVERFLOW,
                 json_serializer=lambda v: json.dumps(v, default=pydantic_encoder),
                 connect_args={"options": f"-c search_path={config.DEFAULT_DB_SCHEMA},public"},
             )
@@ -168,7 +173,7 @@ class PostgresClient:
             engine.dispose()
 
     @classmethod
-    def create_dedicated_engine(cls, pool_size: int):
+    def create_dedicated_engine(cls, pool_size: int, pool_timeout: float = 30):
         """
         Create an isolated engine with its own connection pool.
 
@@ -178,7 +183,8 @@ class PostgresClient:
         would pin connections for minutes and starve ordinary queries.
 
         The pool is capped (`max_overflow=0`) so this engine can never grow past the
-        concurrency it was sized for.
+        concurrency it was sized for. `pool_timeout` bounds the wait for a free connection
+        (SQLAlchemy's default, 30 s, unless the caller needs a shorter bound).
         """
         engine = create_engine(
             url=cls._get_connection_string(),
@@ -186,6 +192,7 @@ class PostgresClient:
             pool_pre_ping=True,
             pool_size=pool_size,
             max_overflow=0,
+            pool_timeout=pool_timeout,
             json_serializer=lambda v: json.dumps(v, default=pydantic_encoder),
             connect_args={"options": f"-c search_path={config.DEFAULT_DB_SCHEMA},public"},
         )
@@ -211,9 +218,18 @@ class PostgresClient:
     @classmethod
     def cleanup_async_engine(cls):
         pid = os.getpid()
+        cls._ledger_stream_slots.pop(pid, None)
         engine = cls._async_engines.pop(pid, None)
         if engine is not None:
             engine.sync_engine.dispose()
+
+    @classmethod
+    def get_shared_ledger_stream_slots(cls) -> asyncio.BoundedSemaphore:
+        pid = os.getpid()
+        if pid not in cls._ledger_stream_slots:
+            pool_size = cls.get_async_engine().pool.size()
+            cls._ledger_stream_slots[pid] = asyncio.BoundedSemaphore(max(1, pool_size // 2))
+        return cls._ledger_stream_slots[pid]
 
     @classmethod
     def get_ledger_async_engine(cls):
@@ -245,11 +261,53 @@ class PostgresClient:
             engine.sync_engine.dispose()
 
     @classmethod
+    async def dispose_async_engines(cls) -> None:
+        pid = os.getpid()
+        cls._ledger_stream_slots.pop(pid, None)
+        for engines in (cls._async_engines, cls._ledger_async_engines):
+            engine = engines.pop(pid, None)
+            if engine is None:
+                continue
+            try:
+                await engine.dispose()
+            except Exception as error:
+                logger.warning(f"Async engine dispose failed: {type(error).__name__}")
+
+    @classmethod
+    def dedicated_async_engine(cls, name: str, pool_size: int, pool_timeout: float, **engine_kwargs):
+        """A named async engine with a capped pool of its own, off the application pool.
+
+        The caller sizes it and bounds the pool wait, so this client does not depend on the caller. Built once
+        per name and process (a forked child builds its own); the first call's sizes win. `engine_kwargs` go to
+        `create_async_engine` (for example `hide_parameters=True`).
+        """
+        pid = os.getpid()
+        engines = cls._dedicated_async_engines.setdefault(name, {})
+        if pid not in engines:
+            engines[pid] = cls._create_async_engine(pool_size=pool_size, pool_timeout=pool_timeout, **engine_kwargs)
+            atexit.register(cls.cleanup_dedicated_async_engines)
+        return engines[pid]
+
+    @classmethod
+    def cleanup_dedicated_async_engines(cls):
+        pid = os.getpid()
+        for engines in cls._dedicated_async_engines.values():
+            engine = engines.pop(pid, None)
+            if engine is not None:
+                engine.sync_engine.dispose()
+
+    @classmethod
+    def get_integration_gateway_audit_async_engine(cls, pool_size: int, pool_timeout: float):
+        """The async engine gateway audit writes run on (decisions plus alerts in flight size it)."""
+        return cls.dedicated_async_engine("integration_gateway_audit", pool_size, pool_timeout)
+
+    @classmethod
     def _create_async_engine(
         cls,
         pool_size: int,
         pool_timeout: float | None = None,
         extra_server_settings: dict[str, str] | None = None,
+        **engine_kwargs,
     ):
         """One capped asyncpg engine against the application database, IAM-authenticated when configured.
 
@@ -271,6 +329,7 @@ class PostgresClient:
                 }
             },
             **pool_options,
+            **engine_kwargs,
         )
         if config.PG_IAM_AUTH_PROVIDER:
             _register_iam_token_event(engine)
@@ -434,3 +493,13 @@ async def get_ledger_async_session():
     """
     async with AsyncSession(PostgresClient.get_ledger_async_engine()) as session:
         yield session
+
+
+@asynccontextmanager
+async def ledger_stream_slot():
+    """Leave room in the application pool while ledger cursors wait for classification."""
+    if config.SPEND_LEDGER_POOL_SIZE > 0:
+        yield
+    else:
+        async with PostgresClient.get_shared_ledger_stream_slots():
+            yield

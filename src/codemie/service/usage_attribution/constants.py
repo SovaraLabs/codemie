@@ -16,16 +16,21 @@
 
 from __future__ import annotations
 
+from codemie.service.budget.attribution_resolver import FallbackKind
+
 FEATURE_KEY = "usageAttribution"
 USAGE_ATTRIBUTION_COMPONENT_ID = f"features:{FEATURE_KEY}"
 
 # Bump when the analysis logic changes in a way that changes results: it is part of every analysis cache key
-# (2: Web Platform who pays follows the dated funding of each member, funding.py).
-CLASSIFIER_VERSION = "2"
+# (2: Web Platform who pays follows dated funding; 3: CLI spend widgets receive classification evidence).
+CLASSIFIER_VERSION = "3"
 # Bump when the shape or the meaning of the cached Elasticsearch/app DB inputs changes (2: records without a
 # repository field join the empty value; 3: Web Platform funding, A9; 4: A5 framework sessions are also counted in
-# the CLI analytics Postgres).
-INPUTS_VERSION = "4"
+# the CLI analytics Postgres; 5: invalidate inputs for the CLI ledger widget rollout;
+# 6: shared-project client and model breakdowns move to the popup; 7: fallback records leave a person's projects).
+INPUTS_VERSION = "7"
+# Repository classification evidence keeps its own format and cache key across changes to range spend inputs.
+EVIDENCE_VERSION = "6"
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Elasticsearch (codemie_metrics_logs*). Field paths follow service/analytics/handlers/cli/constants.py.
@@ -43,10 +48,11 @@ F_MODEL = "attributes.llm_model.keyword"
 F_MONEY = "attributes.money_spent"
 F_CLI_REQUEST = "attributes.cli_request"
 F_FALLBACK = "attributes.budget_fallback_from.keyword"
-# "default_project" or "personal"; written only while EPMCDME-16625 was on main. Without it: paid personally.
+# "default_project" or "personal"; absent on records written before EPMCDME-16625 (all of those were personal).
 F_FALLBACK_KIND = "attributes.budget_fallback_kind.keyword"
-FALLBACK_KIND_DEFAULT_PROJECT = "default_project"
+FALLBACK_KIND_DEFAULT_PROJECT = FallbackKind.DEFAULT_PROJECT.value
 F_CUSTOMER = "attributes.litellm_customer_id.keyword"
+F_REQUEST_ID = "attributes.request_id.keyword"
 F_TOOL_NAMES = "attributes.tool_names.keyword"
 F_LINES_ADDED = "attributes.total_lines_added"
 F_LINES_REMOVED = "attributes.total_lines_removed"
@@ -110,6 +116,11 @@ CATEGORY_LABELS = {
 }
 
 # Who pays
+CHANNEL_CLI = "cli"
+CHANNEL_WEB = "web"
+CHARGED_BACK = "charged_back"
+SHARED_NO_BUDGET = "shared_no_budget"
+NO_CUSTOMER = "no_customer"
 CHARGED = "charged"
 SHARED = "shared"
 PERSONAL = "personal"
@@ -181,7 +192,8 @@ TOO_LITTLE_EVIDENCE_REASONS = (LOW_CONFIDENCE, PRODUCTION_ONE_FAMILY, NO_EVIDENC
 # ---------------------------------------------------------------------------------------------------------------------
 # v2: A2 reads budget_fallback_from per person and the analysis adds the production work section (People).
 # v3: a fallback charged to the user's default project is charged back there, not paid personally (EPMCDME-16625).
-CACHE_NAMESPACE = "codemie:ua:v3"
+# v7: Who Pays is the ledger's money, footing on the cards (EPMCDME-17194); totals caches only what Elasticsearch has.
+CACHE_NAMESPACE = "codemie:ua:v7"
 DETAIL_SHARDS = 16
 # The last good analysis of a period and settings is kept a day, so a first visit in the morning shows yesterday's
 # analysis at once, marked with its time, while the new one is computed.
@@ -210,6 +222,7 @@ WORKER_MEMORY_EXIT_CODE = 75
 
 # Sections of one cached analysis
 SECTION_SUMMARY = "summary"
+SECTION_CLI_EVIDENCE = "cli_evidence"
 SECTION_SHARED = "shared"
 SECTION_GROUPS = "groups"
 SECTION_PEOPLE = "people"
@@ -223,6 +236,7 @@ SECTION_GROUP_DETAIL = "gdetail"
 SECTION_PERSON_DETAIL = "pdetail"
 LIST_SECTIONS = (
     SECTION_SUMMARY,
+    SECTION_CLI_EVIDENCE,
     SECTION_SHARED,
     SECTION_GROUPS,
     SECTION_PEOPLE,

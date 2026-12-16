@@ -24,6 +24,7 @@ the hour, so only the spend of the period is read. A watchdog stops the process 
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import logging
 import os
@@ -37,7 +38,9 @@ from typing import Any
 from codemie.service.usage_attribution import funding, parsing, queries
 from codemie.service.usage_attribution.constants import (
     DETAIL_SHARDS,
+    SECTION_CLI_EVIDENCE,
     ES_REQUEST_TIMEOUT_S,
+    EVIDENCE_VERSION,
     INPUTS_VERSION,
     MAX_BUCKETS_DEFAULT,
     SHARDED_SECTIONS,
@@ -55,6 +58,14 @@ def _dt(text: str) -> datetime:
 
 def _gz(obj: Any) -> bytes:
     return gzip.compress(json.dumps(obj, separators=(",", ":"), default=str).encode("utf-8"), compresslevel=5)
+
+
+def _gz_stream(obj: Any) -> bytes:
+    """Compress large payloads without materializing the uncompressed JSON."""
+    output = io.BytesIO()
+    with gzip.open(output, "wt", compresslevel=5, encoding="utf-8") as compressed:
+        json.dump(obj, compressed, separators=(",", ":"), default=str)
+    return output.getvalue()
 
 
 def _gunzip(blob: bytes | None) -> Any:
@@ -126,21 +137,16 @@ def _load_app_db(engine: Any, db_timings: list[dict]) -> tuple[dict, Any]:
 
 def _cards_estimate(
     fetcher: Fetcher, ev_from: datetime, ev_to: datetime, shared: Any, evidence: dict | None
-) -> tuple[Any, dict]:
-    """The A0 sizes spec (run now when there is no reused evidence) and the resulting per-section size estimate."""
-    cards_spec = Spec(
-        "cards",
-        "A0 sizes",
-        lambda part, size: queries.cards_body(ev_from, ev_to, shared),
-        parse=lambda aggs, acc: aggs,
-        new_acc=dict,
-    )
-    if evidence is None:
-        fetcher.execute([cards_spec])
-        est = _estimates(cards_spec.result or {})
-    else:
-        est = evidence["cards"]
-    return cards_spec, est
+) -> tuple[list[Spec], dict]:
+    """Read independent A0 estimates under the worker's concurrency limit, or reuse cached estimates."""
+    if evidence is not None:
+        return [], evidence["cards"]
+    specs = [
+        Spec(key, f"A0 sizes ({key})", lambda part, size, body=body: body, parse=lambda aggs, acc: aggs, new_acc=dict)
+        for key, body in queries.sizing_queries(ev_from, ev_to, shared).items()
+    ]
+    fetcher.execute(specs)
+    return specs, _estimates({sp.key: sp.result for sp in specs})
 
 
 def _money_specs(
@@ -305,7 +311,7 @@ def _build_evidence(
     if evidence is not None:
         return evidence, None
     evidence = {
-        "v": INPUTS_VERSION,
+        "v": EVIDENCE_VERSION,
         "evidence_window": ev_window,
         "cards": dict(est),
         "values": by_key["values"].result or {},
@@ -313,7 +319,7 @@ def _build_evidence(
         "sess": by_key["sess"].result or [],
         "ev_persons": (by_key["persons"].result or {}) if same else (by_key["ev_persons"].result or {}),
     }
-    return evidence, _gz(evidence)
+    return evidence, _gz_stream(evidence)
 
 
 def _fetch_meta(
@@ -323,12 +329,12 @@ def _fetch_meta(
     db_ms: float,
     db_timings: list[dict],
     specs: list[Any],
-    cards_spec: Any,
+    cards_specs: list[Spec],
     evidence_blob: bytes | None,
     fplan: Any,
     ev_window: dict[str, Any],
 ) -> dict[str, Any]:
-    es_query_specs = ([cards_spec] if evidence_blob is not None else []) + specs
+    es_query_specs = cards_specs + specs
     return {
         "requests": fetcher.requests,
         "max_buckets": max_buckets,
@@ -419,7 +425,7 @@ def fetch_inputs(job: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
         max_buckets,
         ES_REQUEST_TIMEOUT_S,
     )
-    cards_spec, est = _cards_estimate(fetcher, ev_from, ev_to, shared, evidence)
+    cards_specs, est = _cards_estimate(fetcher, ev_from, ev_to, shared, evidence)
 
     persons_spec = _persons_spec(money_from, money_to, shared, per_person, est)
     money_specs = _money_specs(money_from, money_to, shared, per_project, fplan, est)
@@ -451,7 +457,9 @@ def fetch_inputs(job: dict[str, Any]) -> tuple[dict[str, Any], bytes | None]:
         est,
         static,
         people,
-        _fetch_meta(fetcher, max_buckets, es_ms, db_ms, db_timings, specs, cards_spec, evidence_blob, fplan, ev_window),
+        _fetch_meta(
+            fetcher, max_buckets, es_ms, db_ms, db_timings, specs, cards_specs, evidence_blob, fplan, ev_window
+        ),
     )
     if merge_failed:
         # The parent does not store these Elasticsearch-only inputs and evidence for the hour.
@@ -471,12 +479,6 @@ def _merge_shared_rows(target: dict, d: dict) -> None:
     for uid, (spend, name) in d["people"].items():
         pp = target["people"].setdefault(uid, [0.0, name])
         pp[0] += spend
-    for client, (spend, sessions) in d["clients"].items():
-        cc = target["clients"].setdefault(client, [0.0, 0.0])
-        cc[0] += spend
-        cc[1] += sessions
-    for model, spend in d["models"].items():
-        target["models"][model] = target["models"].get(model, 0.0) + spend
 
 
 def _start_memory_watchdog(limit_mb: float) -> None:
@@ -510,12 +512,20 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
         inputs_cached = True
     else:
         inputs, evidence_blob = fetch_inputs(job)
-        new_inputs = _gz(inputs)
+        new_inputs = _gz_stream(inputs)
         inputs_cached = False
     t_analysis = time.perf_counter()
     an = Analysis(inputs, job["settings"]).run()
     t_sections = time.perf_counter()
     sections = build_sections(an)
+    sections[SECTION_CLI_EVIDENCE] = {
+        "window": inputs["window"],
+        "persons": inputs.get("ev_persons") if inputs.get("ev_persons") is not None else inputs.get("persons", {}),
+        "values": inputs.get("values", {}),
+        "tool": inputs.get("tool", []),
+        "sess": inputs.get("sess", []),
+        "app_db": inputs.get("app_db", {}),
+    }
     encoded: dict[str, bytes] = {}
     for name, value in sections.items():
         if name in SHARDED_SECTIONS:
@@ -523,6 +533,8 @@ def run_job(job: dict[str, Any]) -> dict[str, Any]:
             # last good copy would keep entities of an older computation.
             for shard in range(DETAIL_SHARDS):
                 encoded[f"{name}:{shard}"] = _gz(value.get(shard) or {})
+        elif name == SECTION_CLI_EVIDENCE:
+            encoded[name] = _gz_stream(value)
         else:
             encoded[name] = _gz(value)
     t_end = time.perf_counter()

@@ -19,6 +19,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import ssl
+from contextlib import asynccontextmanager
 import time
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -115,7 +116,6 @@ def refused_client():
     app = FastAPI()
     app.include_router(router_module.router)
     app.dependency_overrides[authenticate] = _authenticate
-    app.dependency_overrides[router_module._admin_gate] = lambda: None
 
     @app.exception_handler(ExtendedHTTPException)
     async def _extended(request, exc: ExtendedHTTPException):  # as the application registers it
@@ -162,6 +162,14 @@ class UnreachableReader:
 
         return query
 
+    @asynccontextmanager
+    async def bounded(self):
+        yield self
+
+    @asynccontextmanager
+    async def widened(self):
+        yield self
+
 
 @pytest.mark.parametrize(
     "error",
@@ -169,14 +177,13 @@ class UnreachableReader:
         # Also a ValueError: taken for one, it would answer 400 and blame the request.
         ssl.SSLCertVerificationError(1, "certificate verify failed: certificate is not valid for 'db.internal'"),
         ConnectionRefusedError(61, "Connect call failed ('10.0.0.5', 5432)"),
-        TimeoutError(),
+        TimeoutError(),  # a connect or pool-wait timeout: the store is down, not a slow statement
     ],
 )
 def test_a_storage_that_cannot_be_reached_answers_503(error):
     app = FastAPI()
     app.include_router(router_module.router)
     app.dependency_overrides[authenticate] = _authenticate
-    app.dependency_overrides[router_module._admin_gate] = lambda: None
 
     @app.exception_handler(ExtendedHTTPException)
     async def _extended(request, exc: ExtendedHTTPException):  # as the application registers it
@@ -282,6 +289,9 @@ def test_handler_reads_through_the_storage_reader(storage):
     assert router_module._handler()._repo is storage.reader
 
 
+_VIEWER = User(id="u1")
+
+
 def _viewer(*, is_admin: bool, admin_projects: list[str], is_auditor: bool = False) -> User:
     """A real User (model_construct skips the ENV=local validator that makes everyone an admin)."""
     return User.model_construct(
@@ -327,21 +337,24 @@ def test_filter_params_normalizes_naive_dates_to_utc():
 
 
 @pytest.mark.asyncio
-async def test_project_admin_without_projects_gets_a_deny_all_filter_without_nul():
+async def test_viewer_without_admin_projects_is_limited_by_the_scope_to_their_own_sessions():
     params = _filter_params()
     f = await params.resolve(_viewer(is_admin=False, admin_projects=[]))
 
-    assert f.deny_all is True
+    # EPMCDME-17657: no deny-all; the scope (no admin project, own_shared) selects only the viewer's own sessions.
+    assert f.deny_all is False
     assert f.projects is None
+    assert (f.scope.unrestricted, f.scope.admin_projects, f.scope.own_shared) == (False, frozenset(), True)
 
 
 @pytest.mark.asyncio
-async def test_project_admin_filter_is_limited_to_administered_projects():
+async def test_project_admin_selector_only_narrows_and_the_scope_keeps_the_administered_projects():
     params = _filter_params(projects="p1,p2")
     f = await params.resolve(_viewer(is_admin=False, admin_projects=["p2"]))
 
     assert f.deny_all is False
-    assert f.projects == ["p2"]
+    assert f.projects == ["p1", "p2"]  # the selector is passed on as sent; the scope decides what is readable
+    assert f.scope.admin_projects == frozenset({"p2"})
 
 
 @pytest.mark.asyncio
@@ -365,8 +378,8 @@ async def test_project_unattributed_for_project_admin_selects_nothing():
 
 @pytest.mark.asyncio
 async def test_session_detail_denied_is_404_before_any_payload_read(storage):
-    storage.reader.authorize_session = AsyncMock(return_value=False)
     handler = MagicMock()
+    handler.authorize_session = AsyncMock(return_value=False)
     handler.get_session_detail = AsyncMock(return_value=({"trace_id": "s1", "start_time": ""}, [], "yaml"))
     with (
         patch.object(router_module, "_ensure_enabled", return_value=None),
@@ -376,7 +389,7 @@ async def test_session_detail_denied_is_404_before_any_payload_read(storage):
         await router_module.get_session_detail(user=_viewer(is_admin=False, admin_projects=["mine"]), trace_id="s1")
 
     assert denied.value.code == 404
-    scope = storage.reader.authorize_session.await_args.args[1]
+    scope = handler.authorize_session.await_args.args[1]
     assert (scope.mode, scope.viewer_email, scope.unrestricted, scope.admin_projects) == (
         "detail",
         "a@x.com",
@@ -420,6 +433,30 @@ async def test_windows_are_clamped_to_how_far_back_the_storage_keeps_raw_rows(st
 
 
 @pytest.mark.asyncio
+async def test_a_clamped_window_uses_the_exact_retention_cutoff(storage):
+    # The clamp is the exact retention boundary (`end - 90 days`), not rounded to midnight.  Sessions in the partial
+    # first day are still included; `serve_cohort` advances the rollup start to the next midnight and reads that gap live.
+    kept = dataclasses.replace(storage, raw_retention_days=90)
+    end = datetime(2026, 9, 23, 15, 30, tzinfo=timezone.utc)
+    params = router_module.FilterParams(
+        time_period=None,
+        start_date=end - timedelta(days=365),
+        end_date=end,
+        users=None,
+        projects=None,
+        repositories=None,
+        subscription_type=None,
+        project_origin=None,
+    )
+
+    with patch.object(router_module, "get_cli_analytics_storage", return_value=kept):
+        f = await _resolve_as_admin(params)
+
+    assert f.start_dt == end - timedelta(days=90)  # exact cutoff, never rounded
+    assert end - f.start_dt == timedelta(days=90)  # exactly the retention span
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("flag", "expected"), [(True, True), (False, False)])
 async def test_get_sessions_forwards_is_project_unattributed_to_the_resolved_filter(flag, expected):
     handler = MagicMock()
@@ -449,6 +486,7 @@ async def test_get_sessions_forwards_is_project_unattributed_to_the_resolved_fil
             framework=None,
             is_unattributed=False,
             branch=None,
+            is_branch_unattributed=False,
             is_project_unattributed=flag,
             personal_only=False,
         )
@@ -490,10 +528,17 @@ async def test_users_and_repositories_metadata_carry_the_handler_pricing(unprice
         patch.object(router_module.FilterParams, "resolve", fake_resolve),
     ):
         responses = [
-            await router_module.get_users(user=User(id="u1"), filters=_filter_params(), page=None, per_page=None),
-            await router_module.get_user_charts(user=User(id="u1"), filters=_filter_params()),
+            await router_module.get_users(user=_VIEWER, filters=_filter_params(), page=None, per_page=None),
+            await router_module.get_user_charts(user=_VIEWER, filters=_filter_params()),
             await router_module.get_repositories(
-                user=User(id="u1"), filters=_filter_params(), page=0, per_page=20, include_branches=False, search=None
+                user=_VIEWER,
+                filters=_filter_params(),
+                page=0,
+                per_page=20,
+                include_branches=False,
+                search=None,
+                is_project_unattributed=False,
+                unattributed_last=False,
             ),
         ]
 
@@ -517,6 +562,7 @@ _SESSIONS_KWARGS = {
     "framework": None,
     "is_unattributed": False,
     "branch": None,
+    "is_branch_unattributed": False,
     "is_project_unattributed": False,
 }
 
@@ -543,10 +589,10 @@ async def test_filtered_money_routes_metadata_carry_the_handler_pricing(route, h
     with (
         patch.object(router_module, "_ensure_enabled", return_value=None),
         patch.object(router_module, "_handler", return_value=handler),
-        patch.object(router_module, "_respond", side_effect=lambda payload, _: JSONResponse(payload)),
+        patch.object(router_module, "_respond", side_effect=lambda payload, _, exclude=None: JSONResponse(payload)),
         patch.object(router_module.FilterParams, "resolve", fake_resolve),
     ):
-        response = await getattr(router_module, route)(user=User(id="u1"), filters=_filter_params(), **kwargs)
+        response = await getattr(router_module, route)(user=_VIEWER, filters=_filter_params(), **kwargs)
 
     metadata = json.loads(response.body)["metadata"]
     assert (metadata["unpriced_models"], metadata["catalog_source"]) == (["", "mystery-model"], "litellm")
@@ -556,6 +602,7 @@ async def test_filtered_money_routes_metadata_carry_the_handler_pricing(route, h
 @pytest.mark.asyncio
 async def test_session_detail_metadata_carries_the_handler_pricing(storage):
     handler = MagicMock()
+    handler.authorize_session = AsyncMock(return_value=True)
     handler.get_session_detail = AsyncMock(
         return_value=({"start_time": "2026-09-23T00:00:00Z"}, ["", "mystery-model"], "litellm")
     )
@@ -563,7 +610,7 @@ async def test_session_detail_metadata_carries_the_handler_pricing(storage):
     with (
         patch.object(router_module, "_ensure_enabled", return_value=None),
         patch.object(router_module, "_handler", return_value=handler),
-        patch.object(router_module, "_respond", side_effect=lambda payload, _: JSONResponse(payload)),
+        patch.object(router_module, "_respond", side_effect=lambda payload, _, exclude=None: JSONResponse(payload)),
     ):
         response = await router_module.get_session_detail(user=_viewer(is_admin=True, admin_projects=[]), trace_id="t1")
 
@@ -580,3 +627,123 @@ async def test_subscription_type_and_project_origin_params_become_filter_values_
     assert f.subscription_types == ["corporate", "unknown"]
     assert f.project_origins == ["none", "other"]
     assert (f.scope.mode, f.scope.unrestricted, f.scope.admin_projects) == ("exclude", False, frozenset({"p"}))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False])
+async def test_get_repositories_resolves_with_is_project_unattributed(flag):
+    handler = MagicMock()
+    handler.get_repositories = AsyncMock(
+        return_value=({"rows": [], "pagination": {}}, MagicMock(unpriced=[], catalog_source="yaml"))
+    )
+    captured: dict = {}
+
+    async def fake_resolve(self, user, project_unattributed=False):
+        captured["project_unattributed"] = project_unattributed
+        end = datetime(2026, 9, 23, tzinfo=timezone.utc)
+        return router_module.LocalAnalyticsFilter(scope=EXCLUDE_SCOPE, start_dt=end - timedelta(days=1), end_dt=end)
+
+    with (
+        patch.object(router_module, "_ensure_enabled", return_value=None),
+        patch.object(router_module, "_handler", return_value=handler),
+        patch.object(router_module, "_respond", return_value=JSONResponse({})),
+        patch.object(router_module.FilterParams, "resolve", fake_resolve),
+    ):
+        await router_module.get_repositories(
+            user=User(id="u1"),
+            filters=_filter_params(),
+            page=None,
+            per_page=None,
+            include_branches=False,
+            search=None,
+            is_project_unattributed=flag,
+            unattributed_last=False,
+        )
+
+    assert captured["project_unattributed"] is flag
+    # unpaged: all repositories with nested branches, as before
+    assert handler.get_repositories.await_args.args[1:4] == (0, router_module.MAX_PER_PAGE, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False])
+async def test_get_repositories_forwards_unattributed_last_to_the_handler(flag):
+    handler = MagicMock()
+    handler.get_repositories = AsyncMock(
+        return_value=({"rows": [], "pagination": {}}, MagicMock(unpriced=[], catalog_source="yaml"))
+    )
+
+    async def fake_resolve(self, user, project_unattributed=False):
+        end = datetime(2026, 9, 23, tzinfo=timezone.utc)
+        return router_module.LocalAnalyticsFilter(scope=EXCLUDE_SCOPE, start_dt=end - timedelta(days=1), end_dt=end)
+
+    with (
+        patch.object(router_module, "_ensure_enabled", return_value=None),
+        patch.object(router_module, "_handler", return_value=handler),
+        patch.object(router_module, "_respond", return_value=JSONResponse({})),
+        patch.object(router_module.FilterParams, "resolve", fake_resolve),
+    ):
+        await router_module.get_repositories(
+            user=User(id="u1"),
+            filters=_filter_params(),
+            page=0,
+            per_page=10,
+            include_branches=False,
+            search="x",
+            is_project_unattributed=False,
+            unattributed_last=flag,
+        )
+
+    assert handler.get_repositories.await_args.args[1:] == (0, 10, False, "x", flag)
+
+
+def test_unattributed_last_defaults_to_false_on_the_repositories_route():
+    import inspect
+
+    param = inspect.signature(router_module.get_repositories).parameters["unattributed_last"]
+    assert param.default.default is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag", [True, False])
+async def test_get_projects_forwards_include_repositories_to_the_handler(flag):
+    handler = MagicMock()
+    handler.get_projects = AsyncMock(
+        return_value=({"rows": [], "pagination": {}}, MagicMock(unpriced=[], catalog_source="yaml"))
+    )
+
+    async def fake_resolve(self, user, project_unattributed=False):
+        end = datetime(2026, 9, 23, tzinfo=timezone.utc)
+        return router_module.LocalAnalyticsFilter(scope=EXCLUDE_SCOPE, start_dt=end - timedelta(days=1), end_dt=end)
+
+    with (
+        patch.object(router_module, "_ensure_enabled", return_value=None),
+        patch.object(router_module, "_handler", return_value=handler),
+        patch.object(router_module, "_respond", return_value=JSONResponse({})),
+        patch.object(router_module.FilterParams, "resolve", fake_resolve),
+    ):
+        await router_module.get_projects(
+            user=User(id="u1"),
+            filters=_filter_params(),
+            page=0,
+            per_page=10,
+            search="x",
+            include_branches=True,
+            include_repositories=flag,
+        )
+
+    assert handler.get_projects.await_args.args[1:] == (0, 10, "x", True, flag)
+
+
+def test_include_repositories_defaults_to_true_on_the_projects_route():
+    import inspect
+
+    param = inspect.signature(router_module.get_projects).parameters["include_repositories"]
+    assert param.default.default is True
+
+
+def test_the_projects_response_serves_both_modes_with_one_row_model():
+    from codemie.rest_api.models.cli_analytics import LocalAnalyticsProjectRow
+
+    assert LocalAnalyticsProjectRow.model_fields["repositories"].default is None
+    assert not LocalAnalyticsProjectRow.model_fields["repositories"].is_required()

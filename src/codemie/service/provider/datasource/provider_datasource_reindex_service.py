@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Dict, Optional
-
 from codemie.rest_api.security.user import User
 from codemie.rest_api.models.provider import Provider
 from codemie.rest_api.models.index import IndexInfo
@@ -32,7 +30,7 @@ class ProviderDatasourceReindexService(ProviderDatasourceBaseService):
 
     STARTED_MESSAGE_TEMPLATE = "Reindexing of {} has started in the background"
 
-    def __init__(self, datasource: IndexInfo, user: User, values: Optional[Dict] = None):
+    def __init__(self, datasource: IndexInfo, user: User, values: dict | None = None):
         self.datasource = datasource
         self.values = values
         self.provider = Provider.get_by_id(datasource.provider_fields.provider_id)

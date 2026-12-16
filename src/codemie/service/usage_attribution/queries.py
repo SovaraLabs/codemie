@@ -28,9 +28,16 @@ All requests are read-only aggregations (``size: 0``). Who pays is decided per r
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
+from codemie.service.spend.coverage import TimeRange
 from codemie.service.usage_attribution.constants import (
+    CHANNEL_CLI,
+    CHANNEL_WEB,
+    CHARGED_BACK,
+    NO_CUSTOMER,
+    PERSONAL,
+    SHARED_NO_BUDGET,
     EDIT_TOOL_PATTERNS,
     F_ASSISTANT,
     F_BRANCH,
@@ -50,6 +57,7 @@ from codemie.service.usage_attribution.constants import (
     F_PROJECT,
     F_PROMPTS,
     F_REPOSITORY,
+    F_REQUEST_ID,
     F_SESSION,
     F_SKILLS_PROJECT,
     F_TOOL_NAMES,
@@ -122,17 +130,22 @@ def money() -> dict:
 def card(field: str, precision: int | None = None) -> dict:
     body: dict[str, Any] = {"field": field}
     if precision:
+        # A0 sizing has a single bucket per metric and can reuse dictionary ordinals.
         body["precision_threshold"] = precision
+    else:
+        # Avoid session dictionary bitsets for every nested repository bucket.
+        body["execution_hint"] = "direct"
     return {"cardinality": body}
 
 
-def terms(
+def terms(  # noqa: PLR0913 - collect_mode joins a signature that was already over the limit
     field: str,
     size: int,
     part: Part = None,
     order: str | None = "spend",
     include: Any = None,
     missing: str | None = None,
+    collect_mode: Literal["breadth_first", "depth_first"] | None = None,
 ) -> dict:
     t: dict[str, Any] = {"field": field, "size": max(1, int(size))}
     if missing is not None:
@@ -143,6 +156,8 @@ def terms(
         t["include"] = {"partition": part[0], "num_partitions": part[1]}
     if include is not None:
         t["include"] = include
+    if collect_mode:
+        t["collect_mode"] = collect_mode
     return t
 
 
@@ -182,21 +197,93 @@ def who_pays_filters(shared: list[str]) -> dict[str, dict]:
     cust_project = {"prefix": {F_CUSTOMER: PROJECT_CUSTOMER_PREFIX}}
     personal = personal_clause(shared)
     return {
-        "charged_back": {"bool": {"filter": [cust_project], "must_not": [has_fb()]}},
-        "shared_no_budget": {
+        CHARGED_BACK: {"bool": {"filter": [cust_project], "must_not": [has_fb()]}},
+        SHARED_NO_BUDGET: {
             "bool": {
                 "should": [has_fb(), {"bool": {"filter": [cust_exists], "must_not": [cust_project, personal]}}],
                 "minimum_should_match": 1,
             }
         },
-        "personal": {"bool": {"filter": [cust_exists, personal], "must_not": [cust_project, has_fb()]}},
-        "no_customer": {"bool": {"must_not": [cust_exists, has_fb()]}},
+        PERSONAL: {"bool": {"filter": [cust_exists, personal], "must_not": [cust_project, has_fb()]}},
+        NO_CUSTOMER: {"bool": {"must_not": [cust_exists, has_fb()]}},
+    }
+
+
+#: Per channel, in precedence order: a classification sub-aggregation's alias and the who-pays category it means.
+CLASSIFICATION_ALIASES = {
+    CHANNEL_CLI: (("cb", CHARGED_BACK), ("sh", SHARED_NO_BUDGET), ("pr", PERSONAL), ("nc", NO_CUSTOMER)),
+    # Fallback first: a fallback record is paid inside its shared project however its project is funded.
+    CHANNEL_WEB: (("fb", SHARED_NO_BUDGET), ("fd", CHARGED_BACK), ("sh", SHARED_NO_BUDGET), ("pr", PERSONAL)),
+}
+
+
+def funded_clause(fplan: dict[str, Any]) -> dict:
+    """Records a project's platform budget paid for: a funded member, inside their funded intervals (funding.py)."""
+    should: list[dict] = [
+        {"bool": {"filter": [{"term": {F_PROJECT: project}}, {"terms": {F_USER_ID: uids}}]}}
+        for project, uids in sorted((fplan.get("full") or {}).items())
+    ]
+    for project, uids, intervals in fplan.get("groups") or []:
+        in_time = [{"range": {F_TS: {"gte": a, "lt": b, "format": "epoch_millis"}}} for a, b in intervals]
+        should.append(
+            {
+                "bool": {
+                    "filter": [
+                        {"term": {F_PROJECT: project}},
+                        {"terms": {F_USER_ID: uids}},
+                        {"bool": {"should": in_time, "minimum_should_match": 1}},
+                    ]
+                }
+            }
+        )
+    return {"bool": {"should": should, "minimum_should_match": 1}} if should else {"match_none": {}}
+
+
+def _web_classification_filters(shared: list[str], fplan: dict[str, Any]) -> dict[str, dict]:
+    funded = funded_clause(fplan)
+    return {
+        "fb": has_fb(),
+        "fd": {"bool": {"filter": [no_fb(), funded]}},
+        "sh": {"bool": {"filter": [no_fb(), shared_clause(shared)]}},
+        "pr": {"bool": {"filter": [no_fb(), personal_clause(shared)]}},
+    }
+
+
+def _channel_query(channel: str, start: datetime, end: datetime) -> dict:
+    return cli_query(start, end) if channel == CHANNEL_CLI else web_query(start, end)
+
+
+def request_classification_body(
+    window: TimeRange, shared: list[str], channel: str, request_ids: list[str], fplan: dict[str, Any]
+) -> dict:
+    """Classify a bounded batch of ledger IDs, including all matching records for each ID."""
+    if channel == CHANNEL_CLI:
+        filters = who_pays_filters(shared)
+        sub = {alias: {"filter": filters[key]} for alias, key in CLASSIFICATION_ALIASES[CHANNEL_CLI]}
+    else:
+        sub = {alias: {"filter": clause} for alias, clause in _web_classification_filters(shared, fplan or {}).items()}
+    query = _channel_query(channel, window.start, window.end)
+    query["bool"]["filter"].append({"terms": {F_REQUEST_ID: request_ids}})
+    return {
+        "size": 0,
+        "query": query,
+        "aggs": {
+            "requests": {
+                "terms": {
+                    "field": F_REQUEST_ID,
+                    "size": len(request_ids),
+                    "include": request_ids,
+                    "execution_hint": "map",
+                },
+                "aggs": sub,
+            }
+        },
     }
 
 
 def wp_aggs(shared: list[str], names: tuple[str, ...] = ("cb", "sh", "nc")) -> dict:
     filters = who_pays_filters(shared)
-    by_alias = {"cb": filters["charged_back"], "sh": filters["shared_no_budget"], "nc": filters["no_customer"]}
+    by_alias = {"cb": filters[CHARGED_BACK], "sh": filters[SHARED_NO_BUDGET], "nc": filters[NO_CUSTOMER]}
     return {n: {"filter": by_alias[n], "aggs": {"s": sum_money()}} for n in names}
 
 
@@ -216,24 +303,37 @@ def day_runtime_field(body: dict) -> dict:
 # ---------------------------------------------------------------------------------------------------------------------
 # A0, A1: sizes and totals
 # ---------------------------------------------------------------------------------------------------------------------
-def cards_body(start: datetime, end: datetime, shared: list[str]) -> dict:
-    cli = {
-        "users": card(F_USER_ID, 40000),
-        "repos": card(F_REPOSITORY, 40000),
-        "spend": sum_money(),
-        "shared": {"filter": shared_clause(shared), "aggs": {"projects": card(F_PROJECT, 40000)}},
+def sizing_queries(start: datetime, end: datetime, shared: list[str]) -> dict[str, dict]:
+    """Separate A0 searches so the time and metric filter narrow each cardinality at collection time."""
+
+    def sizing(query: dict, **aggs: dict) -> dict:
+        return {"size": 0, "query": query, "aggs": aggs}
+
+    return {
+        "cli": sizing(
+            cli_query(start, end),
+            users=card(F_USER_ID, 40000),
+            repos=card(F_REPOSITORY, 40000),
+            shared={"filter": shared_clause(shared), "aggs": {"projects": card(F_PROJECT, 40000)}},
+        ),
+        "tools": sizing(base(start, end, q_metric(METRIC_CLI_TOOLS)), users=card(F_USER_ID, 40000)),
+        "sessions": sizing(base(start, end, q_metric(METRIC_CLI_SESSION)), users=card(F_USER_ID, 40000)),
+        "web": sizing(web_query(start, end), users=card(F_USER_ID, 40000), projects=card(F_PROJECT, 40000)),
+        "fb": sizing(base(start, end, has_fb()), projects=card(F_FALLBACK, 40000)),
     }
-    aggs = {
-        "cli": {"filter": {"bool": {"filter": [q_metric(METRIC_CLI_PROXY), q_cli(True)]}}, "aggs": cli},
-        "tools": {"filter": q_metric(METRIC_CLI_TOOLS), "aggs": {"users": card(F_USER_ID, 40000)}},
-        "sessions": {"filter": q_metric(METRIC_CLI_SESSION), "aggs": {"users": card(F_USER_ID, 40000)}},
-        "web": {
-            "filter": q_metric(*WEB_METRICS.values()),
-            "aggs": {"users": card(F_USER_ID, 40000), "projects": card(F_PROJECT, 40000), "spend": sum_money()},
-        },
-        "fb": {"filter": has_fb(), "aggs": {"projects": card(F_FALLBACK, 40000)}},
+
+
+def totals_breakdown_body(start: datetime, end: datetime) -> dict:
+    """The spend categories that the totals endpoint still reads from Elasticsearch."""
+    sources = {
+        "other_proxy": {"bool": {"filter": [q_metric(METRIC_CLI_PROXY), q_cli(False)]}},
+        **{f"web_{kind}": q_metric(metric) for kind, metric in WEB_METRICS.items()},
     }
-    return {"size": 0, "query": base(start, end), "aggs": aggs}
+    return {
+        "size": 0,
+        "query": base(start, end, {"bool": {"should": list(sources.values()), "minimum_should_match": 1}}),
+        "aggs": {"source": {"filters": {"filters": sources}, "aggs": money()}},
+    }
 
 
 def totals_body(start: datetime, end: datetime, shared: list[str]) -> dict:
@@ -278,7 +378,12 @@ def web_funding_aggs(fplan: dict[str, Any]) -> dict:
             "aggs": {
                 "p": {
                     "terms": terms(F_PROJECT, len(projects), order=None),
-                    "aggs": {"u": {"terms": terms(F_USER_ID, FUNDED_MEMBERS_MAX, order=None), "aggs": money()}},
+                    "aggs": {
+                        "u": {
+                            "terms": terms(F_USER_ID, FUNDED_MEMBERS_MAX, order=None, collect_mode="breadth_first"),
+                            "aggs": money(),
+                        }
+                    },
                 }
             },
         }
@@ -311,24 +416,16 @@ def web_funding_aggs(fplan: dict[str, Any]) -> dict:
             "aggs": {
                 "g": {
                     "filters": {"filters": filters},
-                    "aggs": {"u": {"terms": terms(F_USER_ID, size, order=None), "aggs": money()}},
+                    "aggs": {
+                        "u": {
+                            "terms": terms(F_USER_ID, size, order=None, collect_mode="breadth_first"),
+                            "aggs": money(),
+                        }
+                    },
                 }
             },
         }
     return aggs
-
-
-def web_pay_body(start: datetime, end: datetime, shared: list[str], fplan: dict[str, Any]) -> dict:
-    """Web Platform who pays for /totals: fallback records, records in personal and in shared projects, and the
-    funding of the shared ones (funding.py)."""
-    aggs: dict[str, Any] = {
-        "fb": {"filter": has_fb(), "aggs": money()},
-        "personal": {"filter": {"bool": {"filter": [no_fb(), personal_clause(shared)]}}, "aggs": money()},
-        "shared": {"filter": {"bool": {"filter": [no_fb(), shared_clause(shared)]}}, "aggs": money()},
-    }
-    if fplan["projects"]:
-        aggs.update(web_funding_aggs(fplan))
-    return {"size": 0, "query": web_query(start, end), "aggs": aggs}
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -340,9 +437,19 @@ def persons_body(start: datetime, end: datetime, shared: list[str], part: Part, 
         "spend": sum_money(),
         # Records without a repository field join the empty value: no repository, not outside the limits.
         "repos": {"terms": terms(F_REPOSITORY, repos, missing=""), "aggs": dict(money(), **wp_aggs(shared))},
-        "projects": {"terms": terms(F_PROJECT, 3), "aggs": dict(money(), **wp_aggs(shared, ("cb", "sh")))},
-        # Since release 2.57.0 a record paid personally carries the person's own project; the project it was aimed at
-        # is kept only in budget_fallback_from (since EPMCDME-16625: a member's project or the default project).
+        # A record paid personally after its project could not pay counts in "fallback", whichever project it names,
+        # so "sh" leaves it out (since EPMCDME-16625 the fallback is from a member's project or the default project).
+        "projects": {
+            "terms": terms(F_PROJECT, 3),
+            "aggs": dict(
+                money(),
+                **wp_aggs(shared, ("cb",)),
+                sh={
+                    "filter": {"bool": {"filter": [who_pays_filters(shared)[SHARED_NO_BUDGET], no_fb()]}},
+                    "aggs": {"s": sum_money()},
+                },
+            ),
+        },
         "fallback": {"filter": has_fb(), "aggs": {"t": {"terms": terms(F_FALLBACK, 3), "aggs": money()}}},
     }
     sub.update(wp_aggs(shared))
@@ -359,8 +466,6 @@ def values_body(start: datetime, end: datetime, shared: list[str], part: Part, s
     projects would otherwise always be personal ones, hiding the shared (and budgeted) projects it is used in."""
     sub: dict[str, Any] = {
         "spend": sum_money(),
-        "people": card(F_USER_ID),
-        "sessions": card(F_SESSION),
         "personal": {
             "filter": {"bool": {"filter": [personal_clause(shared)], "must_not": [has_fb()]}},
             "aggs": {"s": sum_money()},
@@ -397,7 +502,7 @@ def tools_body(start: datetime, end: datetime, part: Part, size: int, repos: int
     }
     body["aggs"] = {
         "users": {
-            "terms": terms(F_USER_ID, size, part, order=None),
+            "terms": terms(F_USER_ID, size, part, order=None, collect_mode="breadth_first"),
             "aggs": {"repos": {"terms": terms(F_REPOSITORY, repos, order=None), "aggs": sub}},
         }
     }
@@ -417,7 +522,7 @@ def sessions_body(start: datetime, end: datetime, framework_regex: str, part: Pa
         "query": base(start, end, q_metric(METRIC_CLI_SESSION)),
         "aggs": {
             "users": {
-                "terms": terms(F_USER_ID, size, part, order=None),
+                "terms": terms(F_USER_ID, size, part, order=None, collect_mode="breadth_first"),
                 "aggs": {"repos": {"terms": terms(F_REPOSITORY, repos, order=None), "aggs": sub}},
             }
         },
@@ -485,8 +590,6 @@ def _shared_subs(shared: list[str], fallback_records: bool, repos: int) -> dict:
         "people_n": card(F_USER_ID),
         "repos": {"terms": terms(F_REPOSITORY, repos), "aggs": repo_sub},
         "people": {"terms": terms(F_USER_ID, 10), "aggs": dict(money(), **name_agg())},
-        "clients": {"terms": terms(F_CLIENT, 6), "aggs": dict(money(), sessions=card(F_SESSION))},
-        "models": {"terms": terms(F_MODEL, 6), "aggs": money()},
     }
     if not fallback_records:
         sub.update(wp_aggs(shared, ("cb", "sh")))
@@ -510,7 +613,35 @@ def shared_cli_fb_body(start: datetime, end: datetime, shared: list[str], part: 
     return {
         "size": 0,
         "query": cli_query(start, end, has_fb()),
-        "aggs": {"projects": {"terms": terms(F_FALLBACK, size, part), "aggs": _shared_subs(shared, True, repos)}},
+        "aggs": {
+            "projects": {
+                "terms": terms(F_FALLBACK, size, part, collect_mode="breadth_first"),
+                "aggs": _shared_subs(shared, True, repos),
+            }
+        },
+    }
+
+
+def project_cli_detail_body(start: datetime, end: datetime, project: str, *, include_direct: bool = True) -> dict:
+    """CLI client and model breakdowns for one project, with the two payment paths ranked separately."""
+    sides = {
+        "f": {"bool": {"filter": [has_fb(), {"term": {F_FALLBACK: project}}]}},
+    }
+    if include_direct:
+        sides["p"] = {"bool": {"filter": [no_fb(), {"term": {F_PROJECT: project}}]}}
+    return {
+        "size": 0,
+        "query": cli_query(start, end, {"bool": {"should": list(sides.values()), "minimum_should_match": 1}}),
+        "aggs": {
+            side: {
+                "filter": clause,
+                "aggs": {
+                    "clients": {"terms": terms(F_CLIENT, 6), "aggs": dict(money(), sessions=card(F_SESSION))},
+                    "models": {"terms": terms(F_MODEL, 6), "aggs": money()},
+                },
+            }
+            for side, clause in sides.items()
+        },
     }
 
 

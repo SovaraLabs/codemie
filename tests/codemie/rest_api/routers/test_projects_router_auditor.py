@@ -18,14 +18,18 @@ from contextlib import asynccontextmanager
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import pytest
 
+from codemie.rest_api.routers.projects._list_query import ProjectListQuery
 from codemie.configs import config
 from codemie.rest_api.security.user import User
 from codemie.service.budget.budget_enums import BudgetCategory
 from codemie.service.spend.coverage import SpendResult
 from codemie.service.spend.ledger import ProjectHolder
+
+PROJECT_INSTANCE_ID = UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c")
 
 
 @asynccontextmanager
@@ -40,7 +44,7 @@ def budget_management_enabled():
 
 
 def _make_auditor():
-    with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(config, 'ENV', 'dev'):
         return User(
             id="aud-1",
             email="aud@example.com",
@@ -78,7 +82,7 @@ class TestProjectsRouterAuditor:
         """Regular user without project admin should not see spending."""
         from codemie.service.project.project_spending_service import can_see_project_spending
 
-        with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+        with patch.object(config, 'ENV', 'dev'):
             regular = User(
                 id="reg-1",
                 username="reg",
@@ -98,50 +102,46 @@ class TestProjectsRouterAuditorRouteLevel:
     or evaluate the inline can_access disjunction).
     """
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
-    async def test_list_projects_passes_is_admin_true_for_auditor(
-        self, mock_visibility_service, mock_get_session, mock_config
-    ):
+    async def test_list_projects_passes_is_admin_true_for_auditor(self, mock_visibility_service, mock_get_session):
         from codemie.rest_api.routers.projects.crud import list_projects
 
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_get_session.return_value.__enter__.return_value = MagicMock()
         mock_visibility_service.list_visible_projects_paginated.return_value = ([], 0)
 
         await list_projects(
-            search=None,
-            page=0,
-            per_page=20,
-            include_counters=True,
-            include_spending=False,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            sort_by=None,
-            sort_order="asc",
-            cost_center_ids=None,
+            query=ProjectListQuery(
+                search=None,
+                page=0,
+                per_page=20,
+                include_counters=True,
+                include_spending=False,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                sort_by=None,
+                sort_order="asc",
+                cost_center_ids=None,
+            ),
             user=_make_auditor(),
         )
 
         call_kwargs = mock_visibility_service.list_visible_projects_paginated.call_args.kwargs
         assert call_kwargs["is_admin"] is True
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.rest_api.routers.projects.crud.get_session")
     @patch("codemie.rest_api.routers.projects.crud.project_visibility_service")
     @pytest.mark.anyio
-    async def test_get_project_detail_passes_is_admin_true_for_auditor(
-        self, mock_visibility_service, mock_get_session, mock_config
-    ):
+    async def test_get_project_detail_passes_is_admin_true_for_auditor(self, mock_visibility_service, mock_get_session):
         from codemie.rest_api.routers.projects.crud import get_project_detail
 
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_get_session.return_value.__enter__.return_value = MagicMock()
         mock_visibility_service.get_visible_project_with_members.return_value = {
             "name": "some-project",
+            "project_instance_id": PROJECT_INSTANCE_ID,
             "description": None,
             "project_type": "shared",
             "created_by": "owner-1",
@@ -161,7 +161,6 @@ class TestProjectsRouterAuditorRouteLevel:
         call_kwargs = mock_visibility_service.get_visible_project_with_members.call_args.kwargs
         assert call_kwargs["is_admin"] is True
 
-    @patch("codemie.rest_api.routers.projects._common.config")
     @patch("codemie.service.project.project_spending_service.spend_service")
     @patch("codemie.service.project.project_spending_service.project_budget_assignment_repository")
     @patch("codemie.service.project.project_spending_service.get_async_session")
@@ -175,7 +174,6 @@ class TestProjectsRouterAuditorRouteLevel:
         mock_get_async_session,
         mock_project_budget_repo,
         mock_spend_service,
-        mock_config,
     ):
         """EPMCDME-10930 spec 5.2: GET /v1/projects/{name}?include_spending=true actually
         returns spending data for a pure auditor (not just is_admin=True passed downstream).
@@ -185,10 +183,10 @@ class TestProjectsRouterAuditorRouteLevel:
         mock_project_budget_repo.get_removed_budget_summaries_for_projects = AsyncMock(return_value={})
         mock_project_budget_repo.get_assigned_budget_summaries_for_projects = AsyncMock(return_value={})
 
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_get_session.return_value.__enter__.return_value = MagicMock()
         mock_visibility_service.get_visible_project_with_members.return_value = {
             "name": "some-project",
+            "project_instance_id": PROJECT_INSTANCE_ID,
             "description": None,
             "project_type": "shared",
             "created_by": "owner-1",

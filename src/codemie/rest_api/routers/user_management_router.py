@@ -48,6 +48,7 @@ from codemie.rest_api.security.authentication import (
     maintainer_access_only,
     project_admin_or_admin_user_detail_access,
 )
+from codemie.rest_api.security.idp_lock import require_no_idp_lock
 from codemie.rest_api.security.user import User
 from codemie.service.budget.feature_gate import ensure_budget_management_enabled
 from codemie.service.budget.budget_service import budget_service
@@ -56,8 +57,6 @@ from codemie.service.user.user_access_service import user_access_service
 from codemie.service.user.user_management_service import UserManagementService, user_management_service
 from codemie.service.user.user_remap_service import UserRemapService
 
-
-_USER_MGMT_NOT_ENABLED = "User management not enabled"
 
 router = APIRouter(
     tags=["user-management"],
@@ -155,9 +154,6 @@ def list_users(
     Page is 0-indexed (page=0 is first page).
     Includes projects array for each user (optimized with JOIN query).
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     try:
         parsed_filters = json.loads(filters) if filters else {}
     except json.JSONDecodeError:
@@ -179,6 +175,7 @@ def list_users(
         per_page=per_page,
         search=search,
         filters=list_filters,
+        is_privileged=user.is_admin_or_maintainer or getattr(user, "is_auditor", False),
         sort_by=sort_by,
         sort_order=sort_order,
     )
@@ -197,9 +194,6 @@ def get_user(
     Story 10: Filters personal projects based on visibility rules.
     Story 18: Project admins can view users in projects they admin (with filtered projects array).
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     # Story 18: Pass is_project_admin flag to service for response filtering
     # Use is_admin explicitly to match service expectations
     is_admin = user.is_admin_or_maintainer or getattr(user, "is_auditor", False)
@@ -208,15 +202,17 @@ def get_user(
 
 
 @router.post("", response_model=CodeMieUserDetail)
-def create_user(data: UserCreateRequest, user: User = Depends(authenticate), _: None = Depends(admin_access_only)):
+def create_user(
+    data: UserCreateRequest,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
+):
     """Create a new local user
 
     SuperAdmin only.
     Only available in local auth mode.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="User creation only available in local auth mode")
 
@@ -229,12 +225,16 @@ def create_user(data: UserCreateRequest, user: User = Depends(authenticate), _: 
         is_maintainer=data.is_maintainer,
         is_auditor=data.is_auditor,
         actor_user_id=user.id,
+        actor=user,
     )
 
 
 @router.put("/{user_id}", response_model=CodeMieUserDetail)
 def update_user(
-    user_id: str, data: UserUpdateRequest, user: User = Depends(authenticate), _: None = Depends(admin_access_only)
+    user_id: str,
+    data: UserUpdateRequest,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
 ):
     """Update user details
 
@@ -244,16 +244,14 @@ def update_user(
     - name, picture: Always editable
     - email: Local mode only (IDP mode rejects)
     - username: Immutable (always rejected)
-    - user_type: Local mode only, 'regular' or 'external'
-    - is_admin: Subject to revocation protection
+    - user_type: Admin-only, editable in all auth modes; 'regular', 'external', or 'service_account'
+    - is_maintainer, is_auditor: Platform roles, always editable by admin
+    - is_admin: editable by a maintainer, except in IDP managed mode where the identity provider owns it
     - project_limit: Subject to validation rules
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_management_service.update_user_fields(
         user_id=user_id,
-        actor_user_id=user.id,
+        actor_user=user,
         name=data.name,
         picture=data.picture,
         email=data.email,
@@ -276,37 +274,38 @@ def remap_user(data: UserRemapRequest, user: User = Depends(authenticate), _: No
     columns, JSONB CreatedByUser blobs, username-only columns) from old_user_id to
     new_user_id in one atomic transaction.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
-    return UserRemapService.remap_user_flow(data.old_user_id, data.new_user_id, user.id)
+    return UserRemapService.remap_user_flow(data.old_user_id, data.new_user_id, user)
 
 
 @router.delete("/{user_id}")
-def deactivate_user(user_id: str, user: User = Depends(authenticate), _: None = Depends(admin_access_only)):
+def deactivate_user(
+    user_id: str,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
+):
     """Deactivate (soft delete) a user
 
     Super admins and maintainers only; only a maintainer can deactivate a maintainer.
     Cannot deactivate your own account, the last SuperAdmin or the last maintainer.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
-    return user_management_service.deactivate_user_flow(user_id, user.id)
+    return user_management_service.deactivate_user_flow(user_id, user)
 
 
 @router.post("/{user_id}/reactivate", response_model=CodeMieUserDetail)
-def reactivate_user(user_id: str, user: User = Depends(authenticate), _: None = Depends(admin_access_only)):
+def reactivate_user(
+    user_id: str,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
+):
     """Reactivate a deactivated user
 
     Super admins and maintainers only; only a maintainer can reactivate a maintainer.
     Cannot reactivate your own account. Restores the active flag and adds the user's share
     on project budgets created while they were deactivated; memberships and roles are untouched.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
-    return user_management_service.reactivate_user_flow(user_id, user.id)
+    return user_management_service.reactivate_user_flow(user_id, user)
 
 
 @router.put("/{user_id}/password")
@@ -315,14 +314,12 @@ def admin_change_password(
     data: AdminPasswordChangeRequest,
     user: User = Depends(authenticate),
     _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Change user password (admin override, no current password required)
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return password_management_service.admin_change_password_flow(
         user_id=user_id, new_password=data.new_password, actor_user_id=user.id
     )
@@ -341,9 +338,6 @@ def get_user_projects(
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     result = user_access_service.get_user_projects_list(user_id)
 
     # Convert to response model
@@ -352,15 +346,16 @@ def get_user_projects(
 
 @router.post("/{user_id}/projects")
 def add_project_access(
-    user_id: str, data: ProjectAccessRequest, user: User = Depends(authenticate), _: None = Depends(admin_access_only)
+    user_id: str,
+    data: ProjectAccessRequest,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Grant project access to user
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.grant_project_access(
         user_id=user_id, project_name=data.project_name, is_project_admin=data.is_project_admin, actor=user
     )
@@ -373,14 +368,12 @@ def update_project_access(
     data: ProjectAccessUpdateRequest,
     user: User = Depends(authenticate),
     _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Update user's project admin status
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.update_user_project_access(
         user_id=user_id, project_name=project_name, is_project_admin=data.is_project_admin, actor=user
     )
@@ -388,15 +381,16 @@ def update_project_access(
 
 @router.delete("/{user_id}/projects/{project_name}")
 def remove_project_access(
-    user_id: str, project_name: str, user: User = Depends(authenticate), _: None = Depends(admin_access_only)
+    user_id: str,
+    project_name: str,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Remove user's project access
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.revoke_project_access(user_id=user_id, project_name=project_name, actor=user)
 
 
@@ -411,9 +405,6 @@ def set_default_project(
 
     Admin or maintainer only. Rejects if the user is not a member of project_name.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.set_default_project(user_id=user_id, project_name=project_name, actor=user)
 
 
@@ -428,9 +419,6 @@ def clear_default_project(
 
     Admin or maintainer only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.clear_default_project(user_id=user_id, project_name=project_name, actor=user)
 
 
@@ -447,9 +435,6 @@ def get_user_knowledge_bases(
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     result = user_access_service.get_user_knowledge_bases_list(user_id)
 
     # Convert to response model
@@ -462,28 +447,27 @@ def add_knowledge_base_access(
     data: KnowledgeBaseAccessRequest,
     user: User = Depends(authenticate),
     _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Grant knowledge base access to user
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.grant_kb_access(user_id=user_id, kb_name=data.kb_name, actor_user_id=user.id)
 
 
 @router.delete("/{user_id}/knowledge-bases/{kb_name}")
 def remove_knowledge_base_access(
-    user_id: str, kb_name: str, user: User = Depends(authenticate), _: None = Depends(admin_access_only)
+    user_id: str,
+    kb_name: str,
+    user: User = Depends(authenticate),
+    _: None = Depends(admin_access_only),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Remove user's knowledge base access
 
     SuperAdmin only.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
-
     return user_access_service.revoke_kb_access(user_id=user_id, kb_name=kb_name, actor_user_id=user.id)
 
 
@@ -504,8 +488,6 @@ async def bulk_set_user_budgets(
     Mirrors PUT /{user_id}/budgets but applies the same assignment map to all
     supplied user IDs. Pass null to clear a category assignment.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
     require_litellm_enabled()
     ensure_budget_management_enabled()
     async with get_async_session() as session:
@@ -513,7 +495,7 @@ async def bulk_set_user_budgets(
             session=session,
             user_ids=data.user_ids,
             assignments=data.assignments,
-            actor_id=user.id,
+            actor=user,
         )
         await session.commit()
 
@@ -529,8 +511,6 @@ async def get_user_budgets(
     Maintainer or Auditor access (EPMCDME-10930). Requires LiteLLM to be enabled.
     Returns an empty list if no assignments exist.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
     require_litellm_enabled()
     ensure_budget_management_enabled()
     async with get_async_session() as session:
@@ -562,8 +542,6 @@ async def reset_user_budget_spending(
     Pass specific categories in the request body to reset only those; omit the field
     or send an empty list to reset all active budget categories for the user.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
     require_litellm_enabled()
     ensure_budget_management_enabled()
     async with get_async_session() as session:
@@ -591,8 +569,6 @@ async def set_user_budgets(
     Pass null to clear an existing assignment for the category.
     Categories not present in the request are left unchanged.
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message=_USER_MGMT_NOT_ENABLED)
     require_litellm_enabled()
     ensure_budget_management_enabled()
     async with get_async_session() as session:
@@ -600,6 +576,6 @@ async def set_user_budgets(
             session=session,
             user_id=user_id,
             assignments=data.assignments,
-            actor_id=user.id,
+            actor=user,
         )
         await session.commit()

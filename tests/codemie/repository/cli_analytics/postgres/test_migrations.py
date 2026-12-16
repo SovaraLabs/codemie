@@ -24,6 +24,7 @@ from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy.exc import InvalidRequestError
 
 from codemie.repository.cli_analytics.postgres import ingestor, migrations, rollups
 from codemie.repository.cli_analytics.postgres.settings import AnalyticsPgSettings
@@ -95,7 +96,7 @@ def test_alembic_upgrades_one_revision_at_a_time_ending_at_the_head_on_that_conn
 
     targets = [call.args[1] for call in upgrade.call_args_list]
     assert len(targets) > 3 and len(set(targets)) == len(targets)
-    assert targets[0] == "a1c1a0000001" and targets[-1] == "a1c1a0000011"  # the first and the head
+    assert targets[0] == "a1c1a0000001" and targets[-1] == "a1c1a0000023"  # the first and the head
     assert targets.index("a1c1a0000010") < targets.index("a1c1a0000011")  # main's publication contract first
     cfg = upgrade.call_args.args[0]
     assert cfg.attributes == {"connection": connection, "schema": "codemie_analytics"}
@@ -228,6 +229,222 @@ def test_schema_extension_avoids_forbidden_constructs(forbidden: str) -> None:
 
 INITIAL_SCHEMA = _load_revision("a1c1a0000001_cli_analytics_initial_schema.py")
 SESSION_TITLE = _load_revision("a1c1a0000009_cli_analytics_session_title.py")
+SUBAGENT_LISTING = _load_revision("a1c1a0000018_cli_analytics_subagent_listing.py")
+RESET_ZERO_LINES = _load_revision("a1c1a0000019_cli_analytics_reset_zero_lines_activity.py")
+
+
+def test_subagent_listing_revision_adds_the_partial_index_and_the_flag() -> None:
+    assert (SUBAGENT_LISTING.revision, SUBAGENT_LISTING.down_revision) == ("a1c1a0000018", "a1c1a0000017")
+    column, backfill = (_normalized(s) for s in SUBAGENT_LISTING.UPGRADE)
+    # hook_events is partitioned: no CONCURRENTLY on the parent; the partitions' indexes are built that way.
+    assert _normalized(SUBAGENT_LISTING.PARENT_INDEX) == (
+        "CREATE INDEX IF NOT EXISTS hook_events_subagent_start ON ONLY hook_events (agent_id) "
+        "WHERE event_type = 'agent.subagent.start'"
+    )
+    assert "ONLY" not in _normalized(SUBAGENT_LISTING.PLAIN_INDEX)
+    assert column == "ALTER TABLE session_dims ADD COLUMN IF NOT EXISTS is_subagent boolean"
+    assert backfill.startswith(
+        "UPDATE session_dims d SET is_subagent = true WHERE d.session_id IN ( SELECT t.session_id"
+    )
+    assert "t.is_subagent IS DISTINCT FROM true" in backfill and backfill.endswith("LIMIT :batch)")
+    assert SUBAGENT_LISTING.DOWNGRADE == [
+        "DROP INDEX IF EXISTS hook_events_subagent_start",
+        "ALTER TABLE session_dims DROP COLUMN IF EXISTS is_subagent",
+    ]
+
+
+def test_the_subagent_backfill_applies_the_rule_of_the_start_event_the_code_applies() -> None:
+    from codemie.repository.cli_analytics.postgres.hook_row_sql import names_subagent_session
+
+    assert _normalized(names_subagent_session("sh")) in _normalized(SUBAGENT_LISTING.BACKFILL)
+
+
+class _RecordingConnection:
+    """A connection that records what a revision does to it, in order, and answers the index build's catalog probes.
+
+    Like SQLAlchemy's Connection, a statement autobegins a Transaction object, also under AUTOCOMMIT, and the
+    isolation level may not change while one is open (InvalidRequestError)."""
+
+    def __init__(self, partitions: list[list[tuple[str, str]]] | None = None, flagged: list[int] | None = None) -> None:
+        self.log: list[str] = []
+        self._flagged = list(flagged or [0])
+        self._partitions = partitions
+        self._passes = 0
+        self.default_isolation_level = "READ COMMITTED"
+        self._in_transaction = True  # the runner hands the revision a connection with a transaction open
+
+    def execute(self, statement, *args):
+        sql = _normalized(str(statement))
+        self.log.append(sql)
+        self._in_transaction = True
+        result = MagicMock()
+        if sql == _normalized(SUBAGENT_LISTING.BACKFILL):
+            result.rowcount = self._flagged.pop(0)
+        elif sql == _normalized(SUBAGENT_LISTING.PARTITION_COUNT):
+            result.scalar.return_value = 0 if self._partitions is None else 2
+        elif sql == _normalized(SUBAGENT_LISTING.UNINDEXED_PARTITIONS):
+            rows = self._partitions[min(self._passes, len(self._partitions) - 1)]
+            self._passes += 1
+            result.all.return_value = rows
+            result.first.return_value = rows[0] if rows else None
+        return result
+
+    def commit(self) -> None:
+        self.log.append("COMMIT")
+        self._in_transaction = False
+
+    def execution_options(self, **options):
+        if self._in_transaction:
+            raise InvalidRequestError(
+                "isolation_level may not be altered unless rollback() or commit() is called first"
+            )
+        self.log.append(f"ISOLATION {options['isolation_level']}")
+        return self
+
+
+def _upgrade_subagent_listing(connection: _RecordingConnection) -> list[str]:
+    fake_op = MagicMock()
+    fake_op.get_bind.return_value = connection
+    fake_op.execute.side_effect = connection.execute
+    with patch.object(SUBAGENT_LISTING, "op", fake_op):
+        SUBAGENT_LISTING.upgrade()
+    return connection.log
+
+
+def test_the_subagent_revision_commits_the_column_before_the_slow_steps_without_autocommit_block() -> None:
+    log = _upgrade_subagent_listing(_RecordingConnection())
+
+    assert log == [
+        "SET LOCAL lock_timeout = '5s'",
+        _normalized(SUBAGENT_LISTING.ADD_COLUMN),
+        "COMMIT",  # the runner's transaction is external: the revision ends it itself
+        "ISOLATION AUTOCOMMIT",
+        _normalized(SUBAGENT_LISTING.PARTITION_COUNT),
+        _normalized(SUBAGENT_LISTING.PLAIN_INDEX),
+        "COMMIT",  # ends the Transaction object the autocommit statements autobegan, so the level may change
+        "ISOLATION READ COMMITTED",
+        f"SET LOCAL lock_timeout = '{migrations.LOCK_TIMEOUT}'",
+        _normalized(SUBAGENT_LISTING.BACKFILL),
+        "COMMIT",  # a batch is a transaction of its own
+    ]
+
+
+def test_the_subagent_backfill_runs_in_committed_batches_until_one_is_short() -> None:
+    full = SUBAGENT_LISTING.BACKFILL_BATCH
+    connection = _RecordingConnection(flagged=[full, full, 7])
+
+    log = _upgrade_subagent_listing(connection)
+
+    backfill = _normalized(SUBAGENT_LISTING.BACKFILL)
+    batch = [f"SET LOCAL lock_timeout = '{migrations.LOCK_TIMEOUT}'", backfill, "COMMIT"]
+    assert log[-9:] == batch * 3  # the lock wait is restored for every batch: SET LOCAL ends with its commit
+    assert connection._flagged == []
+
+
+def test_the_subagent_revision_restores_the_isolation_level_when_the_index_build_fails() -> None:
+    connection = _RecordingConnection()
+    original = connection.execute
+
+    def fail_on_index(statement, *args):
+        if "CREATE INDEX" in str(statement):
+            raise RuntimeError("lock timeout")
+        return original(statement, *args)
+
+    connection.execute = fail_on_index
+    with pytest.raises(RuntimeError, match="lock timeout"):
+        _upgrade_subagent_listing(connection)
+
+    assert connection.log[-1] == "ISOLATION READ COMMITTED"
+    assert _normalized(SUBAGENT_LISTING.BACKFILL) not in connection.log
+
+
+def test_the_subagent_index_of_a_partitioned_table_is_built_per_partition_and_attached() -> None:
+    connection = _RecordingConnection(partitions=[[("hook_events_p1", "hook_events_p1_subagent_start")], []])
+
+    SUBAGENT_LISTING._build_index(connection)
+
+    assert (
+        connection.log[1:]
+        == [
+            _normalized(SUBAGENT_LISTING.PARENT_INDEX),
+            _normalized(SUBAGENT_LISTING.UNINDEXED_PARTITIONS),
+            "DROP INDEX CONCURRENTLY IF EXISTS hook_events_p1_subagent_start",  # an invalid leftover of a failed build
+            "CREATE INDEX CONCURRENTLY hook_events_p1_subagent_start ON hook_events_p1 "
+            "(agent_id) WHERE event_type = 'agent.subagent.start'",
+            "ALTER INDEX hook_events_subagent_start ATTACH PARTITION hook_events_p1_subagent_start",
+            _normalized(SUBAGENT_LISTING.UNINDEXED_PARTITIONS),
+        ]
+    )
+
+
+def test_the_subagent_index_build_gives_up_when_partitions_keep_appearing() -> None:
+    connection = _RecordingConnection(partitions=[[("hook_events_p1", "hook_events_p1_subagent_start")]])
+
+    with pytest.raises(RuntimeError, match="kept appearing"):
+        SUBAGENT_LISTING._build_index(connection)
+
+    assert (
+        connection.log.count("ALTER INDEX hook_events_subagent_start ATTACH PARTITION hook_events_p1_subagent_start")
+        == 3
+    )
+
+
+def test_reset_zero_lines_revision_follows_the_subagent_listing_with_no_ddl() -> None:
+    assert (RESET_ZERO_LINES.revision, RESET_ZERO_LINES.down_revision) == ("a1c1a0000019", "a1c1a0000018")
+    assert RESET_ZERO_LINES.UPGRADE == [RESET_ZERO_LINES.RESET]
+    assert not any(kw in _normalized(RESET_ZERO_LINES.RESET) for kw in ("CREATE TABLE", "CREATE INDEX", "ALTER TABLE"))
+
+
+def test_the_reset_selects_only_sessions_whose_sole_activity_row_is_zero_value_lines() -> None:
+    reset = _normalized(RESET_ZERO_LINES.RESET)
+
+    assert reset.startswith("UPDATE session_dims sd SET has_activity = NULL, last_activity_day = NULL")
+    assert "resumed" not in reset  # value-blind by design; the old rule never made it wrong
+    assert "t.has_activity" in reset  # the guard that makes a retry skip rows already reset
+    assert "EXISTS (SELECT 1 FROM lines_daily l WHERE l.session_id = t.session_id)" in reset
+    assert (
+        "NOT EXISTS ( SELECT 1 FROM lines_daily l WHERE l.session_id = t.session_id "
+        "AND (l.lines_added <> 0 OR l.lines_removed <> 0) )" in reset
+    )
+    for table in ("turns_daily td", "tool_facts_daily tf", "cost_daily c", "session_usage u"):
+        alias = table.split()[1]
+        assert f"NOT EXISTS (SELECT 1 FROM {table} WHERE {alias}.session_id = t.session_id)" in reset
+    assert reset.endswith("LIMIT :batch)")
+
+
+def test_the_reset_runs_in_committed_batches_under_the_runners_lock_wait_until_one_is_short() -> None:
+    full = RESET_ZERO_LINES.RESET_BATCH
+    connection = _RecordingConnection(flagged=[full, full, 7])
+    # `_RecordingConnection.execute` only special-cases SUBAGENT_LISTING's own statements; any other statement
+    # (this revision's RESET) falls through to its default MagicMock result, whose `.rowcount` is itself a
+    # MagicMock unless told otherwise, so the batch sizes are set directly instead.
+    reset_sql = _normalized(RESET_ZERO_LINES.RESET)
+    counts = iter(connection._flagged)
+
+    def execute(statement, *args):
+        sql = _normalized(str(statement))
+        connection.log.append(sql)
+        result = MagicMock()
+        if sql == reset_sql:
+            result.rowcount = next(counts)
+        return result
+
+    connection.execute = execute
+    fake_op = MagicMock()
+    fake_op.get_bind.return_value = connection
+    fake_op.execute.side_effect = connection.execute
+    with patch.object(RESET_ZERO_LINES, "op", fake_op):
+        RESET_ZERO_LINES.upgrade()
+
+    batch = [f"SET LOCAL lock_timeout = '{migrations.LOCK_TIMEOUT}'", reset_sql, "COMMIT"]
+    assert connection.log == batch * 3  # a batch that resets fewer than RESET_BATCH rows is the last
+
+
+def test_the_reset_downgrade_is_a_documented_no_op() -> None:
+    assert RESET_ZERO_LINES.downgrade() is None
+    assert RESET_ZERO_LINES.downgrade.__doc__  # explains why: which rows were reset is not recoverable
+
+
 _INSERT_TARGET = re.compile(r"INSERT INTO (\w+)(?: AS \w+)? \(([^)]*)\)")
 
 
@@ -239,6 +456,7 @@ def _declared_columns() -> dict[str, set[str]]:
         *SCHEMA_EXTENSION.UPGRADE,
         *SESSION_TITLE.UPGRADE,
         *SESSION_ROUTING.UPGRADE,
+        *SUBAGENT_LISTING.UPGRADE,
     ]:
         lines = statement.strip().splitlines()
         created = re.match(r"CREATE TABLE (\w+) \(", lines[0])
@@ -251,7 +469,11 @@ def _declared_columns() -> dict[str, set[str]]:
                     declared.setdefault(created.group(1), set()).add(definition.split()[0])
         altered = re.match(r"ALTER TABLE (\w+)", lines[0])
         if altered:
-            declared.setdefault(altered.group(1), set()).update(re.findall(r"ADD COLUMN (\w+)", statement))
+            declared.setdefault(altered.group(1), set()).update(
+                re.findall(r"ADD COLUMN (?:IF NOT EXISTS )?(\w+)", statement)
+            )
+    for table, name, _ in COST_COLUMNS.COLUMNS:  # a1c1a0000023 adds its columns inside guarded DO blocks
+        declared.setdefault(table, set()).add(name)
     return declared
 
 
@@ -406,7 +628,7 @@ def test_the_activity_facts_are_one_revision_after_the_publication_contract_with
         module = _load_revision(path.name)
         revisions[module.revision] = module.down_revision
     heads = set(revisions) - {down for down in revisions.values() if down}
-    assert heads == {"a1c1a0000011"}
+    assert heads == {"a1c1a0000023"}  # the cost columns follow the ranking and Efficiency rollups
 
 
 def test_the_activity_columns_are_nullable_without_default_under_a_bounded_lock_wait() -> None:
@@ -506,3 +728,279 @@ def test_list_indexes_are_partial_over_the_facts_and_the_shared_scope() -> None:
 
 def test_the_indexes_downgrade_drops_the_indexes_in_reverse() -> None:
     assert [f"DROP INDEX IF EXISTS {name}" for name in reversed(_ALL_INDEXES)] == FACTS.INDEXES_DOWNGRADE
+
+
+SORT_KEYS = _load_revision("a1c1a0000012_cli_analytics_session_sort_keys.py")
+_SORT_COLUMNS = {
+    "cache_read_total": "bigint",
+    "api_call_total": "bigint",
+    "classifier_names": "text[]",
+    "models_used": "text[]",
+    "kind_masks": "int[]",
+    "cost_key": "numeric",
+    "rates_version": "text",
+}
+_SORT_INDEX_NAMES = ["session_dims_fw_win", "session_dims_rates_version"]
+
+
+def test_the_sort_keys_are_one_revision_after_the_activity_facts_with_one_head() -> None:
+    assert SORT_KEYS.revision == "a1c1a0000012"
+    assert SORT_KEYS.down_revision == "a1c1a0000011"
+
+    versions = Path(migrations.ALEMBIC_DIR) / "versions"
+    revisions = {}
+    for path in versions.glob("a1c1a*.py"):
+        module = _load_revision(path.name)
+        revisions[module.revision] = module.down_revision
+    heads = set(revisions) - {down for down in revisions.values() if down}
+    assert heads == {"a1c1a0000023"}
+
+
+def test_the_column_step_adds_nullable_columns_without_default_and_a_disabled_control_row() -> None:
+    statements = [_normalized(s) for s in SORT_KEYS.column_statements()]
+    adds = [s for s in statements if "ALTER TABLE session_dims ADD COLUMN" in s]
+
+    assert len(adds) == len(_SORT_COLUMNS)
+    for column, sql_type in _SORT_COLUMNS.items():
+        # only a missing column is altered: ALTER ... IF NOT EXISTS locks the table even when the column exists
+        assert any(
+            "IF NOT EXISTS (SELECT 1 FROM pg_attribute" in s and f"ADD COLUMN {column} {sql_type};" in s for s in adds
+        )
+    assert not any("NOT NULL" in s or "DEFAULT" in s for s in adds)
+    joined = " ".join(statements)
+    assert "session_sort_keys_control (enabled boolean NOT NULL DEFAULT false, operator_disabled boolean" in joined
+    assert "INSERT INTO session_sort_keys_control (enabled) SELECT false WHERE NOT EXISTS" in joined
+    assert statements[0] == "SET LOCAL lock_timeout = '5s'"
+    assert sum(s.startswith("SET LOCAL lock_timeout") for s in statements) == 1  # the index step restores the runner's
+
+
+def test_the_sort_keys_upgrade_commits_the_columns_before_the_index_build_and_the_downgrade_drops_in_reverse() -> None:
+    events: list[str] = []
+    bind = MagicMock()
+    bind.commit.side_effect = lambda: events.append("COMMIT")
+    with (
+        patch.object(SORT_KEYS.op, "execute", side_effect=events.append),
+        patch.object(SORT_KEYS.op, "get_bind", return_value=bind),
+    ):
+        SORT_KEYS.upgrade()
+        events.append("--")
+        SORT_KEYS.downgrade()
+
+    # the columns and the control table, a commit of them, then the index: a lock timeout of the build cannot take them back
+    assert events == [
+        *SORT_KEYS.column_statements(),
+        "COMMIT",
+        *SORT_KEYS.index_statements(),
+        "--",
+        *SORT_KEYS.DOWNGRADE,
+    ]
+    assert SORT_KEYS.DOWNGRADE[0] == "DROP INDEX IF EXISTS session_dims_rates_version"
+    assert SORT_KEYS.DOWNGRADE[1] == "DROP INDEX IF EXISTS session_dims_fw_win"
+    assert SORT_KEYS.DOWNGRADE[2] == "DROP TABLE IF EXISTS session_sort_keys_control"
+    assert SORT_KEYS.DOWNGRADE[3].startswith("ALTER TABLE session_dims DROP COLUMN IF EXISTS")
+    for column in _SORT_COLUMNS:
+        assert f"DROP COLUMN IF EXISTS {column}" in SORT_KEYS.DOWNGRADE[3]
+
+
+def test_the_sort_index_predicate_is_a_byte_for_byte_copy_of_the_activity_facts_one() -> None:
+    assert SORT_KEYS.SHARED_PREDICATE == FACTS.SHARED_PREDICATE
+    partial = dict(SORT_KEYS.INDEXES)["session_dims_fw_win"]
+    assert f" WHERE has_activity AND {FACTS.SHARED_PREDICATE}" in partial
+
+
+def test_the_sort_index_step_bounds_the_lock_wait_once_builds_idempotently_and_restores_it() -> None:
+    statements = [_normalized(s) for s in SORT_KEYS.index_statements()]
+
+    assert statements[0] == "SET LOCAL lock_timeout = '5s'"
+    assert statements[1:-1] == [
+        s
+        for name, create in SORT_KEYS.INDEXES
+        for s in (_normalized(SORT_KEYS.drop_if_invalid(name)), _normalized(create))
+    ]
+    assert statements[-1] == f"SET LOCAL lock_timeout = '{migrations.LOCK_TIMEOUT}'"
+    assert sum(s.startswith("SET LOCAL lock_timeout") for s in statements) == 2  # the bound and the restore
+    creates = [s for s in statements if s.startswith("CREATE INDEX IF NOT EXISTS")]
+    assert [c.split()[5] for c in creates] == _SORT_INDEX_NAMES
+    joined = " ".join(statements)
+    assert "CONCURRENTLY" not in joined and "fillfactor" not in joined.lower()
+
+
+@pytest.mark.parametrize("index", _SORT_INDEX_NAMES)
+def test_an_invalid_sort_index_is_dropped_before_the_idempotent_create(index: str) -> None:
+    drop = _normalized(SORT_KEYS.drop_if_invalid(index))
+
+    assert f"c.relname = '{index}'" in drop and "NOT i.indisvalid" in drop and f"DROP INDEX {index};" in drop
+    statements = [_normalized(s) for s in SORT_KEYS.index_statements()]
+    create = next(i for i, s in enumerate(statements) if s.startswith(f"CREATE INDEX IF NOT EXISTS {index} "))
+    assert statements.index(drop) == create - 1
+
+
+def test_the_framework_window_and_the_stamp_indexes_are_built_the_unused_key_indexes_are_not() -> None:
+    create = {name: _normalized(sql) for name, sql in SORT_KEYS.INDEXES}
+
+    # the window index carries what the framework and the stored ctx statements read from a session of the window
+    assert list(create) == ["session_dims_fw_win", "session_dims_rates_version"]
+    assert (
+        "(started_at) INCLUDE (session_id, classifier_names, rates_version, cache_read_total, api_call_total, "
+        "cost_key, models_used, kind_masks)" in create["session_dims_fw_win"]
+    )
+    # the unstamped sessions (set S) are read from the stamp alone: IS NULL, and a version other than the current one
+    assert create["session_dims_rates_version"].endswith("ON session_dims (rates_version)")
+    assert not hasattr(SORT_KEYS, "CREATE_CTX_KEY") and not hasattr(SORT_KEYS, "CREATE_COST_KEY")
+
+
+RANKING_AND_EFFICIENCY = _load_revision("a1c1a0000022_cli_analytics_ranking_and_efficiency_rollup.py")
+
+
+def _normalised(statements) -> list[str]:
+    return [" ".join(s.split()) for s in statements]
+
+
+def test_the_rollup_revision_creates_the_tools_and_models_tables_with_their_keys() -> None:
+    created = " ".join(_normalised(RANKING_AND_EFFICIENCY.CREATE_STATEMENTS))
+
+    assert "CREATE TABLE IF NOT EXISTS user_day_tools_rollup" in created
+    assert "PRIMARY KEY (start_day, sub_class, origin_class, kind, name)" in created
+    assert "calls bigint NOT NULL" in created and "successes bigint NOT NULL" in created
+    assert "CREATE TABLE IF NOT EXISTS user_day_tools_models" in created
+    assert "PRIMARY KEY (start_day, sub_class, origin_class, model)" in created
+    assert "total_tokens bigint NOT NULL" in created
+
+
+def test_the_rollup_revision_downgrade_drops_the_tools_and_models_tables() -> None:
+    dropped = _normalised(RANKING_AND_EFFICIENCY.DOWNGRADE_STATEMENTS)
+
+    assert "DROP TABLE IF EXISTS user_day_tools_rollup" in dropped
+    assert "DROP TABLE IF EXISTS user_day_tools_models" in dropped
+
+
+COST_COLUMNS = _load_revision("a1c1a0000023_cli_analytics_cost_columns.py")
+_COST_COLUMN_SPECS = [
+    ("session_usage", "priced_cost_usd", "numeric(20,9)"),
+    ("session_usage", "price_status", "text"),
+    ("session_model_groups", "priced_cost_usd", "numeric(20,9)"),
+    ("session_model_groups", "price_status", "text"),
+    ("session_dims", "price_meta", "jsonb"),
+    ("session_dims", "price_meta_key", "text"),
+    ("session_dims", "priced_meta_key", "text"),
+    ("session_dims", "price_meta_failed_key", "text"),
+    ("session_sort_keys_control", "price_meta_enabled", "boolean NOT NULL DEFAULT false"),
+    ("session_sort_keys_control", "price_meta_operator_disabled", "boolean NOT NULL DEFAULT false"),
+]
+_ADD_COLUMN = re.compile(r"ALTER TABLE (\w+) ADD COLUMN (\w+) (.+?); END IF")
+
+
+def test_the_cost_columns_revision_follows_the_ranking_rollup_revision() -> None:
+    assert COST_COLUMNS.revision == "a1c1a0000023"
+    assert COST_COLUMNS.down_revision == RANKING_AND_EFFICIENCY.revision == "a1c1a0000022"
+
+
+def test_the_cost_columns_upgrade_sets_the_lock_wait_then_adds_the_columns_in_order() -> None:
+    statements = _normalised(COST_COLUMNS.UPGRADE)
+
+    assert statements[0] == "SET LOCAL lock_timeout = '5s'"
+    assert len(statements) == 1 + len(_COST_COLUMN_SPECS)
+    added = [_ADD_COLUMN.search(s).groups() for s in statements[1:]]
+    assert added == _COST_COLUMN_SPECS
+
+
+def test_the_cost_columns_are_guarded_and_only_the_one_row_switch_has_a_default() -> None:
+    statements = _normalised(COST_COLUMNS.UPGRADE)
+
+    for table, name, _ in _COST_COLUMN_SPECS:
+        assert f"attrelid = '{table}'::regclass AND attname = '{name}' AND NOT attisdropped" in " ".join(statements)
+    for statement in statements[1:]:
+        table, name, definition = _ADD_COLUMN.search(statement).groups()
+        # a default on a big table would rewrite it; the control table has one row
+        assert ("DEFAULT" in definition) == (table == "session_sort_keys_control"), (table, name)
+        assert ("NOT NULL" in definition) == (table == "session_sort_keys_control"), (table, name)
+    text_ = " ".join(statements)
+    for forbidden in ("CREATE INDEX", "CREATE TABLE", "DROP", "UPDATE", "ALTER COLUMN"):
+        assert forbidden not in text_
+    for untouched in ("cost_daily", "session_usage_hourly", "user_day_"):
+        assert untouched not in text_
+
+
+def test_the_cost_columns_downgrade_bounds_the_lock_wait_drops_the_index_first_then_the_columns() -> None:
+    statements = _normalised(COST_COLUMNS.DOWNGRADE)
+
+    assert statements[0] == "SET LOCAL lock_timeout = '5s'"
+    assert statements[1] == "DROP INDEX IF EXISTS session_dims_price_meta_pending"
+    dropped = statements[2:]
+    assert dropped == [f"ALTER TABLE {t} DROP COLUMN IF EXISTS {c}" for t, c, _ in reversed(_COST_COLUMN_SPECS)]
+
+
+def test_the_pending_index_is_created_with_the_text_of_the_queue_constant() -> None:
+    from codemie.repository.cli_analytics.postgres.price_meta_switch import PENDING_META_OFF, PENDING_META_ON
+
+    assert _normalized(COST_COLUMNS._create_index()) == (
+        f"CREATE INDEX IF NOT EXISTS session_dims_price_meta_pending ON session_dims (session_id) WHERE {PENDING_META_ON}"
+    )
+    assert COST_COLUMNS._create_index(concurrently=True).startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+    assert PENDING_META_ON == (
+        "coalesce(price_meta_key,'') IS DISTINCT FROM coalesce(priced_meta_key,'') "
+        "AND coalesce(price_meta_key,'') IS DISTINCT FROM price_meta_failed_key"
+    )
+    # the switch-off queue narrows the indexed one: the index serves it too
+    assert PENDING_META_OFF == PENDING_META_ON + (
+        " AND priced_meta_key = '!reprice'"
+        " AND price_meta_failed_key IS DISTINCT FROM ('!off:' || coalesce(price_meta_key,''))"
+    )
+
+
+def _upgrade_events(rows: int) -> list:
+    """The events of upgrade() in order, with a fake connection whose size probe answers `rows`."""
+    events: list = []
+    bind = MagicMock()
+    bind.commit.side_effect = lambda: events.append("COMMIT")
+    bind.dialect.default_isolation_level = "READ COMMITTED"
+    bind.execution_options.side_effect = lambda **kw: events.append(f"ISOLATION {kw['isolation_level']}") or bind
+    bind.execute.side_effect = lambda stmt, *a, **k: MagicMock(scalar=lambda: rows)
+    with (
+        patch.object(COST_COLUMNS.op, "execute", side_effect=events.append),
+        patch.object(COST_COLUMNS.op, "get_bind", return_value=bind),
+    ):
+        COST_COLUMNS.upgrade()
+    return events
+
+
+def test_a_small_table_gets_a_plain_index_after_the_columns_are_committed() -> None:
+    events = _upgrade_events(rows=10)
+
+    assert events[: len(COST_COLUMNS.UPGRADE)] == COST_COLUMNS.UPGRADE
+    assert events[len(COST_COLUMNS.UPGRADE)] == "COMMIT"
+    assert events[-4:] == COST_COLUMNS.index_statements()
+    assert not any("ISOLATION" in e or "CONCURRENTLY" in e for e in events)
+
+
+def test_a_large_table_gets_the_index_concurrently_through_the_shared_helper() -> None:
+    events = _upgrade_events(rows=150_001)
+    texts = [e for e in events if isinstance(e, str)]
+
+    assert texts[: len(COST_COLUMNS.UPGRADE)] == COST_COLUMNS.UPGRADE
+    autocommit = texts.index("ISOLATION AUTOCOMMIT")
+    build = next(i for i, e in enumerate(texts) if "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in e)
+    restored = texts.index("ISOLATION READ COMMITTED")
+    assert autocommit < build < restored
+    assert "COMMIT" in texts[:autocommit]
+    drop = next(i for i, e in enumerate(texts) if "DROP INDEX session_dims_price_meta_pending;" in e)
+    assert autocommit < drop < build  # an invalid leftover of a failed build is dropped first
+    assert texts[texts.index("SET lock_timeout = '0'", autocommit) + 1] == COST_COLUMNS._create_index(concurrently=True)
+    assert not any(e == COST_COLUMNS._create_index() for e in texts)  # not the plain form
+
+
+def test_the_cost_columns_revision_is_the_one_head_of_the_chain() -> None:
+    revisions = {}
+    for path in (Path(migrations.ALEMBIC_DIR) / "versions").glob("a1c1a*.py"):
+        module = _load_revision(path.name)
+        revisions[module.revision] = module.down_revision
+
+    assert set(revisions) - {down for down in revisions.values() if down} == {"a1c1a0000023"}
+    assert COST_COLUMNS.branch_labels is None and COST_COLUMNS.depends_on is None
+
+
+def test_price_meta_is_a_declared_session_dims_column_and_a_recompute_column() -> None:
+    assert "price_meta" in _declared_columns()["session_dims"]
+    assert "price_meta" in rollups._SESSION_DIMS_COLUMNS
+    assert {"priced_cost_usd", "price_status"} <= _declared_columns()["session_usage"]
+    assert {"priced_cost_usd", "price_status"} <= _declared_columns()["session_model_groups"]

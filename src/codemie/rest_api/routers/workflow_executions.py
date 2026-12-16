@@ -19,18 +19,20 @@ from typing import Annotated, Dict, List, NoReturn, Optional
 from elasticsearch import NotFoundError
 from fastapi import APIRouter, Query, status, Depends, BackgroundTasks, Body, Request
 
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import StreamingResponse
 
 from codemie.rest_api.dependencies.core import require_core
 from codemie.configs import config, logger
 from codemie.core.ability import Ability, Action
 from codemie.core.dependecies import set_disable_prompt_cache
-from codemie.core.exceptions import ExtendedHTTPException, ValidationException
+from codemie.core.exceptions import ExtendedHTTPException, ServiceAccountBudgetError, ValidationException
 from codemie.core.models import BaseResponse
 from codemie.core.thread import ThreadedGenerator
 from codemie.core.dual_queue import DualQueue
 from codemie.core.thought_queue import ThoughtQueue
 from codemie.core.workflow_models import (
+    WorkflowExecution,
     WorkflowExecutionState,
     WorkflowExecutionResponse,
     WorkflowExecutionStateResponse,
@@ -217,7 +219,7 @@ def get_workflow_executions(
     response_model_by_alias=True,
 )
 async def get_workflow_execution(execution_id: str, user: User = Depends(authenticate)):
-    execution = WorkflowService().find_workflow_execution_by_id(execution_id)
+    execution = await run_in_threadpool(WorkflowService().find_workflow_execution_by_id, execution_id)
 
     if not execution:
         raise ExtendedHTTPException(
@@ -233,7 +235,21 @@ async def get_workflow_execution(execution_id: str, user: User = Depends(authent
     # The Info popup reads this route, so a cost still pending when the run ended settles here
     # (AD-28 rule 7); the usage shown is the hydrated one, which the row carries only once settled.
     tokens_usage = await WorkflowService.hydrate_execution_cost(execution)
-    return WorkflowExecutionResponse(**{**execution.model_dump(), "tokens_usage": tokens_usage})
+    return await run_in_threadpool(
+        WorkflowService.build_execution_response, execution, tokens_usage, with_findings=True
+    )
+
+
+def _create_execution_body(execution: WorkflowExecution) -> dict:
+    """The create response: the table row without runtime-only columns, shaped like GET for the runtime fields.
+
+    ``config_hash`` is never returned. ``findings_total`` and ``dropped_count`` come from the same builder as GET
+    and list, so they appear only while runtime checks are enabled; a run that was just created has no saved rows.
+    """
+    body = execution.model_dump(exclude={"config_hash", "findings_total"})
+    runtime_fields = WorkflowService.build_execution_response(execution, saved_count=0)
+    body.update(runtime_fields.model_dump(include={"findings_total", "dropped_count"}))
+    return body
 
 
 @router.post(
@@ -358,7 +374,7 @@ def create_workflow_execution(
         stream = getattr(workflow, "stream")
         background_tasks.add_task(stream)
 
-        return execution
+        return _create_execution_body(execution)
     except Exception as e:
         raise ExtendedHTTPException(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -387,6 +403,16 @@ def abort_workflow_execution(workflow_id: str, execution_id: str, user: User = D
     WorkflowExecutionService(workflow_config=workflow_config, workflow_execution_id=execution_id, user=user).abort()
 
     return BaseResponse(message="Workflow execution has been aborted")
+
+
+def _revert_resume_progress(workflow, previous_status, execution_id: str) -> None:
+    """Best-effort restore of the status the resume endpoint replaced; never masks the original error."""
+    if workflow is None:
+        return
+    try:
+        workflow.workflow_execution_service.revert_progress(previous_status)
+    except Exception as revert_error:
+        logger.error(f"Failed to revert status of execution {execution_id}: {revert_error}")
 
 
 @router.put(
@@ -436,6 +462,8 @@ def resume_workflow_execution(
     # Set cache control flag for this request
     set_disable_prompt_cache(disable_cache)
 
+    workflow = None
+    previous_status = None
     try:
         generator_queue = None
         extra_kwargs = {}
@@ -457,8 +485,11 @@ def resume_workflow_execution(
             execution_id=execution.execution_id,
             request_headers=request_headers,
             file_names=file_names,
+            disable_cache=disable_cache,
             **extra_kwargs,
         )
+        # Persist IN_PROGRESS before responding, so a client refetch never sees the stale status.
+        previous_status = workflow.workflow_execution_service.start_progress()
 
         if stream:
             return _handle_streaming_execution(workflow, raw_request, generator_queue, execution.execution_id)
@@ -466,6 +497,7 @@ def resume_workflow_execution(
         background_tasks.add_task(getattr(workflow, "stream"))
         return BaseResponse(message="Workflow execution has been resumed")
     except Exception as e:
+        _revert_resume_progress(workflow, previous_status, execution.execution_id)
         raise ExtendedHTTPException(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             message="Workflow Error",
@@ -536,6 +568,8 @@ def request_workflow_execution_output_changes(
             request_id=raw_request.state.uuid,
         )
         return BaseResponse(message=result)
+    except ServiceAccountBudgetError:
+        raise
     except Exception as e:
         raise ExtendedHTTPException(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,

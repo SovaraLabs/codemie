@@ -22,6 +22,7 @@ from pygments.formatters import HtmlFormatter
 import io
 import json
 import zipfile
+from unittest.mock import patch
 from typing import Dict
 
 from codemie.core.utils import (
@@ -148,8 +149,76 @@ def test_list_of_dicts():
     # Test with dictionary missing 'text' key
     assert extract_text_from_llm_output([{"other": "value"}]) == ""
 
-    # Test with multiple dictionaries - should only use first one
-    assert extract_text_from_llm_output([{"text": "first"}, {"text": "second"}]) == "first"
+    # Test with multiple text blocks - joined in order
+    assert extract_text_from_llm_output([{"text": "first"}, {"text": "second"}]) == "firstsecond"
+
+
+def test_thinking_block_first_returns_text_block():
+    """EPMCDME-17346: a leading non-text block must not hide the answer."""
+    blocks = [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "The answer"}]
+    assert extract_text_from_llm_output(blocks) == "The answer"
+
+
+def test_multiple_typed_text_blocks_are_joined():
+    blocks = [{"type": "text", "text": "Hello "}, {"type": "text", "text": "world"}]
+    assert extract_text_from_llm_output(blocks) == "Hello world"
+
+
+def test_only_non_text_blocks_returns_empty():
+    assert extract_text_from_llm_output([{"type": "tool_use", "name": "t", "input": {}}]) == ""
+    assert extract_text_from_llm_output([{"type": "thinking", "thinking": "hm"}]) == ""
+
+
+def test_single_typed_text_block_unchanged():
+    assert extract_text_from_llm_output([{"type": "text", "text": "hello"}]) == "hello"
+
+
+def test_return_last_selects_last_text_block():
+    blocks = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    assert extract_text_from_llm_output(blocks, return_last=True) == "b"
+
+
+def test_return_last_skips_trailing_non_text_block():
+    blocks = [{"type": "text", "text": "a"}, {"type": "tool_use", "name": "t", "input": {}}]
+    assert extract_text_from_llm_output(blocks, return_last=True) == "a"
+
+
+def test_mixed_list_leading_string_is_text():
+    assert extract_text_from_llm_output(["Hello ", {"type": "text", "text": "world"}]) == "Hello world"
+
+
+def test_mixed_list_trailing_non_dict_return_last():
+    blocks = [{"type": "text", "text": "a"}, "b"]
+    assert extract_text_from_llm_output(blocks, return_last=True) == "b"
+
+
+def test_all_string_list_falls_through_to_str_of_list():
+    assert extract_text_from_llm_output(["a", "b"]) == "['a', 'b']"
+
+
+def test_return_last_with_only_non_text_blocks_returns_empty():
+    assert extract_text_from_llm_output([{"type": "thinking", "text": "x"}], return_last=True) == ""
+
+
+def test_other_text_bearing_block_type_is_kept():
+    assert extract_text_from_llm_output([{"type": "output_text", "text": "answer"}]) == "answer"
+
+
+@pytest.mark.parametrize(
+    "llm_output, expected",
+    [
+        ([{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "hi"}], "hi"),
+        ([{"type": "tool_use", "name": "t"}, {"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "ab"),
+        ([{"type": "thinking", "thinking": "hmm"}], ""),
+        ([], ""),
+        ([{"type": "text"}], ""),
+        ([{"text": "hello"}], "hello"),
+        ("plain", "plain"),
+        ([1, 2], "[1, 2]"),
+    ],
+)
+def test_extract_text_multi_block(llm_output, expected):
+    assert extract_text_from_llm_output(llm_output) == expected
 
 
 def test_empty_list():
@@ -507,6 +576,25 @@ def test_calculate_token_cost_langchain_no_cache_creation_still_subtracts_cache(
     assert cache_creation_cost == 0.0
 
 
+def test_calculate_token_cost_cache_writes_without_write_price_use_input_price():
+    """No cache_creation_input_token_cost: writes are priced at the input price, never free."""
+    cost_config = CostConfig(input=0.000003, output=0.000015, cache_read_input_token_cost=0.0000003)
+
+    total_cost, cached_cost, cache_creation_cost = calculate_token_cost(
+        llm_model="claude",
+        cost_config=cost_config,
+        input_tokens=10050,
+        output_tokens=20,
+        cached_tokens=9000,
+        cache_creation_tokens=1000,
+    )
+
+    assert cache_creation_cost == pytest.approx(1000 * 0.000003)
+    assert cached_cost == pytest.approx(9000 * 0.0000003)
+    # Same total as when the writes were left inside input: 1050 tokens at the input price
+    assert total_cost == pytest.approx(1050 * 0.000003 + 9000 * 0.0000003 + 20 * 0.000015)
+
+
 def test_calculate_token_cost_returns_tuple():
     """Test that calculate_token_cost returns a tuple, not a single value."""
     cost_config = CostConfig(
@@ -594,3 +682,13 @@ class TestFormatFileSize:
     )
     def test_format_file_size(self, size_bytes, expected):
         assert format_file_size(size_bytes) == expected
+
+
+def test_calculate_token_cost_uses_the_uncached_input_split():
+    """calculate_token_cost and the Langfuse usage split share one rule, so a fix to it reaches both."""
+    from codemie.core import utils
+
+    with patch.object(utils, "uncached_input_tokens", return_value=7) as split:
+        total, _, _ = utils.calculate_token_cost("m", CostConfig(input=1.0, output=0.0), 10050, 0, 9000, 1000)
+    split.assert_called_once_with(10050, 9000, 1000)
+    assert total == pytest.approx(7 + 1000)

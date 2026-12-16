@@ -25,13 +25,13 @@ from __future__ import annotations
 from sqlalchemy import Text, cast, select
 from sqlmodel import Session
 
-from codemie.configs import config
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.models.assistant import Assistant, AssistantConfiguration, AssistantRequest
 from codemie.rest_api.models.base import BaseModelWithSQLSupport
 from codemie.rest_api.models.permission import Permission, ResourceType
 from codemie.rest_api.models.settings import Settings, SettingType
 from codemie.rest_api.security.user import User
+from codemie.service.external_agent.kinds import config_owners
 from codemie.service.permission import named_grant_service
 from codemie.service.permission.named_grant_types import descriptor_for
 
@@ -76,7 +76,13 @@ class AssistantShareService:
 
     @classmethod
     def remove_all_grants(
-        cls, actor: User | None, assistant_id: str, project: str | None = None, session: Session | None = None
+        cls,
+        actor: User | None,
+        assistant_id: str,
+        project: str | None = None,
+        session: Session | None = None,
+        *,
+        label: str,
     ) -> None:
         """Delete every grant on an assistant (e.g. on assistant delete), one audit event per row.
 
@@ -85,10 +91,10 @@ class AssistantShareService:
         """
         if session is None:
             with Session(BaseModelWithSQLSupport.get_engine()) as own_session:
-                named_grant_service.remove_all_grants(actor, RESOURCE_TYPE, assistant_id, project, own_session)
+                named_grant_service.remove_all_grants(actor, RESOURCE_TYPE, assistant_id, project, own_session, label)
                 own_session.commit()
             return
-        named_grant_service.remove_all_grants(actor, RESOURCE_TYPE, assistant_id, project, session)
+        named_grant_service.remove_all_grants(actor, RESOURCE_TYPE, assistant_id, project, session, label)
 
     @classmethod
     def has_named_grants(cls, assistant_id: str) -> bool:
@@ -108,15 +114,8 @@ class AssistantShareService:
     def ensure_no_personal_integration_if_shared(
         cls, assistant_id: str, assistant_like: Assistant | AssistantRequest | AssistantConfiguration
     ) -> None:
-        """Reject a config with personal integrations for an assistant shared with named users.
-
-        Inactive when user management is off: named grants are not honored then, so nothing is shared.
-        """
-        if (
-            config.ENABLE_USER_MANAGEMENT
-            and cls.has_named_grants(assistant_id)
-            and cls.assistant_uses_personal_integration(assistant_like)
-        ):
+        """Reject a config with personal integrations for an assistant shared with named users."""
+        if cls.has_named_grants(assistant_id) and cls.assistant_uses_personal_integration(assistant_like):
             raise ExtendedHTTPException(
                 code=400,
                 message="Personal integrations cannot be used in a shared assistant. "
@@ -142,6 +141,9 @@ class AssistantShareService:
         ):
             if data is not None and getattr(data, field, None):
                 setting_ids.append(getattr(data, field))
+        # A registered kind keeps its settings in its reserved config field, read by field whatever the object's type
+        for kind in config_owners(assistant_like):
+            setting_ids.extend(kind.setting_ids(assistant_like))
         setting_ids = list(dict.fromkeys(setting_ids))
         if not setting_ids:
             return False

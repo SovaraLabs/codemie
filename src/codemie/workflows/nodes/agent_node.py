@@ -20,8 +20,6 @@ from codemie.enterprise.observability import get_observability_provider
 from codemie.core.exceptions import TaskException
 from codemie.core.thought_queue import ThoughtQueue
 from codemie.rest_api.security.user import User
-from codemie.configs.customer_config import customer_config
-from codemie.service.llm.model_availability_service import PROJECT_MODEL_OVERRIDE_FEATURE
 from codemie.service.tools.dynamic_value_utils import process_string
 from codemie.service.workflow_execution import WorkflowExecutionService
 from codemie.workflows.callbacks.base_callback import BaseCallback
@@ -41,6 +39,7 @@ from codemie.workflows.utils import (
     initialize_assistant,
     AssistantExecutionOptions,
     should_summarize_memory,
+    workflow_headroom_override,
 )
 from codemie_tools.base.file_object import FileObject
 from langgraph.types import Command
@@ -145,6 +144,15 @@ class AgentNode(BaseNode[AgentMessages]):
             task = process_string(source=task, context=dynamic_vals_context)
 
         return task
+
+    def _readable_input_context(self, state_schema: Type[StateSchemaType]) -> dict:
+        context = dict(get_context_store_from_state_schema(state_schema))
+        # The agent's prompt always carries the item (`get_task`), whatever `resolve_dynamic_values_in_prompt` says
+        if self.current_task_key:
+            current_task = state_schema.get(self.current_task_key, "")
+            if isinstance(current_task, dict):
+                context.update(current_task)
+        return context
 
     def before_execution(
         self,
@@ -255,14 +263,7 @@ class AgentNode(BaseNode[AgentMessages]):
         # before its own try/except block starts. fail_open=True keeps a resolution
         # failure here from escaping uncaught and aborting the whole workflow execution
         # instead of just this node.
-        if (
-            workflow_assistant
-            and workflow_assistant.model
-            and customer_config.is_feature_enabled(PROJECT_MODEL_OVERRIDE_FEATURE)
-        ):
-            resolved_model, _ = self.resolve_execution_model(workflow_assistant.model, fail_open=True)
-            # Create a copy of the workflow_assistant with the resolved model
-            workflow_assistant = workflow_assistant.model_copy(update={"model": resolved_model})
+        workflow_assistant = self._resolve_workflow_assistant_model(workflow_assistant)
 
         # Retrieve workflow trace context for trace unification
         trace_context = None
@@ -291,8 +292,27 @@ class AgentNode(BaseNode[AgentMessages]):
                 disable_cache=self.disable_cache,
                 owner_user_id=owner_user_id,
                 is_global=self.workflow_config.is_global,
+                headroom_workflow=workflow_headroom_override(self.workflow_config),
             ),
         )
+
+    def _resolve_workflow_assistant_model(self, workflow_assistant):
+        """Resolve the assistant's model against availability rules, returning a copy with
+        the resolved model when it differs (or the assistant unchanged otherwise).
+
+        The user's model override, when it applies, takes precedence over the project
+        whitelist (same order as assistant chat); falls back to the project default
+        (fail_open), with disabled models replaced, only when no user override applies.
+        """
+        if not (workflow_assistant and workflow_assistant.model):
+            return workflow_assistant
+
+        resolved_model = self.resolve_user_override_model(workflow_assistant.model, fail_open=True)
+        if not resolved_model:
+            resolved_model, _ = self.resolve_execution_model(workflow_assistant.model, fail_open=True)
+        if resolved_model and resolved_model != workflow_assistant.model:
+            return workflow_assistant.model_copy(update={"model": resolved_model})
+        return workflow_assistant
 
     def get_node_name(self, state_schema: Type[AgentMessages]):
         """Get the display name for this agent node.
@@ -320,7 +340,7 @@ class AgentNode(BaseNode[AgentMessages]):
                     result += f" {iter_number} of {total_iterations}"
         return result
 
-    def post_process_output(self, state_schema: Type[AgentMessages], task, output: TaskResult) -> str:
+    def post_process_output(self, state_schema: type[AgentMessages], task, output: TaskResult) -> str:
         """Process the agent's task result into a string format.
 
         This method checks if the agent execution was successful and extracts

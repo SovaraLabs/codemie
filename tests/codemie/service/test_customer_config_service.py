@@ -240,6 +240,19 @@ async def test_runtime_components_are_appended_unchanged(patched_yaml):
     assert _find(components, "features:userManagement") is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_workflow_contracts_component_is_kept_only_when_linking_is_on(patched_yaml, enabled):
+    patched_yaml.get_runtime_components.return_value = [
+        Component(id="features:workflowContracts", settings=ComponentSetting(enabled=enabled)),
+    ]
+
+    with _patch_rows([]):
+        components = await resolve_components()
+
+    assert (_find(components, "features:workflowContracts") is not None) is enabled
+
+
 def test_cache_ttl_comes_from_configuration():
     cache = OverrideCache(ttl_seconds=5)
 
@@ -453,6 +466,7 @@ async def test_leaderboard_component_follows_leaderboard_enabled_env(patched_yam
     with _patch_rows([]):
         with patch("codemie.service.customer_config_service.config") as mock_cfg:
             mock_cfg.LEADERBOARD_ENABLED = flag_enabled
+            mock_cfg.CUSTOMER_CONFIG_CACHE_TTL_SECONDS = 0
             components = await resolve_components()
 
     if flag_enabled:
@@ -545,6 +559,8 @@ async def test_mcp_connect_follows_availability_only_in_standalone(
             mock_cfg.STANDALONE = standalone
             mock_cfg.MCP_CONNECT_ENABLED = mcp_enabled
             mock_cfg.MCP_CONNECT_URL = mcp_url
+            # The brand links overlay compares its last check time with this TTL.
+            mock_cfg.CUSTOMER_CONFIG_CACHE_TTL_SECONDS = 30
             components = await resolve_components()
 
     assert (_find(components, "mcpConnect") is not None) == expected_present
@@ -558,6 +574,8 @@ async def test_mcp_connect_filter_is_noop_when_component_absent(patched_yaml):
             mock_cfg.STANDALONE = True
             mock_cfg.MCP_CONNECT_ENABLED = True
             mock_cfg.MCP_CONNECT_URL = ""
+            # The brand links overlay compares its last check time with this TTL.
+            mock_cfg.CUSTOMER_CONFIG_CACHE_TTL_SECONDS = 30
             components = await resolve_components()
 
     assert _find(components, "mcpConnect") is None

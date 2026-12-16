@@ -156,6 +156,20 @@ def test_retrieval_available_false_for_none():
     assert retrieval_available(cfg) is False
 
 
+def test_idp_managed_mode_refuses_to_start_with_the_local_provider():
+    with pytest.raises(ValueError, match="IDP_PROVIDER=local"):
+        Config(IDP_MANAGED_ENABLED=True, IDP_PROVIDER="local")
+
+
+@pytest.mark.parametrize("provider", ["keycloak", "oidc", "entraid-oidc"])
+def test_idp_managed_mode_allows_the_other_providers(provider):
+    assert Config(IDP_MANAGED_ENABLED=True, IDP_PROVIDER=provider).IDP_MANAGED_ENABLED is True
+
+
+def test_local_provider_is_fine_when_idp_managed_mode_is_off():
+    assert Config(IDP_MANAGED_ENABLED=False, IDP_PROVIDER="local").IDP_PROVIDER == "local"
+
+
 def test_mcp_connect_available_non_standalone_ignores_url():
     cfg = SimpleNamespace(STANDALONE=False, MCP_CONNECT_ENABLED=True, MCP_CONNECT_URL="")
     assert mcp_connect_available(cfg) is True
@@ -225,3 +239,81 @@ def test_standalone_not_exposed_in_customer_config(monkeypatch, flag):
 
     monkeypatch.setenv("STANDALONE", flag)
     assert not [c for c in customer_config.resolve_all() if "standalone" in str(c.id).lower()]
+
+
+def test_litellm_project_member_sync_workers_defaults_to_eight():
+    assert Config(_env_file=()).LITELLM_PROJECT_MEMBER_SYNC_WORKERS == 8
+
+
+@pytest.mark.parametrize("workers", [1, 8, 32])
+def test_litellm_project_member_sync_workers_accepts_values_in_range(workers):
+    config = Config(LITELLM_PROJECT_MEMBER_SYNC_WORKERS=workers)
+
+    assert workers == config.LITELLM_PROJECT_MEMBER_SYNC_WORKERS
+
+
+@pytest.mark.parametrize("workers", [0, 33])
+def test_litellm_project_member_sync_workers_rejects_values_out_of_range(workers):
+    with pytest.raises(ValidationError):
+        Config(LITELLM_PROJECT_MEMBER_SYNC_WORKERS=workers)
+
+
+def test_spend_ledger_turn_settle_margin_defaults_to_240():
+    assert Config(_env_file=()).SPEND_LEDGER_TURN_SETTLE_MARGIN_S == 240
+
+
+def test_spend_ledger_turn_settle_margin_rejects_below_uploader_end_margin():
+    with pytest.raises(ValidationError):
+        Config(_env_file=(), SPEND_LEDGER_TURN_SETTLE_MARGIN_S=179)
+
+
+def test_spend_ledger_turn_settle_margin_floor_is_the_uploader_end_margin():
+    from codemie.repository.spend_logs_repository import UPLOADER_END_MARGIN_S
+
+    field = Config.model_fields["SPEND_LEDGER_TURN_SETTLE_MARGIN_S"]
+    floors = [constraint.ge for constraint in field.metadata if hasattr(constraint, "ge")]
+
+    assert floors == [UPLOADER_END_MARGIN_S]
+
+
+def test_spend_ledger_turn_watermark_lag_defaults_to_600():
+    assert Config(_env_file=()).SPEND_LEDGER_TURN_WATERMARK_LAG_S == 600
+
+
+def test_spend_ledger_turn_watermark_lag_rejects_zero():
+    with pytest.raises(ValidationError):
+        Config(_env_file=(), SPEND_LEDGER_TURN_WATERMARK_LAG_S=0)
+
+
+def test_assistant_chat_thread_pool_max_workers_defaults_to_thirty_two():
+    assert Config(_env_file=()).ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS == 32
+
+
+@pytest.mark.parametrize("workers", [1, 32, 256])
+def test_assistant_chat_thread_pool_max_workers_accepts_values_in_range(workers):
+    config = Config(ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS=workers)
+
+    assert workers == config.ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS
+
+
+@pytest.mark.parametrize("workers", [0, 257])
+def test_assistant_chat_thread_pool_max_workers_rejects_values_out_of_range(workers):
+    with pytest.raises(ValidationError):
+        Config(ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS=workers)
+
+
+def test_litellm_project_member_single_sync_workers_defaults_to_eight():
+    assert Config(_env_file=()).LITELLM_PROJECT_MEMBER_SINGLE_SYNC_WORKERS == 8
+
+
+@pytest.mark.parametrize("workers", [1, 8, 32])
+def test_litellm_project_member_single_sync_workers_accepts_values_in_range(workers):
+    config = Config(LITELLM_PROJECT_MEMBER_SINGLE_SYNC_WORKERS=workers)
+
+    assert workers == config.LITELLM_PROJECT_MEMBER_SINGLE_SYNC_WORKERS
+
+
+@pytest.mark.parametrize("workers", [0, 33])
+def test_litellm_project_member_single_sync_workers_rejects_values_out_of_range(workers):
+    with pytest.raises(ValidationError):
+        Config(LITELLM_PROJECT_MEMBER_SINGLE_SYNC_WORKERS=workers)

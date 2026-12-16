@@ -37,9 +37,9 @@ READ = ["read"]
 # persona -> (app kwargs, user_abilities, can_share, can_moderate)
 CASES = {
     "creator": ({"shared": True}, ALL, True, False),
-    "project_admin": ({"shared": True}, ALL, False, False),
-    "platform_admin": ({"shared": True}, ALL, False, True),
-    "maintainer": ({"shared": True}, ALL, False, True),
+    "project_admin": ({"shared": True}, ALL, True, False),
+    "platform_admin": ({"shared": True}, ALL, True, True),
+    "maintainer": ({"shared": True}, ALL, True, True),
     "member": ({"shared": True}, READ, False, False),
     "outsider": ({"shared": True}, [], False, False),
     "service_account": ({"shared": True}, [], False, False),
@@ -103,6 +103,13 @@ def test_has_active_version_follows_the_active_version():
     assert project(make_app(), user, active=uuid4())["has_active_version"] is True
 
 
+def test_can_download_live_is_a_manager_field_that_follows_the_caller_supplied_flag():
+    app = make_app(shared=True)
+    assert project(app, make_user("creator"), active=uuid4())["can_download_live"] is False
+    assert project(app, make_user("creator"), active=uuid4(), can_download_live=True)["can_download_live"] is True
+    assert "can_download_live" not in project(make_app(shared=True), make_user("member"), can_download_live=True)
+
+
 def test_managers_see_manager_fields_and_viewers_do_not():
     version = uuid4()
     for persona in ("creator", "project_admin", "platform_admin", "maintainer"):
@@ -124,6 +131,26 @@ def test_manager_response_carries_the_suspend_state_only_as_suspended():
     assert result["suspended"] is True and "security_state" not in result
 
 
+def test_categories_are_resolved_in_stored_order_skipping_missing_ids_for_a_viewer():
+    app = make_app(shared=True)
+    app.categories = ["cat-b", "cat-gone", "cat-a"]
+    names = {"cat-a": "Category A", "cat-b": "Category B"}
+    result = project(app, make_user("member"), category_names=names)
+    assert result["categories"] == [{"id": "cat-b", "name": "Category B"}, {"id": "cat-a", "name": "Category A"}]
+
+
+def test_categories_are_resolved_for_a_manager_too():
+    app = make_app(shared=True)
+    app.categories = ["cat-a"]
+    result = project(app, make_user("creator"), category_names={"cat-a": "Category A"})
+    assert result["categories"] == [{"id": "cat-a", "name": "Category A"}]
+
+
+def test_categories_default_to_empty_without_category_names():
+    app = make_app(shared=True)
+    assert project(app, make_user("member"))["categories"] == []
+
+
 @pytest.mark.parametrize("state, expected", [("clear", []), ("suspended", ["activate", "move", "publish", "share_on"])])
 def test_suspension_refuses_projects_the_backend_refusal_list(state, expected):
     """UI AR-8 / AR-12: clients read the refused actions from the server, from the one access-module constant."""
@@ -135,3 +162,9 @@ def test_suspension_refuses_projects_the_backend_refusal_list(state, expected):
             continue  # a suspended app is not shown to a viewer at all
         assert result["suspension_refuses"] == expected
     assert sorted(SUSPEND_GATED_ACTIONS) == ["activate", "move", "publish", "share_on"]
+
+
+def test_unique_users_count_is_always_present_and_passes_through():
+    app, user = make_app(shared=True), make_user("member")
+    assert project(app, user)["unique_users_count"] is None
+    assert project(app, user, unique_users_count=7)["unique_users_count"] == 7

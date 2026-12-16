@@ -37,10 +37,13 @@ from pydantic import (
 from pydantic.alias_generators import to_camel
 
 from codemie.configs import config
+from codemie.configs.llm_config import ModelStatus
 from codemie.core.ability import Owned
 from codemie.core.constants import CodeIndexType, ChatRole, BackgroundTaskStatus, DatasourceTypes
+from codemie.core.headroom_savings import HeadroomSavings
 from codemie.core.routing_info import RoutingInfo
 from codemie.core.run_attributes import RUN_ATTRIBUTES_REQUEST_DESC, RunAttributesError, validate_run_attributes
+from codemie.core.tool_confirmation_policy import ToolCallPolicy  # noqa: F401  (re-export)
 
 if TYPE_CHECKING:
     from codemie.rest_api.security.user import User
@@ -54,8 +57,8 @@ from codemie.rest_api.models.base import (
     PydanticListType,
 )
 from codemie.rest_api.models.standard import PostResponse
-from sqlalchemy import Boolean, text, String as SQLString
-from sqlalchemy.dialects.postgresql import TIMESTAMP, ARRAY
+from sqlalchemy import Boolean, FetchedValue, text, String as SQLString, UniqueConstraint
+from sqlalchemy.dialects.postgresql import TIMESTAMP, ARRAY, UUID as PGUUID
 from sqlmodel import (
     SQLModel,
     Field as SQLField,
@@ -379,6 +382,37 @@ class LLMBulkRetirementRequest(ConfiguredModel):
     check_models_existence: bool = True
 
 
+class LLMModelRetireRequest(ConfiguredModel):
+    target_model: str
+
+    @field_validator("target_model", mode="before")
+    @classmethod
+    def not_blank(cls, v: str) -> str:
+        if not v or not v.strip():
+            raise ValueError("Model name must not be empty or whitespace")
+        return v
+
+
+class LLMModelStatusUpdateRequest(ConfiguredModel):
+    status: ModelStatus
+
+
+class LLMModelStatusBulkUpdateItem(ConfiguredModel):
+    base_name: str
+    status: ModelStatus
+
+
+class LLMModelStatusBulkUpdateRequest(ConfiguredModel):
+    updates: list[LLMModelStatusBulkUpdateItem] = Field(..., min_length=1, max_length=100)
+
+    @model_validator(mode="after")
+    def no_duplicate_base_names(self) -> "LLMModelStatusBulkUpdateRequest":
+        base_names = [u.base_name for u in self.updates]
+        if len(set(base_names)) != len(base_names):
+            raise ValueError("updates must not contain duplicate base_name entries")
+        return self
+
+
 class Application(BaseModelWithSQLSupport, Owned, table=True):
     __tablename__ = "applications"
 
@@ -387,6 +421,10 @@ class Application(BaseModelWithSQLSupport, Owned, table=True):
         SHARED = "shared"
 
     name: str
+    project_instance_id: uuid.UUID = SQLField(
+        default_factory=uuid.uuid4,
+        sa_column=Column(PGUUID(as_uuid=True), nullable=False, server_default=FetchedValue()),
+    )
     display_name: Optional[str] = SQLField(default=None, max_length=150)
     description: Optional[str] = SQLField(default=None, max_length=500)  # Project description
     git_repos: list[GitRepo] = SQLField(default_factory=list, sa_column=Column(PydanticListType(GitRepo)))
@@ -402,10 +440,10 @@ class Application(BaseModelWithSQLSupport, Owned, table=True):
 
     # Custom PostgreSQL indexes
     # ix_applications_name: GIN trigram index for ILIKE search performance
-    # ix_applications_name_lower: UNIQUE functional index on LOWER(name)
-    # for case-insensitive uniqueness (created by migration)
     __table_args__ = (
+        UniqueConstraint("project_instance_id", name="uq_applications_project_instance_id"),
         Index("ix_applications_name", "name", postgresql_using="gin", postgresql_ops={"name": "gin_trgm_ops"}),
+        Index("ix_applications_active_name_lower", text("lower(name)"), postgresql_where=text("deleted_at IS NULL")),
         CheckConstraint("project_type IN ('personal', 'shared')", name="ck_applications_project_type"),
         CheckConstraint(
             "chargeback_attribution IN ('project', 'cost_center')", name="ck_applications_chargeback_attribution"
@@ -619,30 +657,6 @@ class RunAttributesValidatorMixin:
             raise ValueError(str(exc)) from exc
 
 
-class ToolCallPolicy(str, Enum):
-    """How tool calls are confirmed during an assistant conversation."""
-
-    ASK_FOR_APPROVAL = "ask_for_approval"
-    AUTO_APPROVE = "auto_approve"
-    APPROVE_FOR_ME = "approve_for_me"
-
-    @property
-    def strictness(self) -> int:
-        """Relative confirmation strictness; higher requires more user approval."""
-        match self:
-            case ToolCallPolicy.ASK_FOR_APPROVAL:
-                return 2
-            case ToolCallPolicy.APPROVE_FOR_ME:
-                return 1
-            case _:
-                return 0
-
-    @staticmethod
-    def stricter(a: "ToolCallPolicy", b: "ToolCallPolicy") -> "ToolCallPolicy":
-        """Return whichever policy requires more confirmation."""
-        return a if a.strictness >= b.strictness else b
-
-
 class ToolCallAction(str, Enum):
     """User decision on a paused tool-call confirmation."""
 
@@ -737,6 +751,14 @@ class AssistantChatRequest(FileNamesCountValidatorMixin, RunAttributesValidatorM
         description=(
             "Optional list of skill IDs to include for this request. "
             "These are merged with the assistant's existing skill_ids."
+        ),
+    )
+    context_override: list[str] | None = Field(
+        default=None,
+        description=(
+            "Optional list of datasource IDs that replace the assistant's own datasources for this request. "
+            "Any datasource the user can read is accepted, including those of other projects. "
+            "Empty or absent means the assistant's own datasources are used."
         ),
     )
     enable_web_search: Optional[bool] = Field(
@@ -901,6 +923,7 @@ class InfoResponse(BaseResponse):
     version: str
     description: str
     file_datasource_max_upload_count: int
+    idp_managed_enabled: bool = False
 
 
 class DeploymentVersionItem(ConfiguredModel):
@@ -934,7 +957,7 @@ class UserResponse(BaseModel):
     email: str = Field(default="")  # Added for user management (EPMCDME-10160)
     # Phase 2: Replaced applications/applications_admin with projects array
     projects: list[ProjectInfoResponse] = Field(default_factory=list)
-    project_limit: Optional[int] = None  # NULL = unlimited (admins); None when user management disabled
+    project_limit: Optional[int] = None
     picture: str = Field(default="")
     knowledge_bases: list[str] = Field(default_factory=list)
     user_type: Optional[str] = None
@@ -983,9 +1006,11 @@ SYSTEM_USER = CreatedByUser(id="00000000-0000-0000-0000-000000000000", username=
 
 
 class TokensUsage(BaseModel):
-    input_tokens: int
-    output_tokens: int
+    # None on a pending turn means the ledger fills it by request_id.
+    input_tokens: int | None
+    output_tokens: int | None
     cached_tokens: int = 0
+    cache_creation_tokens: int = 0
     # AD-28 rule 3: a truthful settled subtotal, never a fabricated total - money_spent stays
     # a required float, but no longer implies "this is the whole cost" on its own; check the
     # two flags below first. Both default False and are additive so existing callers that never
@@ -998,6 +1023,7 @@ class TokensUsage(BaseModel):
     money_spent_pending: bool = False
     # AD-28 rule 3: the ledger CANNOT answer for this - do not retry; money_spent above is a partial.
     money_spent_unavailable: bool = False
+    headroom: HeadroomSavings | None = None
 
 
 class IdeToolArgument(ConfiguredModel):

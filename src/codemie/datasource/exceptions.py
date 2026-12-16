@@ -44,6 +44,36 @@ class UnauthorizedException(Exception):
         super().__init__(self.ERROR_MSG.format(_format_datasource_name(datasource_type)), *args, **kwargs)
 
 
+class SharePointAuthException(UnauthorizedException):
+    """Raised when SharePoint sign-in fails: missing, invalid, or expired credentials.
+
+    Carries a user-actionable message (no AADSTS codes or HTTP status numbers) that is
+    also used verbatim as the 422 response detail and the persisted IndexInfo.text.
+    """
+
+    def __init__(self, message: str) -> None:
+        Exception.__init__(self, message)
+
+
+class SharePointAccessException(UnauthorizedException):
+    """Raised when SharePoint sign-in succeeds but the account lacks access to a resource.
+
+    Carries a user-actionable message (no AADSTS codes or HTTP status numbers) that is
+    also used verbatim as the 422 response detail and the persisted IndexInfo.text.
+    """
+
+    def __init__(self, message: str) -> None:
+        Exception.__init__(self, message)
+
+
+class SharePointUnavailableException(UnauthorizedException):
+    """Raised when SharePoint or Microsoft sign-in could not be reached (timeout, connection
+    failure, 408, 429 or 5xx): the stored details may be fine, so a retry can succeed."""
+
+    def __init__(self) -> None:
+        super().__init__("SharePoint")
+
+
 class ConnectionException(Exception):
     """Exception raised when connection to datasource fails."""
 
@@ -113,6 +143,32 @@ class UnreadableWorkbookError(Exception):
         # Reconstruct cleanly across the file process pool (ProcessPoolExecutor) boundary
         # without re-wrapping the already-formatted message.
         return (self.__class__, (self.file_name, self.details))
+
+
+class FileParsingTimeoutError(Exception):
+    """Raised when a file parse submitted to the shared process pool exceeds the configured timeout."""
+
+    ERROR_MSG = "File parsing timed out after {timeout_seconds}s"
+
+    def __init__(self, timeout_seconds: float = 0, *args, **kwargs):
+        self.timeout_seconds = timeout_seconds
+        super().__init__(self.ERROR_MSG.format(timeout_seconds=timeout_seconds), *args, **kwargs)
+
+    def __reduce__(self):
+        return (self.__class__, (self.timeout_seconds,))
+
+
+class AllFilesTimedOutError(Exception):
+    """Raised when file parsing timed out for at least one file and no file of the run produced documents."""
+
+    ERROR_MSG = "File parsing timed out for {timed_out_count} file(s); nothing was indexed"
+
+    def __init__(self, timed_out_count: int = 0, *args, **kwargs):
+        self.timed_out_count = timed_out_count
+        super().__init__(self.ERROR_MSG.format(timed_out_count=timed_out_count), *args, **kwargs)
+
+    def __reduce__(self):
+        return (self.__class__, (self.timed_out_count,))
 
 
 class NoChunksImportedException(Exception):

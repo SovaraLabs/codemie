@@ -49,6 +49,7 @@ from codemie.rest_api.routers.index._common import (
     _index_unique_check,
     _kb_demo_user_check,
     _validate_project_change,
+    _require_full_reindex_for_embedding_model,
 )
 
 
@@ -223,12 +224,15 @@ def update_knowledge_base_confluence(
     if hasattr(request, 'new_project_name'):
         _validate_project_change(request.new_project_name, request.project_name, request.name, user)
 
+    _require_full_reindex_for_embedding_model(request.name, request.embedding_model, kb_index[0], full_reindex)
+
     # Update the index
     if (
         request.description is not None
         or request.project_space_visible is not None
         or request.cql is not None
         or request.setting_id is not None
+        or request.embedding_model
         or (hasattr(request, 'new_project_name') and request.new_project_name)
     ):
         kb_index[0].update_index(
@@ -240,6 +244,7 @@ def update_knowledge_base_confluence(
             setting_id=request.setting_id,
             project_name=request.new_project_name if hasattr(request, 'new_project_name') else None,
             guardrail_assignments=request.guardrail_assignments,
+            embeddings_model=request.embedding_model,
         )
 
     if full_reindex is not True and resume_indexing is not True:
@@ -301,6 +306,11 @@ def update_knowledge_base_jira(
     # Check if project change is requested
     _validate_project_change(request.new_project_name, request.project_name, request.name, user)
 
+    # Incremental reindex keeps the old vectors, so only a full reindex that actually runs may change the model.
+    _require_full_reindex_for_embedding_model(
+        request.name, request.embedding_model, kb_index, full_reindex and not incremental_reindex
+    )
+
     jira_creds = SettingsService.get_jira_creds(
         user_id=user.id,
         project_name=request.project_name,
@@ -333,6 +343,7 @@ def update_knowledge_base_jira(
         setting_id=request.setting_id,
         project_name=request.new_project_name,
         guardrail_assignments=request.guardrail_assignments,
+        embeddings_model=request.embedding_model,
     )
 
     if not full_reindex and not incremental_reindex:
@@ -399,6 +410,11 @@ def update_knowledge_base_xray(
     # Check if project change is requested
     _validate_project_change(request.new_project_name, request.project_name, request.name, user)
 
+    # Incremental reindex keeps the old vectors, so only a full reindex that actually runs may change the model.
+    _require_full_reindex_for_embedding_model(
+        request.name, request.embedding_model, kb_index, full_reindex and not incremental_reindex
+    )
+
     # Update the index
     kb_index.update_index(
         user=user,
@@ -409,6 +425,7 @@ def update_knowledge_base_xray(
         setting_id=request.setting_id,
         project_name=request.new_project_name,
         guardrail_assignments=request.guardrail_assignments,
+        embeddings_model=request.embedding_model,
     )
 
     if not full_reindex and not incremental_reindex:

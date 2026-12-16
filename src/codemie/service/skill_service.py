@@ -37,6 +37,7 @@ from codemie.service.monitoring.metrics_constants import SKILL_GENERATOR_TOTAL_M
 from codemie.service.request_summary_manager import request_summary_manager
 from codemie.service.spend.origin_context import spend_origin
 from codemie.service.spend.traffic_class import TrafficOrigin
+from codemie.service.assistant.mcp_secrets import find_masked_fields, masked_secrets_error, restore_masked_secrets
 from codemie.service.mcp.access_control import MCPAccessControlService
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.core.models import CreatedByUser
@@ -330,7 +331,7 @@ class SkillService:
     # ============================================================================
 
     @staticmethod
-    def list_skills(
+    def list_skills(  # noqa: PLR0913 - mcp_config_ids joins a signature that was already over the limit
         user: User,
         project: list[str] | None = None,
         visibility: SkillVisibility | None = None,
@@ -342,6 +343,7 @@ class SkillService:
         assistant_id: str | None = None,
         marketplace_filter: MarketplaceFilter = MarketplaceFilter.DEFAULT,
         sort_by: SkillSortBy = SkillSortBy.CREATED_DATE,
+        mcp_config_ids: list[str] | None = None,
     ) -> SkillListPaginatedResponse:
         """
         List skills accessible to user with optional filters.
@@ -358,6 +360,8 @@ class SkillService:
             assistant_id: If provided, marks which skills are attached to this assistant
             marketplace_filter: Controls marketplace skill inclusion (DEFAULT/EXCLUDE/INCLUDE)
             sort_by: Sort field (CREATED_DATE, ASSISTANTS_COUNT, or RELEVANCE)
+            mcp_config_ids: Keep only skills with a link to any of these MCP configs
+                (None = no filter, empty list = nothing)
 
         Returns:
             Paginated list of skills with metadata
@@ -382,6 +386,7 @@ class SkillService:
             per_page=per_page,
             marketplace_filter=marketplace_filter,
             sort_by=sort_by,
+            mcp_config_ids=mcp_config_ids,
         )
 
         # Get attached skill IDs if assistant_id provided
@@ -534,6 +539,12 @@ class SkillService:
         - Sets author_id, author_name, author_username from user
         - Sets version to "1.0.0"
         """
+        SkillService._require_project_access(
+            request.project, user, "Only admins or project members can create skills in a project"
+        )
+        if offenders := find_masked_fields(request.mcp_servers):
+            raise masked_secrets_error(offenders)
+
         # Check for duplicate name
         existing = SkillRepository.get_by_name_author_project(
             name=request.name,
@@ -614,17 +625,26 @@ class SkillService:
         if request.project is None or request.project == skill.project:
             return None
 
-        user_admin_projects = user.applications_admin if hasattr(user, 'applications_admin') else []
-        is_admin_of_target = user.is_admin or request.project in user_admin_projects
+        SkillService._require_project_access(
+            request.project, user, "Only admins or project members can move skills to a project"
+        )
+        return request.project
 
-        if not is_admin_of_target and request.project not in user.applications:
+    @staticmethod
+    def _require_project_access(project: str, user: User, help_text: str) -> None:
+        """
+        Ensure the user may place skills in the project.
+
+        Raises:
+            ExtendedHTTPException: If the user is neither an admin nor a member of the project.
+        """
+        if not user.has_access_to_application(project):
             raise ExtendedHTTPException(
                 code=status.HTTP_403_FORBIDDEN,
                 message=SkillErrors.PERMISSION_DENIED,
-                details=f"You don't have access to project '{request.project}'",
-                help="Only admins or project members can move skills to a project",
+                details=f"You don't have access to project '{project}'",
+                help=help_text,
             )
-        return request.project
 
     @staticmethod
     def _check_duplicate_name(skill_id: str, target_name: str, target_project: str, author_id: str) -> None:
@@ -693,6 +713,9 @@ class SkillService:
             )
 
         SkillService._raise_if_no_access(user, skill, Action.WRITE)
+
+        if request.mcp_servers is not None:
+            request.mcp_servers = restore_masked_secrets(request.mcp_servers, skill.mcp_servers)
 
         # Validate and apply project change
         updates = {}

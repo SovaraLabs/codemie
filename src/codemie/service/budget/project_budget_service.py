@@ -34,6 +34,7 @@ from codemie.enterprise.litellm.budget_provider_adapter import PROJECT_KEY_ALIAS
 from codemie.repository.budget_repository import budget_repository
 from codemie.repository.project_enrichment_repository import project_enrichment_repository
 from codemie.repository.project_budget_repository import (
+    MemberAllocationColumnUpdates,
     project_budget_assignment_repository,
     project_budget_group_repository,
     project_member_budget_assignment_repository,
@@ -70,11 +71,21 @@ from codemie.service.activity.activity_models import (
     BudgetManagementEvent,
 )
 from codemie.service.activity.activity_repository import activity_event_repository
-from codemie.service.budget.provider import BudgetEnforcementProvider, BudgetProviderMemberState, BudgetProviderState
+from codemie.service.budget.bulk_member_override import BulkMemberOverrideRunner
+from codemie.service.budget.member_sync_inflight import forget_member_syncs
+from codemie.service.budget.provider import (
+    BudgetEnforcementProvider,
+    BudgetProviderMemberState,
+    BudgetProviderState,
+    MemberSyncItem,
+)
 from codemie.service.budget.provider_registry import get_active_provider, is_sync_current
 
 if TYPE_CHECKING:
+    from codemie.rest_api.security.user import User
     from codemie.rest_api.models.project_budget import (
+        BulkMemberOverrideItem,
+        BulkMemberOverrideResult,
         CategoryBudgetSpec,
         CategoryBudgetSpecUpdate,
         ProjectBudgetCreateRequest,
@@ -363,6 +374,8 @@ class ProjectBudgetService:
         for key in list(_resolution_cache.keys()):
             if key[0] == project_name and key[1] == budget_category:
                 _resolution_cache.pop(key, None)
+        # Member syncs already running read the old budget state; later callers start a fresh one.
+        forget_member_syncs(project_name, budget_category)
 
     @staticmethod
     def _effective_member_budget_id(
@@ -554,9 +567,32 @@ class ProjectBudgetService:
                 raw=member_state.metadata,
             ),
             sync_status=member_state.sync_status,
-            budget_reset_at=member_state.budget_reset_at,
+            columns=MemberAllocationColumnUpdates(budget_reset_at=member_state.budget_reset_at),
         )
         return member_state
+
+    @staticmethod
+    def _member_sync_item(
+        allocation: ProjectMemberBudgetAssignment,
+        budget: Budget,
+        effective_max_budget: float | None,
+    ) -> MemberSyncItem:
+        return MemberSyncItem(
+            allocation_id=str(allocation.id),
+            project_budget_id=getattr(budget, "budget_id", None),
+            project_name=getattr(allocation, "project_name", None),
+            budget_category=getattr(allocation, "budget_category", None),
+            user_id=getattr(allocation, "user_id", None),
+            allocation_mode=getattr(allocation, "allocation_mode", None),
+            effective_budget_id=getattr(allocation, "effective_budget_id", None),
+            override_budget_id=getattr(allocation, "override_budget_id", None),
+            shared_budget_id=getattr(allocation, "shared_budget_id", None),
+            allocated_max_budget=getattr(allocation, "allocated_max_budget", None),
+            allocated_soft_budget=getattr(allocation, "allocated_soft_budget", None),
+            budget_duration=getattr(budget, "budget_duration", None),
+            budget_reset_at=getattr(budget, "budget_reset_at", None),
+            effective_max_budget=effective_max_budget,
+        )
 
     async def _sync_created_member_allocations(
         self,
@@ -567,6 +603,7 @@ class ProjectBudgetService:
         allocations: list[ProjectMemberBudgetAssignment],
         enforce_limit: bool,
     ) -> None:
+        prepared: list[dict] = []
         for alloc in allocations:
             provider_name = getattr(provider, "provider_name", "unknown")
             project_name = getattr(alloc, "project_name", None)
@@ -575,6 +612,9 @@ class ProjectBudgetService:
             allocation_id = getattr(alloc, "id", None)
             user_id = getattr(alloc, "user_id", None)
             allocation_mode = getattr(alloc, "allocation_mode", None)
+            item: MemberSyncItem | None = None
+            prepare_exc: Exception | None = None
+            effective_budget_id = None
             try:
                 effective_budget_id = self._effective_member_budget_id(budget_id, alloc) if budget_id else None
                 logger.debug(
@@ -587,35 +627,82 @@ class ProjectBudgetService:
                     f"allocated_soft_budget={getattr(alloc, 'allocated_soft_budget', None)!r}"
                 )
                 effective_max_budget = member_effective_max_budget(alloc, budget, enforce_limit)
-                member_state = await self._sync_member_allocation(
-                    session=session,
-                    provider=provider,
-                    allocation=alloc,
-                    budget=budget,
-                    effective_max_budget=effective_max_budget,
+                item = self._member_sync_item(alloc, budget, effective_max_budget)
+            except Exception as exc:
+                prepare_exc = exc
+            prepared.append(
+                {
+                    "alloc": alloc,
+                    "provider_name": provider_name,
+                    "project_name": project_name,
+                    "budget_id": budget_id,
+                    "budget_category": budget_category,
+                    "allocation_id": allocation_id,
+                    "user_id": user_id,
+                    "effective_budget_id": effective_budget_id,
+                    "item": item,
+                    "prepare_exc": prepare_exc,
+                }
+            )
+
+        items = [entry["item"] for entry in prepared if entry["item"] is not None]
+        try:
+            results = await provider.sync_member_allocations(items)
+        except Exception as exc:
+            results = [exc] * len(items)
+        result_iter = iter(results)
+
+        for entry in prepared:
+            outcome = entry["prepare_exc"] if entry["item"] is None else next(result_iter)
+            if isinstance(outcome, Exception):
+                logger.warning(
+                    f"budget_event=provider_member_budget_sync_failed component=project_budget_service "
+                    f"provider={entry['provider_name']!r} project_name={entry['project_name']!r} "
+                    f"budget_id={entry['budget_id']!r} budget_category={entry['budget_category']!r} "
+                    f"allocation_id={entry['allocation_id']!r} user_id={entry['user_id']!r} error={outcome}"
                 )
+                await self._mark_member_sync_failed(session, entry["alloc"])
+                continue
+
+            member_state = outcome
+            try:
                 await self._persist_child_budget_provider_state(
                     session,
-                    budget_id=effective_budget_id,
+                    budget_id=entry["effective_budget_id"],
                     member_state=member_state,
+                )
+                await project_member_budget_assignment_repository.update_provider_metadata(
+                    session,
+                    allocation_id=entry["alloc"].id,
+                    provider_metadata={
+                        **self._build_provider_metadata(
+                            provider=member_state.provider,
+                            provider_member_ref=member_state.provider_member_ref,
+                            provider_budget_id=member_state.provider_budget_id,
+                            sync_status=member_state.sync_status,
+                            raw=member_state.metadata,
+                        )
+                    },
+                    sync_status=member_state.sync_status,
+                    columns=MemberAllocationColumnUpdates(budget_reset_at=member_state.budget_reset_at),
                 )
                 logger.debug(
                     f"budget_event=provider_member_budget_sync_completed component=project_budget_service "
-                    f"provider={member_state.provider!r} project_name={project_name!r} "
-                    f"budget_id={budget_id!r} effective_budget_id={effective_budget_id!r} "
-                    f"budget_category={budget_category!r} allocation_id={allocation_id!r} "
-                    f"user_id={user_id!r} provider_member_ref={member_state.provider_member_ref!r} "
+                    f"provider={member_state.provider!r} project_name={entry['project_name']!r} "
+                    f"budget_id={entry['budget_id']!r} effective_budget_id={entry['effective_budget_id']!r} "
+                    f"budget_category={entry['budget_category']!r} allocation_id={entry['allocation_id']!r} "
+                    f"user_id={entry['user_id']!r} provider_member_ref={member_state.provider_member_ref!r} "
                     f"provider_budget_id={member_state.provider_budget_id!r} "
                     f"sync_status={member_state.sync_status!r} budget_reset_at={member_state.budget_reset_at!r}"
                 )
             except Exception as exc:
                 logger.warning(
                     f"budget_event=provider_member_budget_sync_failed component=project_budget_service "
-                    f"provider={provider_name!r} project_name={project_name!r} budget_id={budget_id!r} "
-                    f"budget_category={budget_category!r} allocation_id={allocation_id!r} "
-                    f"user_id={user_id!r} error={exc}"
+                    f"provider={entry['provider_name']!r} project_name={entry['project_name']!r} "
+                    f"budget_id={entry['budget_id']!r} budget_category={entry['budget_category']!r} "
+                    f"allocation_id={entry['allocation_id']!r} user_id={entry['user_id']!r} error={exc}"
                 )
-                await self._mark_member_sync_failed(session, alloc)
+                await self._mark_member_sync_failed(session, entry["alloc"])
 
     @staticmethod
     async def _mark_member_sync_failed(session: AsyncSession, alloc: ProjectMemberBudgetAssignment) -> None:
@@ -878,8 +965,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         data: "ProjectBudgetCreateRequest",
-        actor_id: str,
-        actor_name: str = "",
+        actor: User,
     ) -> Budget:
         """12-step project budget creation flow.
 
@@ -903,7 +989,7 @@ class ProjectBudgetService:
             f"project_name={data.project_name!r} requested_budget_id={data.budget_id!r} "
             f"budget_category={data.budget_category.value!r} allocation_mode={data.allocation_mode!r} "
             f"max_budget={data.max_budget!r} soft_budget={data.soft_budget!r} "
-            f"budget_duration={data.budget_duration!r} actor_id={actor_id!r} actor_name={actor_name!r}"
+            f"budget_duration={data.budget_duration!r} actor_id={actor.id!r} actor_name={actor.username!r}"
         )
         try:
             self._validate_constraints(
@@ -963,7 +1049,7 @@ class ProjectBudgetService:
             max_budget=data.max_budget,
             budget_duration=data.budget_duration,
             budget_category=data.budget_category.value,
-            created_by=actor_id,
+            created_by=actor.id,
         )
         try:
             budget = await budget_repository.insert(session, budget)
@@ -977,7 +1063,7 @@ class ProjectBudgetService:
             budget_category=data.budget_category.value,
             budget_id=budget_id,
             allocation_mode=data.allocation_mode,
-            assigned_by=actor_id,
+            assigned_by=actor.id,
         )
         assignment = await project_budget_assignment_repository.insert(session, assignment)
 
@@ -1000,7 +1086,7 @@ class ProjectBudgetService:
             project_name=data.project_name,
             budget_category=data.budget_category.value,
             allocation_mode=data.allocation_mode,
-            assigned_by=actor_id,
+            assigned_by=actor.id,
         )
         logger.debug(
             f"budget_event=project_budget_allocations_built component=project_budget_service "
@@ -1021,7 +1107,7 @@ class ProjectBudgetService:
             session,
             main_budget=budget,
             project_name=data.project_name,
-            actor_id=actor_id,
+            actor_id=actor.id,
             per_member_soft_budget=shared_soft,
             per_member_max_budget=shared_max,
         )
@@ -1056,7 +1142,7 @@ class ProjectBudgetService:
             f"budget_event=project_budget_create_completed component=project_budget_service "
             f"project_name={data.project_name!r} budget_id={budget_id!r} "
             f"budget_category={data.budget_category.value!r} member_count={member_count} "
-            f"actor_id={actor_id!r} actor_name={actor_name or actor_id!r}"
+            f"actor_id={actor.id!r} actor_name={actor.username or actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -1064,8 +1150,12 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_CREATED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=budget.budget_id,
-                actor_id=actor_id,
+                entity_label=budget.name,
+                actor_id=actor.id,
                 attributes={"project_name": data.project_name},
+                project_name=data.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -1135,25 +1225,26 @@ class ProjectBudgetService:
 
     # ==================== Update ====================
 
-    async def _sync_fixed_allocation(
+    async def _persist_resynced_member_state(
         self,
         session: AsyncSession,
         budget: Budget,
         updated: ProjectMemberBudgetAssignment,
-        provider: BudgetEnforcementProvider,
+        member_state: BudgetProviderMemberState,
     ) -> None:
-        """Sync a single FIXED-mode member allocation with the provider."""
-        await self._ensure_override_child_budget(
+        """Persist the provider state of one re-synced member allocation in the caller's transaction."""
+        await project_member_budget_assignment_repository.update_provider_metadata(
             session,
-            main_budget=budget,
-            project_name=updated.project_name,
-            user_id=updated.user_id,
-            actor_id=getattr(budget, "created_by", "system"),
-            allocated_soft_budget=updated.allocated_soft_budget,
-            allocated_max_budget=updated.allocated_max_budget,
-        )
-        member_state = await self._sync_member_allocation(
-            session=session, provider=provider, allocation=updated, budget=budget
+            allocation_id=updated.id,
+            provider_metadata=self._build_provider_metadata(
+                provider=member_state.provider,
+                provider_member_ref=member_state.provider_member_ref,
+                provider_budget_id=member_state.provider_budget_id,
+                sync_status=member_state.sync_status,
+                raw=member_state.metadata,
+            ),
+            sync_status=member_state.sync_status,
+            columns=MemberAllocationColumnUpdates(budget_reset_at=member_state.budget_reset_at),
         )
         await self._persist_child_budget_provider_state(
             session,
@@ -1161,7 +1252,22 @@ class ProjectBudgetService:
             member_state=member_state,
         )
 
-    async def _resync_member_allocation(
+    @staticmethod
+    def _log_resync_member_failure(
+        provider: BudgetEnforcementProvider,
+        budget_id: str,
+        alloc: ProjectMemberBudgetAssignment,
+        exc: Exception,
+    ) -> None:
+        logger.warning(
+            f"budget_event=provider_member_budget_sync_failed component=project_budget_service "
+            f"provider={getattr(provider, 'provider_name', 'unknown')!r} "
+            f"project_name={alloc.project_name!r} budget_id={budget_id!r} "
+            f"budget_category={alloc.budget_category!r} allocation_id={alloc.id!r} "
+            f"user_id={alloc.user_id!r} error={exc}"
+        )
+
+    async def _prepare_resync_member(
         self,
         session: AsyncSession,
         *,
@@ -1171,7 +1277,8 @@ class ProjectBudgetService:
         new_amounts: tuple[float, float] | None,
         effective_max_budget: float | None,
         provider: BudgetEnforcementProvider,
-    ) -> tuple[float, float] | None:
+    ) -> tuple[ProjectMemberBudgetAssignment, MemberSyncItem, tuple[float, float]] | None:
+        """Update one member allocation and build its provider batch item; None skips the member."""
         if new_amounts is None:
             return None
         new_max, new_soft = new_amounts
@@ -1188,33 +1295,28 @@ class ProjectBudgetService:
                 return None
 
             if updated.allocation_mode == AllocationMode.FIXED.value:
-                await self._sync_fixed_allocation(session, budget, updated, provider)
-                return None
-
-            member_state = await self._sync_member_allocation(
-                session=session,
-                provider=provider,
-                allocation=updated,
-                budget=budget,
-                effective_max_budget=effective_max_budget,
-            )
-            await self._persist_child_budget_provider_state(
-                session,
-                budget_id=self._effective_member_budget_id(budget_id, updated),
-                member_state=member_state,
-            )
-
+                await self._ensure_override_child_budget(
+                    session,
+                    main_budget=budget,
+                    project_name=updated.project_name,
+                    user_id=updated.user_id,
+                    actor_id=getattr(budget, "created_by", "system"),
+                    allocated_soft_budget=updated.allocated_soft_budget,
+                    allocated_max_budget=updated.allocated_max_budget,
+                )
+                item = self._member_sync_item(updated, budget, None)
+                return updated, item, (updated.allocated_max_budget, updated.allocated_soft_budget)
+            item = self._member_sync_item(updated, budget, effective_max_budget)
             return (
-                effective_max_budget if effective_max_budget is not None else updated.allocated_max_budget
-            ), updated.allocated_soft_budget
-        except Exception as exc:
-            logger.warning(
-                f"budget_event=provider_member_budget_sync_failed component=project_budget_service "
-                f"provider={getattr(provider, 'provider_name', 'unknown')!r} "
-                f"project_name={alloc.project_name!r} budget_id={budget_id!r} "
-                f"budget_category={alloc.budget_category!r} allocation_id={alloc.id!r} "
-                f"user_id={alloc.user_id!r} error={exc}"
+                updated,
+                item,
+                (
+                    effective_max_budget if effective_max_budget is not None else updated.allocated_max_budget,
+                    updated.allocated_soft_budget,
+                ),
             )
+        except Exception as exc:
+            self._log_resync_member_failure(provider, budget_id, alloc, exc)
             await self._mark_member_sync_failed(session, alloc)
             return None
 
@@ -1275,9 +1377,11 @@ class ProjectBudgetService:
             ),
             enforce_limit,
         )
-        shared_sample: tuple[float, float] | None = None
+        prepared: list[
+            tuple[ProjectMemberBudgetAssignment, ProjectMemberBudgetAssignment, MemberSyncItem, tuple[float, float]]
+        ] = []
         for alloc in allocations:
-            sample = await self._resync_member_allocation(
+            prepared_member = await self._prepare_resync_member(
                 session,
                 budget_id=budget_id,
                 budget=budget,
@@ -1286,7 +1390,15 @@ class ProjectBudgetService:
                 effective_max_budget=None if enforce_limit else eff_max,
                 provider=provider,
             )
-            shared_sample = shared_sample or sample
+            if prepared_member is not None:
+                prepared.append((alloc, *prepared_member))
+
+        try:
+            outcomes = await provider.sync_member_allocations([item for _, _, item, _ in prepared])
+        except Exception as exc:
+            outcomes = [exc] * len(prepared)
+
+        shared_sample = await self._persist_resync_outcomes(session, budget_id, budget, provider, prepared, outcomes)
         if shared_sample is not None:
             # Samples are (max, soft); the shared row takes them only through the one amount rule.
             shared_soft, shared_max = shared_project_budget_amounts(
@@ -1299,6 +1411,34 @@ class ProjectBudgetService:
             budget=budget,
             shared_sample=shared_sample,
         )
+
+    async def _persist_resync_outcomes(  # noqa: PLR0913
+        self,
+        session: AsyncSession,
+        budget_id: str,
+        budget: Budget,
+        provider: BudgetEnforcementProvider,
+        prepared: list[
+            tuple[ProjectMemberBudgetAssignment, ProjectMemberBudgetAssignment, MemberSyncItem, tuple[float, float]]
+        ],
+        outcomes: list[Any],
+    ) -> tuple[float, float] | None:
+        """Persist each synced member state, log failures, and return the first non-FIXED member's amounts."""
+        shared_sample: tuple[float, float] | None = None
+        for (alloc, updated, _item, amounts), outcome in zip(prepared, outcomes, strict=True):
+            if isinstance(outcome, Exception):
+                self._log_resync_member_failure(provider, budget_id, alloc, outcome)
+                await self._mark_member_sync_failed(session, alloc)
+                continue
+            try:
+                await self._persist_resynced_member_state(session, budget, updated, outcome)
+            except Exception as exc:
+                self._log_resync_member_failure(provider, budget_id, alloc, exc)
+                await self._mark_member_sync_failed(session, alloc)
+                continue
+            if updated.allocation_mode != AllocationMode.FIXED.value:
+                shared_sample = shared_sample or amounts
+        return shared_sample
 
     async def recompute_equal_shares(self, session: AsyncSession, project_name: str) -> None:
         """Recompute and persist equal member shares for every project budget, without provider calls.
@@ -1359,7 +1499,7 @@ class ProjectBudgetService:
         session: AsyncSession,
         budget_id: str,
         data: "ProjectBudgetUpdateRequest",
-        actor_id: str,
+        actor: User,
     ) -> Budget:
         """Update a project budget and sync changed amounts with the provider."""
         budget = await budget_repository.get_by_id(session, budget_id)
@@ -1408,6 +1548,8 @@ class ProjectBudgetService:
                     eff_soft=eff_soft,
                     provider=provider,
                 )
+        else:
+            _assignment = await project_budget_assignment_repository.get_active_by_budget_id(session, budget_id)
 
         if _assignment is None:
             _assignment = await project_budget_assignment_repository.get_active_by_budget_id(session, budget_id)
@@ -1419,7 +1561,7 @@ class ProjectBudgetService:
             f"budget_event=project_budget_update_completed component=project_budget_service "
             f"project_name={project_name!r} budget_id={budget_id!r} "
             f"budget_category={budget.budget_category!r} updated_fields={change_attributes['updated_fields']!r} "
-            f"actor_id={actor_id!r}"
+            f"actor_id={actor.id!r}"
         )
         if change_attributes["updated_fields"]:
             await activity_event_repository.async_insert(
@@ -1428,8 +1570,12 @@ class ProjectBudgetService:
                     event_type=BudgetManagementEvent.PROJECT_BUDGET_UPDATED,
                     entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                     entity_id=budget_id,
-                    actor_id=actor_id,
+                    entity_label=budget.name,
+                    actor_id=actor.id,
                     attributes=change_attributes,
+                    project_name=project_name,
+                    actor_email=actor.email,
+                    actor_display_name=actor.name or None,
                 ),
                 session,
             )
@@ -1439,7 +1585,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         budget_id: str,
-        actor_id: str,
+        actor: User,
     ) -> Budget:
         """Recalculate member allocations and sync them through the active provider."""
         budget, assignment, _allocations = await self.get_project_budget(session, budget_id)
@@ -1455,18 +1601,12 @@ class ProjectBudgetService:
 
         # Invalidate resolution cache entries for all (project, category) entries after rebalance.
         if assignment is not None:
-            from codemie.service.budget.budget_resolution_service import _resolution_cache
-
-            proj = assignment.project_name
-            cat = assignment.budget_category
-            for key in list(_resolution_cache.keys()):
-                if key[0] == proj and key[1] == cat:
-                    _resolution_cache.pop(key, None)
+            self._invalidate_resolution_cache_for_project(assignment.project_name, assignment.budget_category)
 
         logger.info(
             f"budget_event=project_budget_rebalance_completed component=project_budget_service "
             f"project_name={assignment.project_name if assignment else None!r} budget_id={budget_id!r} "
-            f"budget_category={budget.budget_category!r} actor_id={actor_id!r}"
+            f"budget_category={budget.budget_category!r} actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -1474,11 +1614,15 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_REBALANCED,
                 entity_type=ActivityEntityType.BUDGET,
                 entity_id=budget_id,
-                actor_id=actor_id,
+                entity_label=budget.name,
+                actor_id=actor.id,
                 attributes={
                     "budget_category": budget.budget_category,
                     "project_name": assignment.project_name if assignment else None,
                 },
+                project_name=assignment.project_name if assignment else None,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -1488,7 +1632,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         budget_id: str,
-        actor_id: str,
+        actor: User,
     ) -> Budget:
         """Reset project and member enforcement state through the active provider."""
         from codemie.service.budget.provider import BudgetProviderState
@@ -1509,7 +1653,7 @@ class ProjectBudgetService:
             project_name=assignment.project_name,
             budget_category=BudgetCategory(budget.budget_category),
             budget_id=budget_id,
-            changed_by=actor_id,
+            changed_by=actor.id,
             models=existing_models or None,
         )
         update_fields = {
@@ -1568,7 +1712,7 @@ class ProjectBudgetService:
                         raw=member_state.metadata,
                     ),
                     sync_status=member_state.sync_status,
-                    budget_reset_at=member_state.budget_reset_at,
+                    columns=MemberAllocationColumnUpdates(budget_reset_at=member_state.budget_reset_at),
                 )
             except Exception as exc:
                 logger.warning(
@@ -1580,7 +1724,7 @@ class ProjectBudgetService:
             f"budget_event=project_budget_reset_completed component=project_budget_service "
             f"project_name={assignment.project_name!r} budget_id={budget_id!r} "
             f"budget_category={budget.budget_category!r} allocation_count={len(allocations)} "
-            f"actor_id={actor_id!r}"
+            f"actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -1588,11 +1732,15 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_RESET,
                 entity_type=ActivityEntityType.BUDGET,
                 entity_id=budget_id,
-                actor_id=actor_id,
+                entity_label=budget.name,
+                actor_id=actor.id,
                 attributes={
                     "budget_category": budget.budget_category,
                     "project_name": assignment.project_name,
                 },
+                project_name=assignment.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -1606,7 +1754,7 @@ class ProjectBudgetService:
         allocated_max_budget: float,
         allocated_soft_budget: float,
         override_reason: str | None,
-        actor_id: str,
+        actor: User,
     ) -> ProjectMemberBudgetAssignment:
         """Set a fixed member allocation override and rebalance remaining members."""
         budget, assignment, _allocations = await self.get_project_budget(session, budget_id)
@@ -1621,7 +1769,7 @@ class ProjectBudgetService:
             allocated_max_budget=allocated_max_budget,
             allocated_soft_budget=allocated_soft_budget,
             override_reason=override_reason,
-            assigned_by=actor_id,
+            assigned_by=actor.id,
         )
         if allocation is None:
             raise ExtendedHTTPException(code=404, message=f"Member allocation not found for user '{user_id}'")
@@ -1630,7 +1778,7 @@ class ProjectBudgetService:
             main_budget=budget,
             project_name=assignment.project_name if assignment else "",
             user_id=user_id,
-            actor_id=actor_id,
+            actor_id=actor.id,
             allocated_soft_budget=allocated_soft_budget,
             allocated_max_budget=allocated_max_budget,
         )
@@ -1643,7 +1791,7 @@ class ProjectBudgetService:
             allocation_mode=AllocationMode.FIXED.value,
             override_reason=override_reason,
         )
-        await self.rebalance_project_budget(session, budget_id, actor_id)
+        await self.rebalance_project_budget(session, budget_id, actor)
         if allocation is None:
             raise ExtendedHTTPException(code=404, message=f"Member allocation not found for user '{user_id}'")
         await activity_event_repository.async_insert(
@@ -1652,12 +1800,16 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.MEMBER_ALLOCATION_OVERRIDDEN,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=budget_id,
-                actor_id=actor_id,
+                entity_label=budget.name,
+                actor_id=actor.id,
                 attributes={
                     "user_id": user_id,
                     "allocated_max_budget": allocated_max_budget,
                     "allocated_soft_budget": allocated_soft_budget,
                 },
+                project_name=assignment.project_name if assignment else None,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -1666,16 +1818,25 @@ class ProjectBudgetService:
             f"project_name={assignment.project_name if assignment else None!r} budget_id={budget_id!r} "
             f"budget_category={budget.budget_category!r} user_id={user_id!r} "
             f"allocated_max_budget={allocated_max_budget!r} allocated_soft_budget={allocated_soft_budget!r} "
-            f"actor_id={actor_id!r} domain=budget_management"
+            f"actor_id={actor.id!r} domain=budget_management"
         )
         return allocation
+
+    async def bulk_override_member_allocations(
+        self,
+        session: AsyncSession,
+        items: list[tuple[int, BulkMemberOverrideItem]],
+        actor: User,
+    ) -> dict[int, BulkMemberOverrideResult]:
+        """Apply member overrides across budgets with one rebalance per touched budget."""
+        return await BulkMemberOverrideRunner(self).run(session, items, actor)
 
     async def clear_member_override(
         self,
         session: AsyncSession,
         budget_id: str,
         user_id: str,
-        actor_id: str,
+        actor: User,
     ) -> ProjectMemberBudgetAssignment:
         """Clear a fixed member override and rebalance the category."""
         allocation = await project_member_budget_assignment_repository.clear_member_override(
@@ -1706,7 +1867,7 @@ class ProjectBudgetService:
             session,
             main_budget=budget,
             project_name=project_name,
-            actor_id=actor_id,
+            actor_id=actor.id,
             per_member_soft_budget=correct_soft,
             per_member_max_budget=correct_max,
         )
@@ -1735,15 +1896,19 @@ class ProjectBudgetService:
             budget_id=self._effective_member_budget_id(budget.budget_id, allocation),
             member_state=member_state,
         )
-        await self.rebalance_project_budget(session, budget_id, actor_id)
+        await self.rebalance_project_budget(session, budget_id, actor)
         await activity_event_repository.async_insert(
             ActivityEventCreate(
                 domain=ActivityDomain.BUDGET_MANAGEMENT,
                 event_type=BudgetManagementEvent.MEMBER_ALLOCATION_OVERRIDE_CLEARED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=budget_id,
-                actor_id=actor_id,
+                entity_label=budget.name,
+                actor_id=actor.id,
                 attributes={"user_id": user_id},
+                project_name=assignment.project_name if assignment else None,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -1752,7 +1917,7 @@ class ProjectBudgetService:
             f"project_name={assignment.project_name if assignment else None!r} budget_id={budget_id!r} "
             f"budget_category={budget.budget_category!r} user_id={user_id!r} "
             f"restored_max_budget={correct_max!r} restored_soft_budget={correct_soft!r} "
-            f"actor_id={actor_id!r} domain=budget_management"
+            f"actor_id={actor.id!r} domain=budget_management"
         )
         return allocation
 
@@ -1875,7 +2040,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         budget_id: str,
-        actor_id: str,
+        actor: User,
     ) -> None:
         """Delete a project budget by soft-deleting active assignment/allocation rows."""
         budget = await budget_repository.get_by_id(session, budget_id)
@@ -1910,7 +2075,7 @@ class ProjectBudgetService:
             f"budget_event=project_budget_delete_completed component=project_budget_service "
             f"project_name={assignment.project_name if assignment else None!r} budget_id={budget_id!r} "
             f"budget_category={budget.budget_category!r} allocation_count={len(allocations)} "
-            f"child_budget_count={len(child_budgets)} actor_id={actor_id!r}"
+            f"child_budget_count={len(child_budgets)} actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -1918,7 +2083,11 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_DELETED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=budget_id,
-                actor_id=actor_id,
+                entity_label=budget.name,
+                actor_id=actor.id,
+                project_name=assignment.project_name if assignment else None,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
                 attributes={
                     "project_name": assignment.project_name if assignment else None,
                     "budget_category": budget.budget_category,
@@ -2094,7 +2263,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         data: "ProjectBudgetGroupCreateRequest",
-        actor_id: str,
+        actor: User,
     ) -> ProjectBudgetGroupFullResult:
         """Create a budget group with per-category budgets for a project.
 
@@ -2119,7 +2288,7 @@ class ProjectBudgetService:
             name=data.name,
             budget_duration=data.budget_duration,
             description=data.description,
-            created_by=actor_id,
+            created_by=actor.id,
         )
         group = await project_budget_group_repository.insert(session, group)
 
@@ -2148,7 +2317,7 @@ class ProjectBudgetService:
                 max_budget=amount,
                 budget_duration=data.budget_duration,
                 budget_category=cat_key,
-                created_by=actor_id,
+                created_by=actor.id,
                 notification_owner_email=getattr(data, "notification_owner_email", None),
                 soft_limit_notify_once=getattr(data, "soft_limit_notify_once", False),
                 soft_limit_notification_enabled=getattr(data, "soft_limit_notification_enabled", False),
@@ -2161,7 +2330,7 @@ class ProjectBudgetService:
                 budget_id=budget_id,
                 group_id=group.id,
                 allocation_mode=AllocationMode.EQUAL.value,
-                assigned_by=actor_id,
+                assigned_by=actor.id,
             )
             assignment = await project_budget_assignment_repository.insert(session, assignment)
             self._invalidate_resolution_cache_for_project(data.project_name, cat_key)
@@ -2174,7 +2343,7 @@ class ProjectBudgetService:
                 project_name=data.project_name,
                 budget_category=cat_key,
                 allocation_mode=AllocationMode.EQUAL.value,
-                assigned_by=actor_id,
+                assigned_by=actor.id,
             )
             self._log_zero_equal_share(
                 data.project_name, budget_id, (row.allocated_max_budget for row in allocation_rows), enforce_limit
@@ -2185,7 +2354,7 @@ class ProjectBudgetService:
                     session,
                     main_budget=budget,
                     project_name=data.project_name,
-                    actor_id=actor_id,
+                    actor_id=actor.id,
                     per_member_soft_budget=shared_soft,
                     per_member_max_budget=shared_max,
                 )
@@ -2215,7 +2384,7 @@ class ProjectBudgetService:
         logger.info(
             f"budget_event=project_budget_group_create_completed component=project_budget_service "
             f"project_name={data.project_name!r} group_id={group.id!r} "
-            f"category_count={len(results)} actor_id={actor_id!r}"
+            f"category_count={len(results)} actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -2223,8 +2392,12 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_GROUP_CREATED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=group.id,
-                actor_id=actor_id,
+                entity_label=group.name,
+                actor_id=actor.id,
                 attributes={"project_name": data.project_name},
+                project_name=data.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -2269,7 +2442,7 @@ class ProjectBudgetService:
     async def _emit_group_updated_event(
         session: AsyncSession,
         group: ProjectBudgetGroup,
-        actor_id: str,
+        actor: User,
         attributes: dict[str, Any],
     ) -> None:
         if not attributes["updated_fields"]:
@@ -2280,8 +2453,12 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_GROUP_UPDATED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=group.id,
-                actor_id=actor_id,
+                entity_label=group.name,
+                actor_id=actor.id,
                 attributes={"project_name": group.project_name, **attributes},
+                project_name=group.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -2345,7 +2522,7 @@ class ProjectBudgetService:
         session: AsyncSession,
         group_id: str,
         data: "ProjectBudgetGroupUpdateRequest",
-        actor_id: str,
+        actor: User,
     ) -> ProjectBudgetGroupFullResult:
         """Update a group in-place: total amount, duration, or category distribution.
 
@@ -2370,11 +2547,9 @@ class ProjectBudgetService:
             logger.info(
                 f"budget_event=project_budget_group_update_completed component=project_budget_service "
                 f"project_name={group.project_name!r} group_id={group_id!r} "
-                f"updated_fields={updated_fields!r} actor_id={actor_id!r} domain=budget_management"
+                f"updated_fields={updated_fields!r} actor_id={actor.id!r} domain=budget_management"
             )
-            await self._emit_group_updated_event(
-                session, group, actor_id, group_update_attributes(data, previous_values)
-            )
+            await self._emit_group_updated_event(session, group, actor, group_update_attributes(data, previous_values))
             return await self._load_group_full_result(session, group)
 
         current_result = await self._load_group_full_result(session, group)
@@ -2403,11 +2578,9 @@ class ProjectBudgetService:
             logger.info(
                 f"budget_event=project_budget_group_update_completed component=project_budget_service "
                 f"project_name={group.project_name!r} group_id={group_id!r} "
-                f"updated_fields={updated_fields!r} actor_id={actor_id!r} domain=budget_management"
+                f"updated_fields={updated_fields!r} actor_id={actor.id!r} domain=budget_management"
             )
-            await self._emit_group_updated_event(
-                session, group, actor_id, group_update_attributes(data, previous_values)
-            )
+            await self._emit_group_updated_event(session, group, actor, group_update_attributes(data, previous_values))
             return await self._load_group_full_result(session, group)
 
         new_categories = None
@@ -2423,7 +2596,7 @@ class ProjectBudgetService:
                 current_by_cat,
                 eff_total,
                 eff_duration,
-                actor_id,
+                actor,
                 notification_owner_email=eff_notif_email,
                 soft_limit_notify_once=eff_notify_once,
                 soft_limit_notification_enabled=eff_notification_enabled,
@@ -2433,13 +2606,13 @@ class ProjectBudgetService:
         logger.info(
             f"budget_event=project_budget_group_update_completed component=project_budget_service "
             f"project_name={group.project_name!r} group_id={group_id!r} "
-            f"updated_fields={updated_fields!r} actor_id={actor_id!r} domain=budget_management"
+            f"updated_fields={updated_fields!r} actor_id={actor.id!r} domain=budget_management"
         )
         result = await self._load_group_full_result(session, group)
         await self._emit_group_updated_event(
             session,
             group,
-            actor_id,
+            actor,
             group_update_attributes(
                 data,
                 previous_values,
@@ -2508,7 +2681,7 @@ class ProjectBudgetService:
         current_by_cat: dict,
         eff_total: float,
         eff_duration: str,
-        actor_id: str,
+        actor: User,
         notification_owner_email: str | None = None,
         soft_limit_notify_once: bool = False,
         soft_limit_notification_enabled: bool = False,
@@ -2526,12 +2699,12 @@ class ProjectBudgetService:
 
             if cat_spec.pct <= 0:
                 if cat_key in current_by_cat:
-                    await self.delete_project_budget(session, current_by_cat[cat_key].budget.budget_id, actor_id)
+                    await self.delete_project_budget(session, current_by_cat[cat_key].budget.budget_id, actor)
                 continue
 
             if cat_key in current_by_cat:
                 await self._update_existing_group_category(
-                    session, current_by_cat[cat_key], amount, soft_amount, eff_duration, actor_id
+                    session, current_by_cat[cat_key], amount, soft_amount, eff_duration, actor
                 )
             else:
                 await self._create_new_group_category(
@@ -2543,7 +2716,7 @@ class ProjectBudgetService:
                     eff_duration,
                     member_user_ids,
                     provider,
-                    actor_id,
+                    actor.id,
                     enforce_limit=enforce_limit,
                     notification_owner_email=notification_owner_email,
                     soft_limit_notify_once=soft_limit_notify_once,
@@ -2564,7 +2737,7 @@ class ProjectBudgetService:
         amount: float,
         soft_amount: float,
         eff_duration: str,
-        actor_id: str,
+        actor: User,
     ) -> None:
         """Update hard/soft limits on an existing group category budget."""
         await self.update_project_budget(
@@ -2575,7 +2748,7 @@ class ProjectBudgetService:
                 soft_budget=soft_amount,
                 budget_duration=(eff_duration if eff_duration != existing_cat.budget.budget_duration else None),
             ),
-            actor_id=actor_id,
+            actor=actor,
         )
 
     async def _create_new_group_category(
@@ -2667,7 +2840,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         group_id: str,
-        actor_id: str,
+        actor: User,
     ) -> None:
         """Soft-delete a group and all its active category budgets."""
         group = await project_budget_group_repository.get_by_id(session, group_id)
@@ -2676,13 +2849,13 @@ class ProjectBudgetService:
 
         assignments = await project_budget_assignment_repository.get_active_by_group_id(session, group_id)
         for assignment in assignments:
-            await self.delete_project_budget(session, budget_id=assignment.budget_id, actor_id=actor_id)
+            await self.delete_project_budget(session, budget_id=assignment.budget_id, actor=actor)
 
         await project_budget_group_repository.soft_delete(session, group_id)
         logger.info(
             f"budget_event=project_budget_group_delete_completed component=project_budget_service "
             f"project_name={group.project_name!r} group_id={group_id!r} "
-            f"category_count={len(assignments)} actor_id={actor_id!r}"
+            f"category_count={len(assignments)} actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -2690,7 +2863,11 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_GROUP_DELETED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=group_id,
-                actor_id=actor_id,
+                entity_label=group.name,
+                actor_id=actor.id,
+                project_name=group.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
                 attributes={
                     "project_name": group.project_name,
                     "name": group.name,
@@ -2706,7 +2883,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         group_id: str,
-        actor_id: str,
+        actor: User,
     ) -> ProjectBudgetGroupFullResult:
         """Reset all category budgets in a group."""
         group = await project_budget_group_repository.get_by_id(session, group_id)
@@ -2715,12 +2892,12 @@ class ProjectBudgetService:
 
         assignments = await project_budget_assignment_repository.get_active_by_group_id(session, group_id)
         for assignment in assignments:
-            await self.reset_project_budget(session, budget_id=assignment.budget_id, actor_id=actor_id)
+            await self.reset_project_budget(session, budget_id=assignment.budget_id, actor=actor)
 
         logger.info(
             f"budget_event=project_budget_group_reset_completed component=project_budget_service "
             f"project_name={group.project_name!r} group_id={group_id!r} "
-            f"category_count={len(assignments)} actor_id={actor_id!r}"
+            f"category_count={len(assignments)} actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -2728,11 +2905,15 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_GROUP_RESET,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=group_id,
-                actor_id=actor_id,
+                entity_label=group.name,
+                actor_id=actor.id,
                 attributes={
                     "project_name": group.project_name,
                     "category_count": len(assignments),
                 },
+                project_name=group.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -2742,7 +2923,7 @@ class ProjectBudgetService:
         self,
         session: AsyncSession,
         group_id: str,
-        actor_id: str,
+        actor: User,
     ) -> ProjectBudgetGroupFullResult:
         """Rebalance member allocations for all category budgets in a group."""
         group = await project_budget_group_repository.get_by_id(session, group_id)
@@ -2751,12 +2932,12 @@ class ProjectBudgetService:
 
         assignments = await project_budget_assignment_repository.get_active_by_group_id(session, group_id)
         for assignment in assignments:
-            await self.rebalance_project_budget(session, budget_id=assignment.budget_id, actor_id=actor_id)
+            await self.rebalance_project_budget(session, budget_id=assignment.budget_id, actor=actor)
 
         logger.info(
             f"budget_event=project_budget_group_rebalance_completed component=project_budget_service "
             f"project_name={group.project_name!r} group_id={group_id!r} "
-            f"category_count={len(assignments)} actor_id={actor_id!r}"
+            f"category_count={len(assignments)} actor_id={actor.id!r}"
         )
         await activity_event_repository.async_insert(
             ActivityEventCreate(
@@ -2764,11 +2945,15 @@ class ProjectBudgetService:
                 event_type=BudgetManagementEvent.PROJECT_BUDGET_GROUP_REBALANCED,
                 entity_type=ActivityEntityType.PROJECT_BUDGET_GROUP,
                 entity_id=group_id,
-                actor_id=actor_id,
+                entity_label=group.name,
+                actor_id=actor.id,
                 attributes={
                     "project_name": group.project_name,
                     "category_count": len(assignments),
                 },
+                project_name=group.project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )

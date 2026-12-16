@@ -21,10 +21,10 @@ import uuid as _uuid
 from fastapi import Depends, Request, status
 from fastapi.security import APIKeyHeader
 
-from codemie.configs import config
 from codemie.configs.logger import logger
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.security.idp.local import USER_ID_HEADER, LocalIdp
+from codemie.rest_api.security.idp_sync_access import enforce_idp_sync_scope
 from codemie.rest_api.security.provisioning_access import enforce_provisioning_scope
 from codemie.rest_api.security.user import User
 from codemie.rest_api.security.user_context import (
@@ -32,7 +32,6 @@ from codemie.rest_api.security.user_context import (
     set_current_auth_token,
     set_current_client_access_token,
 )
-from codemie.rest_api.security.user_providers import get_user_provider  # EPMCDME-10160
 from codemie.rest_api.security.idp.factory import IdpFactory  # EPMCDME-10160
 
 BEARER_AUTHORIZATION_HEADER = "Authorization"
@@ -106,9 +105,7 @@ async def authenticate(
 ) -> User:
     """Authenticate request and return User (EPMCDME-10160)
 
-    Delegates to appropriate UserProvider based on ENABLE_USER_MANAGEMENT flag:
-    - Flag OFF: LegacyJwtUserProvider (ephemeral, no DB)
-    - Flag ON: PersistentUserProvider (database-backed)
+    Delegates to PersistentUserProvider (database-backed).
 
     Args:
         request: FastAPI request object
@@ -129,19 +126,13 @@ async def authenticate(
             if not internal_user_id or not nonce or not timestamp:
                 raise _create_auth_error("Missing required headers for internal auth.")
             _verify_internal_request(bind_key, nonce, timestamp, internal_user_id)
-            # With user management off there are no user rows, so the stand-in has to stay
-            user = await LocalIdp().authenticate(request, allow_stand_in=not config.ENABLE_USER_MANAGEMENT)
+            user = await LocalIdp().authenticate(request)
         else:
             # Standard external authentication flow
-            # 1. Get provider based on feature flag (EPMCDME-10160)
-            provider = get_user_provider()
+            from codemie.rest_api.security.user_providers.persistent import PersistentUserProvider
 
-            # 2. Get IDP (use factory for consistency)
+            provider = PersistentUserProvider()
             idp = IdpFactory.create()
-
-            # 3. Delegate authentication to provider
-            # Note: Personal workspace creation is handled by provider
-            # (LegacyJwtUserProvider for flag OFF, PersistentUserProvider for flag ON)
             user = await provider.authenticate_and_load_user(request, idp)
 
             from codemie.rest_api.security.teams_authentication_resolver import (
@@ -153,6 +144,7 @@ async def authenticate(
                 user = await impersonate_teams_bot_request(user, request)
 
             enforce_provisioning_scope(user, request)
+            enforce_idp_sync_scope(user, request)
 
         # 4. Store in context (unchanged from current behavior)
         request.state.user = user
@@ -219,16 +211,21 @@ async def require_customer_config_write(request: Request):
     _deny_unless_admin_or_maintainer(request, "customer_config")
 
 
-async def admin_or_maintainer_access_only(request: Request):
-    """Checks if current user is admin or maintainer."""
-    if not request.state.user.is_admin_or_maintainer:
-        logger.warning(f"access_denied_admin: actor_user_id={request.state.user.id}, domain=user_management")
+def require_admin_or_maintainer(user: User) -> None:
+    """Raise 403 unless the given user is admin or maintainer."""
+    if not user.is_admin_or_maintainer:
+        logger.warning(f"access_denied_admin: actor_user_id={user.id}, domain=user_management")
         raise ExtendedHTTPException(
             code=status.HTTP_403_FORBIDDEN,
             message=ACCESS_DENIED_MESSAGE,
             details=_ADMIN_OR_MAINTAINER_REQUIRED,
             help=_ELEVATED_ACCESS_HELP,
         )
+
+
+async def admin_or_maintainer_access_only(request: Request):
+    """Checks if current user is admin or maintainer."""
+    require_admin_or_maintainer(request.state.user)
 
 
 async def maintainer_access_only(request: Request):
@@ -342,6 +339,35 @@ async def project_admin_or_admin_user_detail_access(request: Request):
         message=ACCESS_DENIED_MESSAGE,
         details=_ADMIN_OR_PROJECT_ADMIN_REQUIRED,
         help=_CONTACT_ADMIN_HELP,
+    )
+
+
+def project_activity_instance_access(request: Request, project_instance_id: _uuid.UUID):
+    """Allow platform roles any non-personal generation and project admins active generations only."""
+    from codemie.clients.postgres import get_session
+    from codemie.repository.application_repository import application_repository
+    from codemie.repository.user_project_repository import user_project_repository
+    from codemie.service.activity.activity_repository import activity_event_repository
+
+    user = request.state.user
+    with get_session() as session:
+        project = application_repository.get_by_project_instance_id(session, project_instance_id)
+        has_events = activity_event_repository.has_project_instance_events(project_instance_id, session)
+        is_personal = project is not None and project.project_type == "personal"
+        if not is_personal and (project is not None or has_events):
+            if user.is_admin_or_maintainer:
+                return
+            if (
+                project is not None
+                and project.deleted_at is None
+                and user_project_repository.is_admin(session, user.id, project.name)
+            ):
+                return
+
+    logger.warning(f"access_denied_project_instance_scope: actor_user_id={user.id}, domain=activity_events")
+    raise ExtendedHTTPException(
+        code=status.HTTP_404_NOT_FOUND,
+        message="Project activity history not found",
     )
 
 

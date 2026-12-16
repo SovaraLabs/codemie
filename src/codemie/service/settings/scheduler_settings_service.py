@@ -14,20 +14,28 @@
 
 """Scheduler Settings Service for managing datasource cron scheduling."""
 
-from typing import Dict, List, Optional
+import hashlib
+import threading
+from contextlib import contextmanager
+from collections.abc import Iterator
+from typing import List, Optional
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from croniter import croniter
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import status
+from sqlalchemy import Engine, text
 from sqlalchemy.orm.attributes import flag_modified
+from sqlmodel import Session
 
+from codemie.clients.postgres import PostgresClient
 from codemie.configs import logger
 from codemie.configs.config import config
 from codemie.core.exceptions import ExtendedHTTPException
-from codemie.rest_api.models.settings import CredentialValues, Settings, SettingType
-from codemie.service.settings.base_settings import BaseSettingsService, SearchFields
+from codemie.rest_api.models.settings import CredentialValues, ProjectSetting, Settings, SettingType, UserSetting
+from codemie.rest_api.security.user import User
+from codemie.service.settings.base_settings import BaseSettingsService
 from codemie.triggers.bindings.cron_stagger import RESOURCE_TYPE_DATASOURCE, stagger_cron
 from codemie_tools.base.models import CredentialTypes
 
@@ -36,6 +44,65 @@ INVALID_CRON_EXPRESSION_MESSAGE = "Invalid cron expression"
 
 # Alias prefix for datasource schedulers created by index router
 DATASOURCE_SCHEDULE_ALIAS_PREFIX = "Schedule_"
+
+
+def datasource_schedule_type(project_space_visible: bool | None) -> SettingType:
+    """Ownership type of a datasource schedule: PROJECT when the datasource is shared, USER otherwise."""
+    return SettingType.PROJECT if project_space_visible else SettingType.USER
+
+
+# Longest a schedule change waits for another change to the same datasource before failing.
+SCHEDULE_LOCK_TIMEOUT = "10s"
+
+_lock_engine_holder: dict[str, Engine] = {}
+_lock_engine_guard = threading.Lock()
+
+
+def _get_lock_engine():
+    """
+    Dedicated engine the schedule lock takes its connection from.
+
+    The lock holder runs reconciliation on the shared pool while it holds the lock. If lock waiters also
+    drew from that pool, they could take every connection the holders need to finish and starve them.
+    The pool is capped (`max_overflow=0`), so waiters queue here and never reach the shared pool.
+    """
+    engine = _lock_engine_holder.get("engine")
+    if engine is None:
+        with _lock_engine_guard:
+            engine = _lock_engine_holder.get("engine")
+            if engine is None:
+                engine = PostgresClient.create_dedicated_engine(pool_size=config.CRON_SCHEDULER_MAX_WORKERS)
+                _lock_engine_holder["engine"] = engine
+    return engine
+
+
+@contextmanager
+def _datasource_schedule_lock(resource_id: str) -> Iterator[None]:
+    """
+    Serialize schedule changes of one datasource across threads and pods.
+
+    A PostgreSQL transaction-level advisory lock, held on a connection of the dedicated lock engine until
+    the block exits. Waiting is bounded by `SCHEDULE_LOCK_TIMEOUT`. It is not re-entrant: do not nest it
+    for the same datasource.
+    """
+    digest = hashlib.sha256(f"codemie:datasource_schedule:{resource_id}".encode()).digest()
+    lock_id = int.from_bytes(digest[:8], byteorder="big", signed=True)
+    with Session(_get_lock_engine()) as session, session.begin():
+        session.execute(text(f"set local lock_timeout = '{SCHEDULE_LOCK_TIMEOUT}'"))
+        session.execute(text("select pg_advisory_xact_lock(:lock_id)"), {"lock_id": lock_id})
+        yield
+
+
+def _find_persisted_datasource(resource_id: str):
+    """
+    The datasource as currently stored, or None when it does not exist.
+
+    Callers may hold a copy loaded long ago (a processor keeps its own for a whole indexing run), so
+    schedule ownership has to come from the stored row.
+    """
+    from codemie.rest_api.models.index import IndexInfo
+
+    return IndexInfo.find_by_id(resource_id)
 
 
 class SchedulerSettingsService(BaseSettingsService):
@@ -50,6 +117,7 @@ class SchedulerSettingsService(BaseSettingsService):
         cron_expression: str | None,
         resource_type: str = RESOURCE_TYPE_DATASOURCE,
         timezone: Optional[str] = None,
+        setting_type: SettingType = SettingType.USER,
     ) -> Settings | None:
         """
         Handle scheduler creation, update, or deletion based on cron_expression value.
@@ -61,6 +129,7 @@ class SchedulerSettingsService(BaseSettingsService):
             resource_name: Name of the resource (e.g., datasource name)
             cron_expression: Cron expression for scheduling, None or empty string to delete
             resource_type: Type of resource (default: "datasource")
+            setting_type: Ownership type of the schedule, PROJECT for shared datasources, USER otherwise
 
         Returns:
             Settings object if created/updated, None if deleted or no action taken
@@ -80,17 +149,15 @@ class SchedulerSettingsService(BaseSettingsService):
                 cron_expression=cron_expression,
                 is_enabled=True,
                 timezone=timezone,
+                setting_type=setting_type,
             )
         else:
             # Delete the schedule if it exists (cron_expression is None or empty)
-            SchedulerSettingsService.delete_schedule(
-                resource_id=resource_id,
-                user_id=user_id,
-            )
+            SchedulerSettingsService.delete_schedule(resource_id=resource_id)
             return None
 
     @staticmethod
-    def create_or_update_schedule(
+    def create_or_update_schedule(  # noqa: PLR0913  # one argument per schedule attribute, passed by keyword
         user_id: str,
         project_name: str,
         resource_type: str,
@@ -99,6 +166,7 @@ class SchedulerSettingsService(BaseSettingsService):
         cron_expression: str,
         is_enabled: bool = True,
         timezone: Optional[str] = None,
+        setting_type: SettingType = SettingType.USER,
     ) -> Settings | None:
         """
         Create or update scheduler setting for automatic datasource reindexing.
@@ -123,25 +191,35 @@ class SchedulerSettingsService(BaseSettingsService):
             return None
 
         try:
-            # Check if schedule already exists for this resource
-            existing_schedule = SchedulerSettingsService._find_schedule_by_resource_id(
-                user_id=user_id, project_name=project_name, resource_id=resource_id
-            )
-
-            if existing_schedule:
-                # Update existing schedule
-                logger.info(f"Updating existing schedule for datasource {resource_id}")
-                SchedulerSettingsService._update_schedule_values(
-                    existing_schedule, cron_expression, is_enabled, resource_name, timezone=timezone
+            with _datasource_schedule_lock(resource_id):
+                # A datasource that is not stored yet keeps the ownership the caller passed
+                datasource = (
+                    _find_persisted_datasource(resource_id) if resource_type == RESOURCE_TYPE_DATASOURCE else None
                 )
-                flag_modified(existing_schedule, "credential_values")
-                existing_schedule.update()
-                return existing_schedule
-            else:
-                # Create new schedule
-                logger.info(f"Creating new schedule for datasource {resource_id}")
+                if datasource:
+                    project_name = datasource.project_name
+                    setting_type = datasource_schedule_type(datasource.project_space_visible)
+
+                existing_schedules = SchedulerSettingsService._find_datasource_schedules(resource_id)
+
+                if (
+                    len(existing_schedules) == 1
+                    and existing_schedules[0].project_name == project_name
+                    and existing_schedules[0].setting_type == setting_type
+                ):
+                    existing_schedule = existing_schedules[0]
+                    logger.info(f"Updating existing schedule for datasource {resource_id}")
+                    SchedulerSettingsService._update_schedule_values(
+                        existing_schedule, cron_expression, is_enabled, resource_name, timezone=timezone
+                    )
+                    flag_modified(existing_schedule, "credential_values")
+                    existing_schedule.update()
+                    return existing_schedule
+
+                # Keep the original creator as the run identity when replacing an existing schedule
+                owner_id = existing_schedules[0].user_id if existing_schedules else user_id
                 new_schedule = SchedulerSettingsService._create_new_schedule(
-                    user_id=user_id,
+                    user_id=owner_id,
                     project_name=project_name,
                     resource_type=resource_type,
                     resource_id=resource_id,
@@ -149,7 +227,13 @@ class SchedulerSettingsService(BaseSettingsService):
                     cron_expression=cron_expression,
                     is_enabled=is_enabled,
                     timezone=timezone,
+                    setting_type=setting_type,
                 )
+                if existing_schedules:
+                    logger.info(f"Replacing schedule for datasource {resource_id}")
+                    return SchedulerSettingsService._replace_schedules(existing_schedules, new_schedule)
+
+                logger.info(f"Creating new schedule for datasource {resource_id}")
                 new_schedule.save()
                 return new_schedule
 
@@ -158,45 +242,19 @@ class SchedulerSettingsService(BaseSettingsService):
             raise
 
     @staticmethod
-    def _find_schedule_by_resource_id(user_id: str, project_name: str, resource_id: str) -> Settings | None:
+    def _find_datasource_schedules(resource_id: str) -> List[Settings]:
         """
-        Find existing scheduler setting by resource_id for index router schedules only.
+        Find all index router schedules of a datasource, across projects and owners, newest first.
 
-        Only returns schedules created by the index router (with alias starting with DATASOURCE_SCHEDULE_ALIAS_PREFIX).
-        This ensures we don't update/delete schedules from other integrations.
-
-        Args:
-            user_id: ID of the user
-            project_name: Name of the project
-            resource_id: ID of the resource
-
-        Returns:
-            Settings object if found, None otherwise
+        Only rows with alias starting with DATASOURCE_SCHEDULE_ALIAS_PREFIX are returned, so schedules
+        from other integrations are never touched.
         """
-        # Query for Settings with:
-        # - credential_type = SCHEDULER
-        # - user_id matches
-        # - project_name matches
-        # - credential_values contains resource_id
-        # - alias starts with DATASOURCE_SCHEDULE_ALIAS_PREFIX (index router schedules only)
-        search_fields = {
-            SearchFields.USER_ID: user_id,
-            SearchFields.PROJECT_NAME: project_name,
-            SearchFields.CREDENTIAL_TYPE: CredentialTypes.SCHEDULER,
-        }
-
-        # Get all scheduler settings for this user/project
-        all_settings = Settings.get_all_by_fields(search_fields)
-
-        # Filter by resource_id in credential_values AND alias prefix
-        for setting in all_settings:
-            resource_id_value = setting.credential("resource_id")
-            has_index_router_alias = setting.alias and setting.alias.startswith(DATASOURCE_SCHEDULE_ALIAS_PREFIX)
-
-            if resource_id_value == resource_id and has_index_router_alias:
-                return setting
-
-        return None
+        schedules = [
+            setting
+            for setting in Settings.find_all_by_resource_id(CredentialTypes.SCHEDULER, resource_id)
+            if setting.alias and setting.alias.startswith(DATASOURCE_SCHEDULE_ALIAS_PREFIX)
+        ]
+        return sorted(schedules, key=lambda s: s.update_date or datetime.min, reverse=True)
 
     @staticmethod
     def _update_schedule_values(
@@ -223,7 +281,7 @@ class SchedulerSettingsService(BaseSettingsService):
         schedule.alias = f"{DATASOURCE_SCHEDULE_ALIAS_PREFIX}{resource_name}"
 
     @staticmethod
-    def _create_new_schedule(
+    def _create_new_schedule(  # noqa: PLR0913  # one argument per schedule attribute, passed by keyword
         user_id: str,
         project_name: str,
         resource_type: str,
@@ -232,6 +290,7 @@ class SchedulerSettingsService(BaseSettingsService):
         cron_expression: str,
         is_enabled: bool,
         timezone: Optional[str] = None,
+        setting_type: SettingType = SettingType.USER,
     ) -> Settings:
         """
         Create new scheduler setting.
@@ -263,85 +322,150 @@ class SchedulerSettingsService(BaseSettingsService):
             alias=f"{DATASOURCE_SCHEDULE_ALIAS_PREFIX}{resource_name}",
             credential_type=CredentialTypes.SCHEDULER,
             credential_values=credential_values,
-            setting_type=SettingType.USER,
+            setting_type=setting_type,
             is_global=False,
         )
 
         return new_schedule
 
     @staticmethod
-    def get_scheduler_settings_for_datasources(user_id: str, datasource_ids: List[str]) -> Dict[str, dict]:
+    def _replace_schedules(old_schedules: list[Settings], new_schedule: Settings) -> Settings:
+        """
+        Apply the new schedule state to the newest old schedule in place, and delete the rest.
+
+        Updating in place (instead of delete-and-insert) keeps the kept schedule's id, so its
+        ``scheduler_runs`` history survives: that table's ``scheduler_id`` foreign key cascades on
+        delete, so replacing the row used to wipe every run ever recorded for it. The cron engine
+        picks up the change through ``update_date`` (see ``__updated_setting`` in
+        ``triggers/bindings/cron.py``). Extra duplicates are deleted first so the alias/project/type
+        update on the kept row cannot collide with them; validation is skipped for the same reason
+        the delete-then-insert approach used to skip it.
+        """
+        kept, *extra_old_schedules = old_schedules
+
+        with Session(Settings.get_engine()) as session:
+            for old in extra_old_schedules:
+                session.delete(session.merge(old))
+            session.flush()
+            session.commit()
+
+        kept.setting_type = new_schedule.setting_type
+        kept.project_name = new_schedule.project_name
+        kept.user_id = new_schedule.user_id
+        kept.alias = new_schedule.alias
+        kept.credential_values = new_schedule.credential_values
+        kept.update(validate=False)
+        return kept
+
+    @staticmethod
+    def sync_datasource_schedule(index_info) -> Settings | None:
+        """
+        Make a datasource's schedule match its sharing state and project.
+
+        Called after the datasource is persisted. If the datasource has no schedule, or exactly one that
+        already has the desired type and project, nothing happens. Otherwise every index router schedule
+        of the datasource (across projects and owners) is replaced by one in the desired state, keeping
+        cron, timezone, enabled state and the original owner of the newest row.
+
+        Args:
+            index_info: The datasource (IndexInfo); only its id is trusted, the rest is re-read under the lock
+
+        Returns:
+            The replacement Settings, or None when nothing had to change
+
+        Raises:
+            Exception: Any storage error is logged and re-raised so the caller does not
+                silently leave a wrong or orphaned schedule behind
+        """
+        resource_id = str(index_info.id)
+        try:
+            with _datasource_schedule_lock(resource_id):
+                datasource = _find_persisted_datasource(resource_id)
+                if not datasource:
+                    return None
+
+                schedules = SchedulerSettingsService._find_datasource_schedules(resource_id)
+                if not schedules:
+                    return None
+
+                setting_type = datasource_schedule_type(datasource.project_space_visible)
+                if (
+                    len(schedules) == 1
+                    and schedules[0].project_name == datasource.project_name
+                    and schedules[0].setting_type == setting_type
+                ):
+                    return None
+
+                source = schedules[0]
+                new_schedule = SchedulerSettingsService._create_new_schedule(
+                    user_id=source.user_id,
+                    project_name=datasource.project_name,
+                    resource_type=RESOURCE_TYPE_DATASOURCE,
+                    resource_id=resource_id,
+                    resource_name=datasource.repo_name,
+                    cron_expression=source.credential("schedule"),
+                    is_enabled=bool(source.credential("is_enabled")),
+                    timezone=source.credential("timezone"),
+                    setting_type=setting_type,
+                )
+                logger.info(
+                    f"Syncing schedule for datasource {resource_id} to {setting_type.value}/{datasource.project_name}"
+                )
+                return SchedulerSettingsService._replace_schedules(schedules, new_schedule)
+
+        except Exception as e:
+            logger.error(f"Failed to sync schedule for datasource {resource_id}: {e}", exc_info=True)
+            raise
+
+    @staticmethod
+    def get_scheduler_settings_for_datasources(datasource_ids: list[str]) -> dict[str, dict]:
         """
         Get cron expressions for multiple datasources from index router schedules only.
 
-        Only includes schedules with alias starting with DATASOURCE_SCHEDULE_ALIAS_PREFIX.
-        This ensures we don't return schedules from other integrations.
+        Schedules are looked up by datasource, not by owner, so project members see the schedule
+        of a datasource shared with their project. Callers are responsible for having authorised
+        access to the datasources they pass in.
 
         Args:
-            user_id: ID of the user
             datasource_ids: List of datasource IDs
 
         Returns:
-            Dict mapping datasource_id -> cron_expression
+            Dict mapping datasource_id -> {cron_expression, timezone} for enabled schedules
         """
-        if not datasource_ids:
-            return {}
-
-        # Query for all scheduler settings for this user
-        search_fields = {
-            SearchFields.USER_ID: user_id,
-            SearchFields.CREDENTIAL_TYPE: CredentialTypes.SCHEDULER,
-        }
-
-        all_settings = Settings.get_all_by_fields(search_fields)
-
-        # Build mapping of resource_id -> {cron_expression, timezone} (only for index router schedules)
         schedule_map = {}
-        for setting in all_settings:
-            resource_id = setting.credential("resource_id")
-            schedule = setting.credential("schedule")
-            is_enabled = setting.credential("is_enabled")
-            timezone = setting.credential("timezone")
-            has_index_router_alias = setting.alias and setting.alias.startswith(DATASOURCE_SCHEDULE_ALIAS_PREFIX)
-
-            if resource_id in datasource_ids and is_enabled and has_index_router_alias:
-                schedule_map[resource_id] = {"cron_expression": schedule, "timezone": timezone or config.TIMEZONE}
+        for datasource_id in datasource_ids:
+            # Newest first, so the most recently updated enabled schedule wins
+            for setting in SchedulerSettingsService._find_datasource_schedules(datasource_id):
+                if setting.credential("is_enabled"):
+                    schedule_map[datasource_id] = {
+                        "cron_expression": setting.credential("schedule"),
+                        "timezone": setting.credential("timezone") or config.TIMEZONE,
+                    }
+                    break
 
         return schedule_map
 
     @staticmethod
-    def delete_schedule(resource_id: str, user_id: str) -> bool:
+    def delete_schedule(resource_id: str) -> bool:
         """
-        Delete scheduler setting for a datasource created by index router only.
+        Delete every index router schedule of a datasource, whatever its owner, type or project.
 
         Args:
             resource_id: ID of the resource
-            user_id: ID of the user
 
         Returns:
-            True if schedule was deleted, False if not found
+            True if at least one schedule was deleted, False if none was found
         """
         try:
-            # Find schedule by resource_id
-            search_fields = {
-                SearchFields.USER_ID: user_id,
-                SearchFields.CREDENTIAL_TYPE: CredentialTypes.SCHEDULER,
-            }
-
-            all_settings = Settings.get_all_by_fields(search_fields)
-
-            # Find and delete the schedule with matching resource_id AND alias prefix
-            for setting in all_settings:
-                resource_id_value = setting.credential("resource_id")
-                has_index_router_alias = setting.alias and setting.alias.startswith(DATASOURCE_SCHEDULE_ALIAS_PREFIX)
-
-                if resource_id_value == resource_id and has_index_router_alias:
+            with _datasource_schedule_lock(resource_id):
+                schedules = SchedulerSettingsService._find_datasource_schedules(resource_id)
+                for setting in schedules:
                     setting.delete()
                     logger.info(f"Deleted schedule for datasource {resource_id}")
-                    return True
 
-            logger.warning(f"No index router schedule found for datasource {resource_id}")
-            return False
+            if not schedules:
+                logger.warning(f"No index router schedule found for datasource {resource_id}")
+            return bool(schedules)
 
         except Exception as e:
             logger.error(f"Failed to delete schedule for datasource {resource_id}: {e}", exc_info=True)
@@ -454,6 +578,9 @@ class SchedulerSettingsService(BaseSettingsService):
     @staticmethod
     def _apply_owner_filter(conditions, params, owner_type, user):
         if not owner_type:
+            if user is not None and not user.is_admin_or_maintainer:
+                conditions.append("(s.setting_type = 'PROJECT' OR s.user_id = :caller_id)")
+                params["caller_id"] = str(user.id)
             return
         conditions.append("s.setting_type = :owner_type")
         params["owner_type"] = owner_type.upper()
@@ -462,14 +589,36 @@ class SchedulerSettingsService(BaseSettingsService):
             params["caller_id"] = str(user.id)
 
     @staticmethod
+    def _visible_project_names(user: User) -> list[str] | None:
+        """The single visibility rule: None means every project (admin/maintainer), else the member projects."""
+        return None if user.is_admin_or_maintainer else list(user.project_names)
+
+    @staticmethod
+    def get_scheduler_for_run(scheduler_id: str, user: User) -> Settings | None:
+        """Return the SCHEDULER setting if the caller may run it now, else None.
+
+        Visible is not the same as runnable: a run executes under the owner's identity, so a personal
+        scheduler is owner-only (admins included), while a project scheduler follows the list
+        visibility (`_visible_project_names`). The denial stays an indistinguishable 404.
+        """
+        setting = Settings.find_by_id(scheduler_id)
+        if setting is None or setting.credential_type != CredentialTypes.SCHEDULER:
+            return None
+        if setting.setting_type == SettingType.USER:
+            return setting if UserSetting(setting).is_owned_by(user) else None
+        if user.is_admin_or_maintainer or ProjectSetting(setting).is_shared_with(user):
+            return setting
+        return None
+
+    @staticmethod
     def _build_list_filters(
         project_ids, resource_type, resource_ids, search, status, last_run_status, owner_type=None, user=None
     ):
         conditions = ["s.credential_type = 'SCHEDULER'"]
         params: dict = {}
 
-        if user is not None and not user.is_admin_or_maintainer:
-            project_names = list(user.project_names)
+        project_names = SchedulerSettingsService._visible_project_names(user) if user is not None else None
+        if project_names is not None:
             if not project_names:
                 conditions.append("1=0")
             else:
@@ -702,12 +851,30 @@ class SchedulerSettingsService(BaseSettingsService):
         return result
 
     @staticmethod
-    def patch_is_enabled(scheduler_id: str, is_enabled: bool):
+    def _ensure_can_write(setting, user) -> None:
+        from codemie.core.ability import Ability, Action
+        from codemie.rest_api.models.settings import ProjectSetting, UserSetting
+        from codemie.rest_api.routers.utils import raise_forbidden
+
+        if user.is_admin_or_maintainer:
+            return
+        wrapper = ProjectSetting if (setting.setting_type or SettingType.USER) == SettingType.PROJECT else UserSetting
+        if not Ability(user).can(Action.WRITE, wrapper(setting)):
+            raise_forbidden("update")
+
+    @staticmethod
+    def patch_is_enabled(scheduler_id: str, is_enabled: bool, user):
         from codemie.rest_api.routers.utils import raise_not_found
 
-        setting = Settings.get_by_id(scheduler_id)
+        setting = Settings.find_by_id(scheduler_id)
         if setting is None:
             raise_not_found(scheduler_id, "Scheduler")
+
+        credential_type = getattr(setting.credential_type, "value", setting.credential_type)
+        if str(credential_type).upper() != CredentialTypes.SCHEDULER.value.upper():
+            raise_not_found(scheduler_id, "Scheduler")
+
+        SchedulerSettingsService._ensure_can_write(setting, user)
 
         for cv in setting.credential_values or []:
             if cv.key == "is_enabled":

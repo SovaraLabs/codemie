@@ -95,11 +95,14 @@ from codemie.service.spend.coverage import SpendDimension, SpendResult, TimeRang
 from codemie.service.spend.ledger import (
     AccessScope,
     BudgetHolder,
+    CliSpendRow,
     ComposedScope,
+    CopyMark,
     DimensionScope,
     ReportFilter,
     RequestCost,
     SpendLedger,
+    UsageSoFar,
     bucket_starts,
 )
 from codemie.service.spend.spend_group import SpendGroup
@@ -389,6 +392,15 @@ class CutoverSpendLedger:
         """
         return await self._per_key(period, lambda ledger, half: ledger.aggregate_by_traffic_class(half, resolved_ids))
 
+    async def cli_attribution_rows(
+        self, period: TimeRange, *, access: AccessScope | None, known_repositories: tuple[str, ...] = ()
+    ) -> tuple[CliSpendRow, ...] | None:
+        """Repository attribution has ledger figures only; never supplement it from the legacy half."""
+        _legacy, current = self._split(period)
+        if current is None:
+            return None
+        return await self._current.cli_attribution_rows(current, access=access, known_repositories=known_repositories)
+
     async def aggregate_by_spend_group(
         self,
         period: TimeRange,
@@ -541,6 +553,14 @@ class CutoverSpendLedger:
     async def costs_for_requests(self, request_ids: Sequence[str]) -> dict[str, RequestCost]:
         """The current ledger's answer alone, for the reason `cost_for_request` gives."""
         return await self._current.costs_for_requests(request_ids)
+
+    async def copied_through(self) -> CopyMark | None:
+        """The current ledger's copy mark alone: it has no period to route on, like an id lookup."""
+        return await self._current.copied_through()
+
+    async def usage_so_far(self, request_ids: Sequence[str]) -> dict[str, UsageSoFar]:
+        """The current ledger's answer alone, for the reason `cost_for_request` gives."""
+        return await self._current.usage_so_far(request_ids)
 
     async def request_count(
         self,

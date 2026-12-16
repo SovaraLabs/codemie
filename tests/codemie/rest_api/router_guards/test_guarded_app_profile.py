@@ -33,12 +33,13 @@ def dump() -> dict[str, Any]:
     [
         pytest.param("get", "/v1/index/{index_id}", "index router (Elasticsearch configured)", id="index"),
         pytest.param("get", "/v1/admin/budgets/{budgetId}", "budget_router (LiteLLM + budget check)", id="budget"),
-        pytest.param("get", "/v1/admin/users/{user_id}", "user_management_router (ENABLE_USER_MANAGEMENT)", id="users"),
+        pytest.param("get", "/v1/admin/users/{user_id}", "user_management_router", id="users"),
         pytest.param("post", "/v1/local-auth/login", "local_auth_router (IDP_PROVIDER=local)", id="local-auth"),
         pytest.param("post", "/v1/workflows/generate", "WORKFLOW_GENERATION_ENABLED", id="workflow-generation"),
         pytest.param(
             "get", "/v1/provisioning/projects", "provisioning router (PROVISIONING_API_ENABLED)", id="provisioning"
         ),
+        pytest.param("post", "/v1/chat/completions", "LLM proxy router", id="llm-proxy"),
     ],
 )
 def test_conditional_route_is_in_the_guarded_openapi(dump, method, path, enabled_by):

@@ -26,6 +26,7 @@ from codemie.chains.base import (
     WorkflowStateEventType,
 )
 from codemie.configs import logger
+from codemie.core.dependecies import scoped_llm_context
 from codemie.core.exceptions import (
     MCPAuthenticationRequiredException,
     ModelAvailabilityException,
@@ -48,8 +49,6 @@ from codemie.service.workflow_execution import WorkflowExecutionService
 from codemie.service.workflow_service import WorkflowService
 from codemie.workflows.callbacks.base_callback import BaseCallback
 from codemie.workflows.constants import (
-    CLEAR_CONTEXT_STORE_KEEP_CURRENT,
-    CONTEXT_STORE_KEEP_NEW_ONLY_FLAG,
     CONTEXT_STORE_VARIABLE,
     END_NODE,
     FIRST_STATE_IN_ITERATION,
@@ -68,9 +67,16 @@ from codemie.workflows.constants import (
     PREVIOUS_EXECUTION_STATE_ID,
     SUMMARIZE_MEMORY_NODE,
 )
-from codemie.workflows.models import CONTEXT_STORE_DELETE_MARKER, CONTEXT_STORE_APPEND_MARKER
+from codemie.workflows.context_rules import build_context_update, output_key_context_value
+from codemie.workflows.contracts.reader import ContractForm, classify_output_contract, read_input_contract_fields
+from codemie.workflows.runtime_contracts import (
+    RuntimeContractChecker,
+    finding_identity,
+    runtime_checks_enabled,
+)
 from codemie.workflows.utils import (
     prepare_messages,
+    get_context_store_from_state_schema,
     parse_from_string_representation,
     evaluate_next_candidate,
     exclude_prior_messages,
@@ -87,6 +93,10 @@ class ExecutionAbortedException(Exception):
 
 
 class BaseNode(ABC, Generic[StateSchemaType]):
+    # False for a class whose output shape is fixed by the class: the save-time model ignores a declared output
+    # contract on it (`_fixed_output_effect` in contracts/effects.py), so the runtime does not check it either.
+    checks_declared_output_contract: bool = True
+
     def __init__(
         self,
         callbacks: list[BaseCallback],
@@ -121,6 +131,36 @@ class BaseNode(ABC, Generic[StateSchemaType]):
         self.workflow_config: Optional[WorkflowConfig] = workflow_config
         self.args = args
         self.kwargs = kwargs
+
+    def resolve_user_override_model(self, requested_model: str | None, fail_open: bool = False) -> str | None:
+        """The requested model if the user's override allows it, else its fallback; None if no override applies.
+
+        Args:
+            fail_open: Same contract as resolve_execution_model. When True, a ModelAvailabilityException/
+                NotFoundException from resolution is logged and swallowed, and None is returned so the
+                caller continues with project-level resolution instead of aborting the workflow run.
+        """
+        if not self.workflow_config:
+            return None
+        user = self.kwargs.get("user")
+        try:
+            return ModelAvailabilityService.resolve_user_override_model(
+                requested_model=requested_model,
+                user_id=getattr(user, "id", None),
+                project_name=self.workflow_config.project,
+                is_global=self.workflow_config.is_global,
+            )
+        except (ModelAvailabilityException, NotFoundException) as e:
+            if not fail_open:
+                raise
+            logger.warning(
+                f"user_model_override=resolution_failed "
+                f"requested_model={requested_model or 'None'} "
+                f"project={self.workflow_config.project} "
+                f"execution_id={self.execution_id} "
+                f"error={e}"
+            )
+            return None
 
     def resolve_execution_model(
         self, requested_model: Optional[str], fallback_model: str = "", fail_open: bool = False
@@ -215,6 +255,15 @@ class BaseNode(ABC, Generic[StateSchemaType]):
         pass
 
     def __call__(self, state_schema: Type[StateSchemaType]):
+        """Run the node; its own LLM attribution is undone afterwards (EPMCDME-16625).
+
+        LangGraph runs a lone task inline in the caller's context, so a node's billing context would
+        otherwise be inherited by the nodes and workflow code that run after it.
+        """
+        with scoped_llm_context():
+            return self._call_node(state_schema)
+
+    def _call_node(self, state_schema: Type[StateSchemaType]):
         """Execute the node with full lifecycle management.
 
         This method orchestrates the complete node execution lifecycle including:
@@ -310,13 +359,18 @@ class BaseNode(ABC, Generic[StateSchemaType]):
                 execution_context=execution_context,
             )
 
+        checks_enabled = runtime_checks_enabled()
+        if checks_enabled:
+            self._check_runtime_input(state_schema, execution_state_id)
+
         raw_output = self.execute(state_schema, execution_context)
         processed_output = self.post_process_output(state_schema, task, raw_output)
 
-        if self._is_execution_aborted():
-            status = WorkflowExecutionStatusEnum.ABORTED
-        else:
-            status = WorkflowExecutionStatusEnum.SUCCEEDED
+        aborted = self._is_execution_aborted()
+        if checks_enabled and not aborted:
+            self._check_runtime_output(state_schema, processed_output, execution_state_id)
+
+        status = WorkflowExecutionStatusEnum.ABORTED if aborted else WorkflowExecutionStatusEnum.SUCCEEDED
 
         truncated = getattr(raw_output, "truncated", False)
 
@@ -354,6 +408,58 @@ class BaseNode(ABC, Generic[StateSchemaType]):
             final_state[PREVIOUS_EXECUTION_STATE_ID] = execution_state_id
 
         return raw_output, final_state
+
+    def _readable_input_context(self, state_schema: Type[StateSchemaType]) -> dict:
+        """The values this node can read as input: the context store plus the iteration item on the first state.
+
+        Subclasses override this to mirror how they resolve placeholders. Returns a new dict. Tool nodes use it as is:
+        arguments resolve against the whole store plus the item, and `input_key` only narrows where a tool looks, not
+        what the node is declared to read.
+        """
+        context = dict(get_context_store_from_state_schema(state_schema))
+        if state_schema.get(FIRST_STATE_IN_ITERATION):
+            task = state_schema.get(TASK_KEY)
+            if isinstance(task, dict):
+                context.update(task)
+        return context
+
+    def _runtime_checker(self) -> RuntimeContractChecker | None:
+        """The checker the executor built, shared by every node of this run."""
+        return getattr(self.workflow_execution_service, "runtime_contract_checker", None)
+
+    def _check_runtime_input(self, state_schema: Type[StateSchemaType], execution_state_id: str) -> None:
+        try:
+            workflow_state = getattr(self, "workflow_state", None)
+            if workflow_state is None or read_input_contract_fields(workflow_state.input_schema) is None:
+                return
+            checker = self._runtime_checker()
+            if checker is None:
+                return
+            context = self._readable_input_context(state_schema)
+            iteration_key = finding_identity(state_schema)
+        except Exception:
+            logger.warning("Runtime contract input check could not be prepared and was skipped", exc_info=True)
+            return
+        checker.check_input(workflow_state, context, execution_state_id, iteration_key)
+
+    def _check_runtime_output(
+        self, state_schema: Type[StateSchemaType], processed_output: str, execution_state_id: str
+    ) -> None:
+        try:
+            workflow_state = getattr(self, "workflow_state", None)
+            if workflow_state is None or not self.checks_declared_output_contract:
+                return
+            if classify_output_contract(workflow_state.output_schema).form is not ContractForm.SCHEMA:
+                return
+            checker = self._runtime_checker()
+            if checker is None:
+                return
+            parsed = self._parse_output_object(processed_output)
+            iteration_key = finding_identity(state_schema)
+        except Exception:
+            logger.warning("Runtime contract output check could not be prepared and was skipped", exc_info=True)
+            return
+        checker.check_output(workflow_state, parsed, execution_state_id, iteration_key)
 
     def _direct_state_update(self, execution_state_id: str) -> None:
         """Fallback when finish_state fails: update the state row directly and emit the stream event."""
@@ -594,13 +700,24 @@ class BaseNode(ABC, Generic[StateSchemaType]):
 
         actual_value = raw_output.result if hasattr(raw_output, 'result') else processed_output
 
-        if self.workflow_state.next.append_to_context:
-            # When accumulating, write only to context_store (not top-level state key)
-            # so consumers read the accumulated list from context_store
-            final_state[CONTEXT_STORE_VARIABLE][output_key] = {CONTEXT_STORE_APPEND_MARKER: [actual_value]}
-        else:
+        # When accumulating, write only to context_store (not top-level state key)
+        # so consumers read the accumulated list from context_store
+        if not self.workflow_state.next.append_to_context:
             final_state[output_key] = actual_value
-            final_state[CONTEXT_STORE_VARIABLE][output_key] = actual_value
+        final_state[CONTEXT_STORE_VARIABLE][output_key] = output_key_context_value(
+            self.workflow_state.next, actual_value
+        )
+
+    @classmethod
+    def _parse_output_object(cls, processed_output: str) -> Any:
+        """Parse the output as the context write does: a list holding at least one dict is merged into one dict.
+
+        Any other value (a string, a scalar, a list with no dict) is returned as parsed.
+        """
+        parsed = parse_from_string_representation(processed_output)
+        if isinstance(parsed, list) and any(isinstance(item, dict) for item in parsed):
+            return cls._merge_list_to_dict(parsed)
+        return parsed
 
     @classmethod
     def _merge_list_to_dict(cls, parsed_output: list) -> dict:
@@ -639,26 +756,12 @@ class BaseNode(ABC, Generic[StateSchemaType]):
                 new_values.update(task)
 
         # Parse and add output values
-        parsed_output = parse_from_string_representation(processed_output)
-
-        if isinstance(parsed_output, list):
-            parsed_output = self._merge_list_to_dict(parsed_output)
+        parsed_output = self._parse_output_object(processed_output)
 
         if isinstance(parsed_output, dict):
             new_values.update(parsed_output)
 
         return new_values
-
-    @classmethod
-    def _apply_deletion_markers(cls, dynamic_values: dict, keys_to_reset: list[str]) -> None:
-        """Mark specified keys for deletion in the context store.
-
-        Args:
-            dynamic_values: Dictionary to mark keys in
-            keys_to_reset: List of keys to mark for deletion
-        """
-        for key in keys_to_reset:
-            dynamic_values[key] = CONTEXT_STORE_DELETE_MARKER
 
     def _prepare_resolved_context_store(
         self, state_schema: Type[StateSchemaType], processed_output: str
@@ -676,33 +779,9 @@ class BaseNode(ABC, Generic[StateSchemaType]):
         if not self.workflow_state:
             return {}
 
-        state_next = self.workflow_state.next
-
-        # Handle clear context store flag
-        clear_context_store = state_next.clear_context_store
-        if isinstance(clear_context_store, bool) and clear_context_store:
-            # Keep-new-only flag makes the reducer replace the prior store, leaving room for the output key
-            return {CONTEXT_STORE_KEEP_NEW_ONLY_FLAG: True} if state_next.output_key else None
-
-        if not state_next.store_in_context:
-            return {}
-
-        # Collect new values from task and output
-        new_values = self._collect_new_values(state_schema, processed_output)
-
-        # Wrap values for append keys with sentinel so the reducer accumulates them
-        if state_next.append_to_context:
-            new_values = {key: {CONTEXT_STORE_APPEND_MARKER: [value]} for key, value in new_values.items()}
-
-        # Insert sentinel AFTER wrapping so the reducer can recognize it as a plain flag
-        if clear_context_store == CLEAR_CONTEXT_STORE_KEEP_CURRENT:
-            new_values[CONTEXT_STORE_KEEP_NEW_ONLY_FLAG] = True
-
-        # Apply deletion markers if configured
-        if state_next.reset_keys_in_context_store:
-            self._apply_deletion_markers(new_values, state_next.reset_keys_in_context_store)
-
-        return new_values
+        return build_context_update(
+            self.workflow_state.next, lambda: self._collect_new_values(state_schema, processed_output)
+        )
 
     def finalize_and_update_state(
         self, raw_output: Any, processed_output: str, success: bool, state_schema: Type[StateSchemaType]
@@ -830,7 +909,7 @@ class BaseNode(ABC, Generic[StateSchemaType]):
         """
         return self.node_name if self.node_name else self.__class__.__name__
 
-    def generate_execution_context(self, state_schema: Type[StateSchemaType]):
+    def generate_execution_context(self, state_schema: type[StateSchemaType]):
         """Generate the execution context dictionary for this node.
 
         Creates a dictionary containing context variables that will be passed
@@ -844,7 +923,7 @@ class BaseNode(ABC, Generic[StateSchemaType]):
             **self.kwargs,
         }
 
-    def post_process_output(self, state_schema: Type[StateSchemaType], task, output) -> str:
+    def post_process_output(self, state_schema: type[StateSchemaType], task, output) -> str:
         """Post-process the raw output from the execute method.
 
         This method converts the raw output from execute() into a string format
@@ -862,7 +941,7 @@ class BaseNode(ABC, Generic[StateSchemaType]):
         return json.dumps(output)
 
     def _apply_node_input_guardrails(
-        self, state_schema: Type[StateSchemaType], assistant: Optional[AssistantBase] = None
+        self, state_schema: type[StateSchemaType], assistant: Optional[AssistantBase] = None
     ):
         """
         Apply workflow guardrails to the input for this node.

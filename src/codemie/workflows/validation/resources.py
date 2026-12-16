@@ -31,9 +31,11 @@ Exceptions:
 """
 
 import uuid
-from typing import Optional
+from collections.abc import Callable
+from typing import Any
 
 import yaml
+from sqlalchemy.exc import SQLAlchemyError
 from codemie.core.workflow_models import WorkflowConfig, WorkflowTool
 from codemie.service.workflow_service import WorkflowService
 from codemie.rest_api.security.user import User
@@ -44,11 +46,22 @@ from codemie.service.mcp.toolkit_service import MCPToolkitService
 from codemie.service.tools.tool_service import ToolsService
 from codemie.rest_api.models.index import IndexInfo
 from codemie.workflows.constants import WorkflowErrorType
+from codemie.service.mcp.access_control import (
+    UNAVAILABLE_WORKFLOW_MCP_MESSAGE,
+    UNREACHABLE_WORKFLOW_MCP_MESSAGE,
+    NodeAddress,
+    UnavailableLink,
+    _clean_name,
+    build_catalog_map,
+)
+from codemie.service.mcp.models import MCPErrorCategory, MCPToolLoadException
 from codemie.workflows.validation.models import (
     WorkflowValidationErrorDetail,
+    MCPMeta,
     ToolMeta,
     ToolkitType,
 )
+from codemie.workflows.validation.tool_schemas import record_tool_schema
 from codemie.workflows.validation.tool_access import (
     ToolAccessProblem,
     validate_tool_access,
@@ -71,7 +84,7 @@ class WorkflowConfigResourcesValidationError(Exception):
     def _format_map_message(title: str, items: list[tuple[str, str, str]]) -> tuple[str, str]:
         return title, "\n".join(f"{ref} -> {id} (in state: {state})" for ref, id, state in items) if items else ""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - unavailable_mcp joins a signature that was already over the limit
         self,
         unavailable_assistants: list[tuple[str, str, str]],
         unavailable_tools: list[tuple[str, str, str]],
@@ -84,6 +97,9 @@ class WorkflowConfigResourcesValidationError(Exception):
         missing_integration_tools: list[tuple[str, str, str, str]] = None,
         unavailable_sub_workflows: list[tuple[str, str, str]] = None,
         invalid_tool_access: list[ToolAccessProblem] = None,
+        *,
+        unavailable_mcp: list[UnavailableLink] | None = None,
+        unreachable_mcp: list[UnavailableLink] | None = None,
     ):
         self.unavailable_assistants = unavailable_assistants
         self.unavailable_tools = unavailable_tools
@@ -93,6 +109,8 @@ class WorkflowConfigResourcesValidationError(Exception):
         self.unavailable_datasources = unavailable_datasources
         self.unavailable_sub_workflows = unavailable_sub_workflows or []
         self.invalid_tool_access = invalid_tool_access or []
+        self.unavailable_mcp = unavailable_mcp or []
+        self.unreachable_mcp = unreachable_mcp or []
         self.workflow_config_dict = workflow_config_dict or {}
         self.line_number_map = line_number_map or {}
         self.toolkits_metadata = toolkits_metadata or []
@@ -127,9 +145,22 @@ class WorkflowConfigResourcesValidationError(Exception):
                 "Tool access is invalid",
                 [problem.message for problem in self.invalid_tool_access],
             ),
+            self._mcp_messages_entry(),
         ]
         message = [f"{title}:\n{details}" for title, details in self.messages if details]
         super().__init__("\n".join(message))
+
+    @staticmethod
+    def _mcp_message(link: UnavailableLink, template: str = UNAVAILABLE_WORKFLOW_MCP_MESSAGE) -> str:
+        return template.format(name=_clean_name(link.server.name))
+
+    def _mcp_messages_entry(self) -> tuple[str, str]:
+        """Text-format entry for unavailable MCP links; one line per occurrence."""
+        return WorkflowConfigResourcesValidationError._format_list_message(
+            "MCP servers are not available",
+            [self._mcp_message(link) for link in self.unavailable_mcp]
+            + [self._mcp_message(link, UNREACHABLE_WORKFLOW_MCP_MESSAGE) for link in self.unreachable_mcp],
+        )
 
     def _build_tool_error_detail(self, _ref: str, tool_id: str, state_id: str) -> WorkflowValidationErrorDetail:
         if tool_id == "":  # Error is in the tool definition itself — missing tool field
@@ -163,6 +194,8 @@ class WorkflowConfigResourcesValidationError(Exception):
         errors.extend(self._build_missing_integration_errors())
         errors.extend(self._build_unavailable_datasource_errors())
         errors.extend(self._build_invalid_tool_access_errors())
+        errors.extend(self._build_mcp_link_errors(self.unavailable_mcp, UNAVAILABLE_WORKFLOW_MCP_MESSAGE))
+        errors.extend(self._build_mcp_link_errors(self.unreachable_mcp, UNREACHABLE_WORKFLOW_MCP_MESSAGE))
 
         return {
             "error_type": WorkflowErrorType.RESOURCE_VALIDATION.value,
@@ -291,6 +324,40 @@ class WorkflowConfigResourcesValidationError(Exception):
             errors.append(error_detail.model_dump(exclude_none=True))
         return errors
 
+    def _first_state_using(self, address) -> str | None:
+        """Id of the first state in the YAML that uses the node, None when no state does."""
+        if not address.node_id:
+            return None
+        key = "assistant_id" if address.kind == "assistant" else "tool_id"
+        for state in (self.workflow_config_dict or {}).get("states") or []:
+            if isinstance(state, dict) and state.get(key) == address.node_id:
+                return state.get("id")
+        return None
+
+    def _build_mcp_link_errors(self, links: list[UnavailableLink], message: str) -> list[dict]:
+        errors = []
+        for link in links:
+            address = link.address
+            if address is None:
+                config_line, state_id, path = None, None, "name"
+            else:
+                config_line = self.line_finder.find_line_for_mcp_server(
+                    address.kind, address.index, address.server_index, address.node_id
+                )
+                state_id = self._first_state_using(address)
+                path = "name" if address.kind == "assistant" else "mcp_server.name"
+            error_detail = WorkflowValidationErrorDetail(
+                id=str(uuid.uuid4()),
+                message=self._mcp_message(link, message),
+                state_id=state_id,
+                path=path,
+                config_line=config_line,
+                # Assistant and tool nodes both carry the server name: the UI marks the MCP card by it.
+                meta=MCPMeta(mcp_name=link.server.name) if address is not None else None,
+            )
+            errors.append(error_detail.model_dump(exclude_none=True))
+        return errors
+
     def _build_unavailable_datasource_errors(self) -> list[dict]:
         errors = []
         for datasource_id, assistant_ref, state_id in self.unavailable_datasources or []:
@@ -367,7 +434,12 @@ def _is_assistant_available(assistant_id: str, user: User) -> bool:
     return len(assistants) > 0
 
 
-def _is_tool_available(workflow_config: WorkflowConfig, tool: str | WorkflowTool, user: User) -> bool:
+def _is_tool_available(
+    workflow_config: WorkflowConfig,
+    tool: str | WorkflowTool,
+    user: User,
+    schema_sink: Callable[[str, Any], None] | None = None,
+) -> bool:
     try:
         if isinstance(tool, WorkflowTool) and tool.mcp_server:
             if tool.mcp_server.resolve_dynamic_values_in_arguments:
@@ -379,7 +451,9 @@ def _is_tool_available(workflow_config: WorkflowConfig, tool: str | WorkflowTool
                 project_name=workflow_config.project,
                 conversation_id=workflow_config.id,  # we should reuse the tools from the same workflow_config
             )
+            workflow_tool = tool
             tool = next((mcp_tool for mcp_tool in mcp_tools if mcp_tool.name == tool.tool), None)
+            record_tool_schema(schema_sink, workflow_tool, tool)
 
             return tool is not None
         else:
@@ -451,6 +525,8 @@ def _tool_requires_missing_integration(
         # have nothing meaningful to display.
         credential_type = result.credential_type or toolkit_name or "Unknown"
         return (not result.is_valid), credential_type
+    except SQLAlchemyError:
+        raise
     except Exception as e:
         logger.warning(f"Failed to validate integration for tool '{tool_name}': {e}")
         return False, None
@@ -569,7 +645,7 @@ def _is_slot_left_to_the_user(db_assistant, tool_name: str, user: User = None) -
     return False
 
 
-def _slot_is_unpinned(db_assistant, tool_name: str) -> Optional[bool]:
+def _slot_is_unpinned(db_assistant, tool_name: str) -> bool | None:
     """Whether this assistant's own slot for ``tool_name`` is unpinned; None when it has no such slot."""
     for toolkit in getattr(db_assistant, "toolkits", None) or []:
         toolkit_pinned = bool(getattr(toolkit, "settings", None))
@@ -587,6 +663,8 @@ def _load_referenced_assistant(user: User, assistant_id: str):
     """Load a persisted assistant by id, returning None on failure or absence."""
     try:
         db_assistants = Assistant.get_by_ids(user, [assistant_id])
+    except SQLAlchemyError:
+        raise
     except Exception as e:
         logger.warning(f"Failed to load assistant '{assistant_id}' for integration validation: {e}")
         return None
@@ -597,6 +675,8 @@ def _safely_collect_missing_integrations(db_assistant, user: User, project_name:
     """Collect missing integrations for a persisted assistant, swallowing transient errors."""
     try:
         return AssistantIntegrationValidator.collect_missing_integrations(db_assistant, user, project_name)
+    except SQLAlchemyError:
+        raise
     except Exception as e:
         logger.warning(f"Failed to validate integrations for assistant '{db_assistant.id}': {e}")
         return []
@@ -695,12 +775,64 @@ def _validate_tools_from_assistants_availability(
     return unavailable_tools, invalid_integration_tools, missing_integration_tools
 
 
-def _validate_tools_avaiability(workflow_config: WorkflowConfig, user: User) -> list[tuple[str, str, str]]:
+def _tools_with_unavailable_mcp(unavailable_mcp: list[UnavailableLink] | None) -> tuple[set[str], set[int]]:
+    """Ids (or positions, for tools without an id) of tool nodes whose catalogue MCP is already unavailable."""
+    addresses = [link.address for link in unavailable_mcp or [] if link.address and link.address.kind == "tool"]
+    return {a.node_id for a in addresses if a.node_id}, {a.index for a in addresses if not a.node_id}
+
+
+def _unreachable_server_copy(server: Any) -> Any:
+    """The server with its catalogue name when readable; the request name, then `_clean_name`, otherwise."""
+    try:
+        entry = build_catalog_map([server]).get(server.mcp_config_id)
+        name = entry.name if entry is not None else None
+    except SQLAlchemyError:
+        raise  # a database failure reaches the route mapper (503), never a resource issue
+    except Exception as e:  # a failed catalogue read never replaces the issue
+        logger.warning(f"Failed to read the MCP catalogue name for an unreachable server: {type(e).__name__}")
+        name = None
+    return server.model_copy(update={"name": name}) if name else server
+
+
+def _probe_tool(  # noqa: PLR0913  # mirrors the per-tool state of _validate_tools_avaiability's loop
+    workflow_config: WorkflowConfig,
+    tool: Any,
+    user: User,
+    position: int,
+    schema_sink: Callable[[str, Any], None] | None,
+    unavailable_mcp: list[UnavailableLink] | None,
+    unreachable_mcp: list[UnavailableLink] | None,
+) -> bool:
+    """True when the tool is available. An unreachable tool-node server is recorded and counts as available."""
+    server = getattr(tool, "mcp_server", None)
+    try:
+        return _is_tool_available(workflow_config, tool, user, schema_sink)
+    except MCPToolLoadException as exc:
+        opted_out = unavailable_mcp is None or unreachable_mcp is None
+        if not server or opted_out or exc.category == MCPErrorCategory.AUTH_REQUIRED:
+            raise
+        address = NodeAddress(kind="tool", index=position, node_id=tool.id)
+        unreachable_mcp.append(UnavailableLink(address, _unreachable_server_copy(server)))
+        return True
+
+
+def _validate_tools_avaiability(
+    workflow_config: WorkflowConfig,
+    user: User,
+    schema_sink: Callable[[str, Any], None] | None = None,
+    unavailable_mcp: list[UnavailableLink] | None = None,
+    unreachable_mcp: list[UnavailableLink] | None = None,
+) -> list[tuple[str, str, str]]:
     tools = workflow_config.tools
     unavailable_tools = []
+    skip_ids, skip_positions = _tools_with_unavailable_mcp(unavailable_mcp)
 
-    for tool in tools:
-        if not _is_tool_available(workflow_config, tool, user):
+    for position, tool in enumerate(tools):
+        # Its MCP server is reported as unavailable already; probing it would try to connect to a server the
+        # catalogue refuses (an inactive entry still resolves) and fail the whole validation with a load error.
+        if (tool.id and tool.id in skip_ids) or position in skip_positions:
+            continue
+        if not _probe_tool(workflow_config, tool, user, position, schema_sink, unavailable_mcp, unreachable_mcp):
             states = _find_states_referencing_tool(workflow_config, tool.id)
             for state_id in states:
                 unavailable_tools.append((tool.id, tool.tool, state_id))
@@ -741,12 +873,20 @@ def _validate_sub_workflow_availability(workflow_config: WorkflowConfig, user: U
             sub_wf = WorkflowService().get_workflow(workflow_id, user)
             if sub_wf is None:
                 unavailable.append((state.id, workflow_id, "not found"))
+        except SQLAlchemyError:
+            raise
         except Exception:
             unavailable.append((state.id, workflow_id, "not found or access denied"))
     return unavailable
 
 
-def validate_workflow_config_resources_availability(workflow_config: WorkflowConfig, user: User):
+def validate_workflow_config_resources_availability(
+    workflow_config: WorkflowConfig,
+    user: User,
+    schema_sink: Callable[[str, Any], None] | None = None,
+    *,
+    unavailable_mcp: list[UnavailableLink] | None = None,
+):
     """
     Validates the availability of resources required by the workflow configuration.
 
@@ -759,6 +899,9 @@ def validate_workflow_config_resources_availability(workflow_config: WorkflowCon
         workflow_config (WorkflowConfig): The workflow configuration to validate.
         user (User): The user executing the workflow, used to check resource permissions
                      and availability.
+        schema_sink: Optional callable `(workflow_tool_id, args_schema)` that receives the args schema of every
+                     static MCP tool the check selects (EPMCDME-16503). It only observes: it adds no MCP call and
+                     never changes the result.
 
     Raises:
         WorkflowConfigResourcesValidationError: If one or more required resources
@@ -768,8 +911,11 @@ def validate_workflow_config_resources_availability(workflow_config: WorkflowCon
     """
     # Lines are reported against the text the client sent, not the normalized YAML rewritten from the objects.
     line_source_yaml = getattr(workflow_config, "_source_yaml_config", None) or workflow_config.yaml_config
+    unreachable_mcp: list[UnavailableLink] = []
     unavailable_assistants = _validate_assistants_availability(workflow_config, user)
-    unavailable_tools = _validate_tools_avaiability(workflow_config, user)
+    unavailable_tools = _validate_tools_avaiability(
+        workflow_config, user, schema_sink=schema_sink, unavailable_mcp=unavailable_mcp, unreachable_mcp=unreachable_mcp
+    )
     (
         unavailable_tools_from_asst_integrations,
         invalid_integration_tools,
@@ -793,6 +939,8 @@ def validate_workflow_config_resources_availability(workflow_config: WorkflowCon
         or missing_integration_tools
         or unavailable_sub_workflows
         or invalid_tool_access
+        or unavailable_mcp
+        or unreachable_mcp
     ):
         # Get toolkits metadata for enriching error messages
         toolkits_metadata = []
@@ -818,6 +966,8 @@ def validate_workflow_config_resources_availability(workflow_config: WorkflowCon
                 missing_integration_tools,
                 unavailable_sub_workflows,
                 invalid_tool_access,
+                unavailable_mcp=unavailable_mcp,
+                unreachable_mcp=unreachable_mcp,
             )
 
         try:
@@ -839,4 +989,6 @@ def validate_workflow_config_resources_availability(workflow_config: WorkflowCon
             missing_integration_tools,
             unavailable_sub_workflows,
             invalid_tool_access,
+            unavailable_mcp=unavailable_mcp,
+            unreachable_mcp=unreachable_mcp,
         )

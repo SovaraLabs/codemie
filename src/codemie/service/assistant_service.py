@@ -59,8 +59,10 @@ from codemie.service.assistant.agent_build_policy import (
     resolve_build_policy,
 )
 from codemie.service.assistant.assistant_user_mapping_service import assistant_user_mapping_service
+from codemie.service.external_agent.kinds import RunPath, ensure_runs, path_for_build
 from codemie.service.aws_bedrock.bedrock_orchestration_service import BedrockOrchestratorService
-from codemie.service.llm.model_availability_service import resolve_assistant_model
+from codemie.service.llm.model_availability_service import ModelAvailabilityService, resolve_assistant_model
+from codemie.service.headroom.scope import WorkflowHeadroomLayers, resolve_headroom_config
 from codemie.service.llm_service.llm_service import llm_service
 from codemie.service.mcp.server_instructions import (
     MCPServerInstructions,
@@ -144,13 +146,24 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         return request.llm_model
 
     @classmethod
-    def resolve_execution_model(cls, assistant: Assistant, request: AssistantChatRequest) -> str | None:
+    def resolve_execution_model(
+        cls, assistant: Assistant, request: AssistantChatRequest, user: User | None = None
+    ) -> str | None:
         """The model build_agent runs ``assistant`` on for ``request`` (its agent.llm_model), without building it.
 
-        Silent: build_agent reports a substitution, so this pre-build resolution does not log or count it again.
+        Applies the caller's user-level override first, like build_agent. Silent: build_agent reports a
+        substitution, so this pre-build resolution does not log or count it again.
         """
         conversation = Conversation.find_by_id(request.conversation_id) if request.conversation_id else None
-        return resolve_assistant_model(assistant, cls._user_model_pick(request, conversation), report_fallback=False)
+        user_pick = cls._user_model_pick(request, conversation)
+        user_override_model = ModelAvailabilityService.resolve_user_override_model(
+            user_pick or assistant.llm_model_type,
+            getattr(user, "id", None),
+            assistant.project,
+            is_global=assistant.is_global,
+            report=False,
+        )
+        return user_override_model or resolve_assistant_model(assistant, user_pick, report_fallback=False)
 
     @classmethod
     def get_tools_info(cls, user: User, show_for_ui: bool = False):
@@ -547,7 +560,6 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         smart_tool_selection_enabled: bool,
         resolved_policy: ResolvedToolPolicy,
         build_context: SubagentBuildContext | None = None,
-        is_root: bool = True,
     ) -> bool:
         """Configure LangGraph kwargs; returns ``tree_requires_confirmation``."""
         return LangGraphAssistantBuilder.configure_agent_kwargs(
@@ -561,7 +573,6 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
             smart_tool_selection_enabled=smart_tool_selection_enabled,
             resolved_policy=resolved_policy,
             build_context=build_context or SubagentBuildContext(),
-            is_root=is_root,
             create_subagent_executors=cls._create_subagent_executors,
             get_subagent_descriptions=cls._get_subagent_descriptions,
         )
@@ -598,7 +609,7 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         ).agent
 
     @classmethod
-    def build_agent_handle(
+    def build_agent_handle(  # noqa: PLR0913 - dependencies passed explicitly by callers
         cls,
         assistant: Assistant,
         request: AssistantChatRequest,
@@ -616,6 +627,8 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         The effective tool-call policy is resolved exactly once here, before tool assembly and the
         agent class choice; sub-assistants are built from ``build_context`` (or a root context for ``channel``).
         """
+        if (path := path_for_build(channel, is_subagent)) is not None:
+            ensure_runs(assistant, path)
         cache_disabled = get_disable_prompt_cache()
         logger.info(
             f"Building agent. Started. "
@@ -662,9 +675,24 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         # The result is passed explicitly; neither the assistant nor the request is changed.
         # A builtin clone runs on the parent's resolved model, whose substitution the parent already reported.
         # Read via the safe helper: a DB-loaded assistant has no Pydantic private storage, so getattr raises.
+        # path. Saved selections and explicit API overrides are validated at their entry points.
+        # Calling the guard unconditionally during inference would break existing conversations
+        # whose model was deprecated after the conversation was created.
         is_builtin_clone = LangGraphAssistantBuilder._safe_get_runtime_attr(assistant, "_runtime_builtin_subagent")
-        llm_model = resolve_assistant_model(assistant, user_pick, report_fallback=is_builtin_clone is None)
-        # The LiteLLM budget scope is decided for the model the agent actually runs on.
+        requested_llm_model = user_pick or assistant.llm_model_type
+        user_override_model = ModelAvailabilityService.resolve_user_override_model(
+            requested_llm_model,
+            getattr(user, "id", None),
+            assistant.project,
+            is_global=assistant.is_global,
+            report=is_builtin_clone is None,
+        )
+        llm_model = user_override_model or resolve_assistant_model(
+            assistant, user_pick, report_fallback=is_builtin_clone is None
+        )
+        llm_model = llm_service.resolve_disabled_model(llm_model, assistant.project, is_global=assistant.is_global)
+        # The LiteLLM budget scope is decided for the model the agent actually runs on: a conversation override can
+        # move it to another budget category than the saved model, and models built below fix their billing headers.
         set_llm_context(assistant, None, user, llm_model)
 
         is_react = llm_model in llm_service.get_react_llms()
@@ -729,6 +757,7 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
             "llm_model": llm_model,
             "output_schema": request.output_schema,
             "temperature": assistant.temperature,
+            "effort": assistant.effort,
             "top_p": assistant.top_p,
             "thread_generator": thread_generator,
             "stream_steps": request.stream,
@@ -750,11 +779,13 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
                 smart_tool_selection_enabled,
                 resolved_policy=resolved_policy,
                 build_context=build_context,
-                is_root=not is_subagent,
             )
             agent_kwargs["is_subagent"] = is_subagent
+            agent_kwargs["tools_dropped_at_lookup"] = agent_tools.tools_truncated
             if not is_subagent:
                 agent_kwargs["received_request"] = received_request
+            if (headroom_config := resolve_headroom_config(assistant)) is not None:
+                agent_kwargs["headroom_config"] = headroom_config
 
         agent = agent_class(**agent_kwargs)
         logger.info(
@@ -778,10 +809,18 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         return '\n---\n'.join(filter(lambda part: part, [request.prompt_header, prompt, request.prompt_footer])).strip()
 
     @classmethod
-    def propagate_token_limit(cls, assistant: AssistantBase, tools: list[BaseTool], token_limit: int):
+    def propagate_token_limit(
+        cls,
+        assistant: AssistantBase,
+        tools: list[BaseTool],
+        token_limit: int,
+        source: str = "tool default",
+    ):
         for tool in tools:
             if hasattr(tool, 'tokens_size_limit'):
                 tool.tokens_size_limit = token_limit
+                if hasattr(tool, 'tokens_size_limit_source'):
+                    tool.tokens_size_limit_source = source
                 logger.debug(
                     f"Setting tokens limit for tool. "
                     f"Assistant={assistant.name}. "
@@ -839,11 +878,17 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
             raise ValueError(f"Assistant wasn't found in database. AssistantId: {workflow_assistant.assistant_id}")
 
         # Apply workflow-specific overrides
+        # assert_model_selectable is NOT called here — validation already runs at workflow
+        # create/update time via _assert_assistant_model_selections_selectable. Calling it during execution
+        # would break workflows whose model was deprecated after the workflow was saved.
         if workflow_assistant.model:
             assistant.llm_model_type = workflow_assistant.model
 
         if workflow_assistant.temperature is not None:
             assistant.temperature = workflow_assistant.temperature
+
+        if workflow_assistant.effort is not None:
+            assistant.effort = workflow_assistant.effort
 
         if not assistant.llm_model_type:
             assistant.llm_model_type = llm_service.default_llm_model
@@ -908,7 +953,7 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         return LangGraphAgent if condition else AIToolsAgent
 
     @classmethod
-    def build_agent_for_workflow(
+    def build_agent_for_workflow(  # noqa: PLR0913 - one argument per workflow execution option
         cls,
         user_input: str,
         user: User,
@@ -927,15 +972,35 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
         disable_cache: Optional[bool] = False,
         owner_user_id: str | None = None,
         is_global: bool = False,
+        headroom_layers: WorkflowHeadroomLayers | None = None,
     ):
         # Load and configure assistant for workflow execution
         assistant = cls._load_and_configure_workflow_assistant(
             workflow_assistant, user, project_name, execution_id, owner_user_id=owner_user_id
         )
+        ensure_runs(assistant, RunPath.workflow)
+        # Billing follows the saved assistant itself (rows 1-8 for the user who started the run); only an inline
+        # assistant belongs to the marketplace workflow and is billed as global (EPMCDME-16625 rows 10-11).
+        billing_asset = assistant
         if is_global and not assistant.is_global:
             assistant = assistant.model_copy(update={"is_global": True})
+            if not workflow_assistant.assistant_id:
+                billing_asset = assistant
 
-        llm_model = assistant.llm_model_type
+        # The user's model override (feature-flag gated) wins over whatever the node or project resolved,
+        # same as chat. LangGraphAgent uses llm_model as given, so it must be settled before the agent is built.
+        from codemie.service.llm.model_availability_service import ModelAvailabilityService
+
+        user_override_model = ModelAvailabilityService.resolve_user_override_model(
+            assistant.llm_model_type, getattr(user, "id", None), project_name, is_global=is_global
+        )
+        if user_override_model:
+            assistant.llm_model_type = user_override_model
+
+        llm_model = llm_service.resolve_disabled_model(
+            assistant.llm_model_type, assistant.project, is_global=assistant.is_global
+        )
+        assistant.llm_model_type = llm_model
         is_react = assistant.is_react
 
         logger.info(
@@ -949,7 +1014,7 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
             f"request_uuid: {request_uuid}"
         )
 
-        set_llm_context(assistant, None, user)
+        set_llm_context(billing_asset, None, user, credentials_asset=assistant)
         set_disable_prompt_cache(disable_cache)
 
         # Build request with workflow context
@@ -1008,7 +1073,12 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
 
         # Apply tool output token limits if specified
         if workflow_assistant.limit_tool_output_tokens:
-            cls.propagate_token_limit(assistant, tools, workflow_assistant.limit_tool_output_tokens)
+            cls.propagate_token_limit(
+                assistant,
+                tools,
+                workflow_assistant.limit_tool_output_tokens,
+                source="workflow limit_tool_output_tokens",
+            )
 
         # Prepare system prompt with output schema
         system_prompt, output_schema = cls._prepare_workflow_system_prompt(
@@ -1038,6 +1108,7 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
             "llm_model": llm_model,
             "output_schema": output_schema,
             "temperature": assistant.temperature,
+            "effort": assistant.effort,
             "thread_generator": thread_generator,
             "stream_steps": False,
             "callbacks": tool_callbacks or [],
@@ -1061,6 +1132,11 @@ Instead, leverage the schema's data to generate deeper insights and improve tool
                 ),
                 build_context=SubagentBuildContext.root(BuildChannel.WORKFLOW),
             )
+            # The agent re-applies the LLM context on every invocation; keep it on the saved assistant.
+            agent_kwargs["billing_assistant"] = billing_asset
+            layers = headroom_layers or WorkflowHeadroomLayers()
+            if (headroom_config := resolve_headroom_config(assistant, layers.node, layers.workflow)) is not None:
+                agent_kwargs["headroom_config"] = headroom_config
 
         agent = agent_class(**agent_kwargs)
 

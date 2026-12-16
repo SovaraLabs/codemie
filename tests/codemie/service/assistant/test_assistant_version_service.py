@@ -25,14 +25,19 @@ from codemie.rest_api.models.assistant import (
     Assistant,
     AssistantConfiguration,
     AssistantRequest,
+    AssistantType,
     AssistantVersionHistoryResponse,
+    CodeMinionConfig,
     Context,
     ContextType,
     ToolKitDetails,
     MCPServerDetails,
 )
+from codemie.rest_api.models.settings import CredentialValues, Settings, SettingType
 from codemie.rest_api.security.user import User
+from codemie.service.assistant.assistant_version_compare_service import AssistantVersionCompareService
 from codemie.service.assistant.assistant_version_service import AssistantVersionService
+from codemie_tools.base.models import CredentialTypes
 
 
 @pytest.fixture
@@ -55,6 +60,7 @@ def mock_assistant():
     assistant.image_generation_model = None
     assistant.temperature = 0.7
     assistant.top_p = 0.9
+    assistant.effort = "low"
     assistant.context = []
     assistant.toolkits = []
     assistant.mcp_servers = []
@@ -101,6 +107,7 @@ def mock_assistant_request():
         image_generation_model="gpt-image-1",
         temperature=0.8,
         top_p=0.95,
+        effort="high",
         context=[],
         toolkits=[],
         mcp_servers=[],
@@ -123,6 +130,7 @@ def mock_config():
     config.image_generation_model = "gpt-image-1"
     config.temperature = 0.7
     config.top_p = 0.9
+    config.effort = "medium"
     config.context = []
     config.toolkits = []
     config.mcp_servers = []
@@ -130,6 +138,8 @@ def mock_config():
     config.conversation_starters = []
     config.bedrock = None
     config.agent_card = None
+    config.codeminion = None
+    config.bedrock_agentcore_runtime = None
     config.created_date = datetime(2024, 1, 1, 12, 0, 0, tzinfo=UTC)
     config.created_by = CreatedByUser(id="test-user", username="testuser", name="Test User")
     config.change_notes = "Initial version"
@@ -163,8 +173,25 @@ class TestCreateInitialVersion:
         assert call_kwargs['system_prompt'] == mock_assistant_request.system_prompt
         assert call_kwargs['enable_image_generation'] is True
         assert call_kwargs['image_generation_model'] == "gpt-image-1"
+        assert call_kwargs['effort'] == "high"
         assert call_kwargs['change_notes'] == "Initial version"
         mock_config_instance.save.assert_called_once()
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    def test_create_initial_version_carries_disabled_context_tools(self, mock_config_class, mock_assistant, mock_user):
+        """Version 1 keeps the deselected default tools from the request"""
+        request = AssistantRequest(
+            name="Test Assistant",
+            description="d",
+            system_prompt="Test Prompt",
+            llm_model_type="gpt-4",
+            disabled_context_tools=["search_kb"],
+        )
+        mock_config_class.return_value = MagicMock()
+
+        AssistantVersionService.create_initial_version(assistant=mock_assistant, request=request, user=mock_user)
+
+        assert mock_config_class.call_args[1]['disabled_context_tools'] == ["search_kb"]
 
     @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
     def test_create_initial_version_with_none_description(self, mock_config_class, mock_assistant, mock_user):
@@ -254,6 +281,7 @@ class TestCreateNewVersion:
         call_kwargs = mock_config_class.call_args[1]
         assert call_kwargs['version_number'] == 3  # latest_version + 1
         assert call_kwargs['change_notes'] == "Test changes"
+        assert call_kwargs['effort'] == "high"
         mock_config_instance.save.assert_called_once()
         mock_assistant.update.assert_called_once()
         assert mock_assistant.version_count == 3
@@ -425,7 +453,7 @@ class TestRollbackToVersion:
         mock_config_class.return_value = mock_new_config
 
         # Execute
-        result = AssistantVersionService.rollback_to_version(
+        result, _ = AssistantVersionService.rollback_to_version(
             assistant=mock_assistant, target_version_number=1, user=mock_user
         )
 
@@ -579,7 +607,6 @@ class TestRollbackToVersion:
         mock_get_version.return_value = mock_config
 
         with (
-            patch("codemie.service.assistant.assistant_share_service.config.ENABLE_USER_MANAGEMENT", True),
             patch.object(AssistantShareService, "has_named_grants", return_value=has_grants),
             patch.object(
                 AssistantShareService, "assistant_uses_personal_integration", return_value=personal
@@ -603,6 +630,42 @@ class TestRollbackToVersion:
 
         if has_grants:
             uses_personal.assert_called_once_with(mock_config)
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    @patch.object(AssistantVersionService, 'get_version')
+    def test_rollback_disables_link_with_deleted_catalog_config_and_reports_it(
+        self, mock_get_version, mock_config_class, mock_assistant, mock_user
+    ):
+        """A link whose catalogue entry is gone no longer blocks rollback: it comes back disabled and is reported."""
+        link = MCPServerDetails(name="gone", enabled=True, mcp_config_id="cfg-gone")
+        target = AssistantConfiguration(
+            assistant_id="assistant-123",
+            version_number=1,
+            description="d",
+            system_prompt="p",
+            llm_model_type="gpt-4",
+            mcp_servers=[link],
+        )
+        mock_assistant.version_count = 3
+        mock_get_version.return_value = target
+
+        with (
+            patch("codemie.service.mcp.access_control.MCPConfig.get_by_ids", return_value=[]),
+            patch("codemie.service.mcp.access_control.MCPAccessControlService.adjust_usage", create=True) as usage,
+        ):
+            new_config, report = AssistantVersionService.rollback_to_version(
+                assistant=mock_assistant, target_version_number=1, user=mock_user
+            )
+
+        new_servers = mock_config_class.call_args[1]['mcp_servers']
+        assert [(s.name, s.enabled) for s in new_servers] == [("gone", False)]
+        assert [(s.name, s.enabled) for s in mock_assistant.mcp_servers] == [("gone", False)]
+        assert [(r.name, r.mcp_config_id, r.reason) for r in report] == [("gone", "cfg-gone", "missing")]
+        # The loaded target version is never written
+        assert target.mcp_servers == [link]
+        assert link.enabled is True
+        usage.assert_not_called()
+        mock_assistant.update.assert_called_once()
 
     @patch.object(AssistantVersionService, 'get_version')
     def test_rollback_to_current_version_fails(self, mock_get_version, mock_assistant, mock_user):
@@ -656,7 +719,7 @@ class TestRollbackToVersion:
         mock_config_class.return_value = mock_new_config
 
         # Execute
-        result = AssistantVersionService.rollback_to_version(
+        result, _ = AssistantVersionService.rollback_to_version(
             assistant=mock_assistant, target_version_number=1, user=mock_user, change_notes="Custom rollback reason"
         )
 
@@ -678,6 +741,7 @@ class TestRollbackToVersion:
         target_config.llm_model_type = "gpt-3.5-turbo"
         target_config.temperature = 0.5
         target_config.top_p = 0.8
+        target_config.effort = "max"
         target_config.context = [Context(name="old-repo", context_type=ContextType.CODE)]
         target_config.toolkits = []
         target_config.mcp_servers = []
@@ -685,6 +749,8 @@ class TestRollbackToVersion:
         target_config.conversation_starters = ["Old starter"]
         target_config.bedrock = None
         target_config.agent_card = None
+        target_config.codeminion = None
+        target_config.bedrock_agentcore_runtime = None
 
         mock_assistant.version_count = 2
         mock_get_version.return_value = target_config
@@ -692,7 +758,7 @@ class TestRollbackToVersion:
         mock_config_class.return_value = mock_new_config
 
         # Execute
-        result = AssistantVersionService.rollback_to_version(
+        result, _ = AssistantVersionService.rollback_to_version(
             assistant=mock_assistant, target_version_number=1, user=mock_user
         )
 
@@ -707,6 +773,7 @@ class TestRollbackToVersion:
         assert call_kwargs['enable_image_generation'] == target_config.enable_image_generation
         assert call_kwargs['temperature'] == 0.5
         assert call_kwargs['top_p'] == 0.8
+        assert call_kwargs['effort'] == "max"
         assert len(call_kwargs['context']) == 1
         assert call_kwargs['assistant_ids'] == ["old-sub"]
 
@@ -731,6 +798,7 @@ class TestApplyVersionToAssistant:
         assert result.llm_model_type == mock_config.llm_model_type
         assert result.temperature == mock_config.temperature
         assert result.top_p == mock_config.top_p
+        assert result.effort == mock_config.effort
         assert result.context == mock_config.context
         assert result.toolkits == mock_config.toolkits
         assert result.mcp_servers == mock_config.mcp_servers
@@ -768,7 +836,6 @@ class TestApplyVersionToAssistant:
         mock_get_version.return_value = mock_config
 
         with (
-            patch("codemie.service.assistant.assistant_share_service.config.ENABLE_USER_MANAGEMENT", True),
             patch.object(AssistantShareService, "has_named_grants", return_value=has_grants),
             patch.object(
                 AssistantShareService, "assistant_uses_personal_integration", return_value=personal
@@ -785,3 +852,278 @@ class TestApplyVersionToAssistant:
 
         if has_grants:
             uses_personal.assert_called_once_with(mock_config)
+
+
+def _codeminion_config() -> CodeMinionConfig:
+    return CodeMinionConfig(repositories=[{"url": "https://github.com/org/repo.git"}])
+
+
+def _version_row(codeminion: CodeMinionConfig | None, **extra) -> AssistantConfiguration:
+    return AssistantConfiguration(
+        assistant_id="assistant-123",
+        version_number=2,
+        description="d",
+        system_prompt="p",
+        llm_model_type="gpt-4",
+        codeminion=codeminion,
+        created_by=CreatedByUser(id="test-user", username="testuser", name="Test User"),
+        **extra,
+    )
+
+
+class TestVersioningCarriesCodeMinion:
+    """The CodeMinion config is versioned and decides the type of a restored assistant."""
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    def test_initial_version_stores_codeminion(self, mock_config_class, mock_assistant, mock_user):
+        request = AssistantRequest(name="n", system_prompt="p", llm_model_type="gpt-4", codeminion=_codeminion_config())
+        mock_config_class.return_value = MagicMock()
+
+        AssistantVersionService.create_initial_version(assistant=mock_assistant, request=request, user=mock_user)
+
+        assert mock_config_class.call_args[1]['codeminion'] == request.codeminion
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    def test_new_version_stores_codeminion(self, mock_config_class, mock_assistant, mock_user):
+        request = AssistantRequest(name="n", system_prompt="p", llm_model_type="gpt-4", codeminion=_codeminion_config())
+        mock_config_class.get_current_version.return_value = None
+        mock_config_class.return_value = MagicMock()
+        mock_assistant.version_count = 1
+
+        AssistantVersionService.create_new_version(assistant=mock_assistant, request=request, user=mock_user)
+
+        assert mock_config_class.call_args[1]['codeminion'] == request.codeminion
+
+    @patch('codemie.service.assistant.assistant_version_compare_service.AssistantConfiguration')
+    def test_changing_only_codeminion_is_a_configuration_change(self, mock_config_class):
+        mock_config_class.get_current_version.return_value = _version_row(_codeminion_config())
+        changed = _codeminion_config()
+        changed.setup_script = "make setup"
+        request = AssistantRequest(name="n", system_prompt="p", llm_model_type="gpt-4", codeminion=changed)
+
+        assert AssistantVersionCompareService.has_configuration_changes("assistant-123", request) is True
+
+    def test_restoring_codeminion_version_onto_codemie_assistant(self):
+        row = Assistant(name="n", description="d", system_prompt="p", llm_model_type="gpt-4")
+        row.type = AssistantType.CODEMIE
+
+        AssistantVersionService.update_assistant_config_fields(row, _version_row(_codeminion_config()))
+
+        assert row.type == AssistantType.CODEMINION
+        assert row.codeminion == _codeminion_config()
+
+    def test_restoring_codemie_version_onto_codeminion_assistant(self):
+        row = Assistant(name="n", description="d", system_prompt="p", llm_model_type="gpt-4")
+        row.type = AssistantType.CODEMINION
+        row.codeminion = _codeminion_config()
+
+        AssistantVersionService.update_assistant_config_fields(row, _version_row(None))
+
+        assert row.type == AssistantType.CODEMIE
+        assert row.codeminion is None
+
+
+class TestRollbackCannotListACodeMinion:
+    """A restore that turns a public or marketplace-reviewed assistant into a CodeMinion is refused untouched."""
+
+    @staticmethod
+    def _stored(**fields) -> Assistant:
+        row = Assistant(id="assistant-123", name="n", description="d", system_prompt="p", llm_model_type="gpt-4")
+        row.type = AssistantType.CODEMIE
+        row.version_count = 3
+        for field, value in fields.items():
+            setattr(row, field, value)
+        return row
+
+    @pytest.mark.parametrize(
+        "listed",
+        [{"is_global": True}, {"marketplace_status": "PENDING_REVIEW"}, {"marketplace_status": "APPROVED"}],
+        ids=["public", "pending-review", "approved"],
+    )
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    @patch.object(AssistantVersionService, 'get_version')
+    def test_refused_and_nothing_saved(self, mock_get_version, mock_config_class, listed, mock_user):
+        row = self._stored(**listed)
+        mock_get_version.return_value = _version_row(_codeminion_config())
+
+        with patch.object(Assistant, "update") as row_update:
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                AssistantVersionService.rollback_to_version(assistant=row, target_version_number=1, user=mock_user)
+
+        assert exc_info.value.code == 400
+        assert exc_info.value.details == {"reason": "codeminion_not_publishable", "assistant_id": "assistant-123"}
+        mock_config_class.assert_not_called()
+        row_update.assert_not_called()
+        assert row.type == AssistantType.CODEMIE
+        assert row.codeminion is None
+        assert row.version_count == 3
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    @patch.object(AssistantVersionService, 'get_version')
+    def test_private_never_published_assistant_may_be_restored_to_a_codeminion(
+        self, mock_get_version, mock_config_class, mock_user
+    ):
+        row = self._stored()
+        mock_get_version.return_value = _version_row(_codeminion_config())
+
+        with patch.object(Assistant, "update"), patch.object(Assistant, "refresh_marketplace_columns_from_db"):
+            AssistantVersionService.rollback_to_version(assistant=row, target_version_number=1, user=mock_user)
+
+        assert row.type == AssistantType.CODEMINION
+
+
+class TestRollbackChecksCodeMinionSettings:
+    """Restoring a CodeMinion version runs the setting check for the restorer in the assistant's project."""
+
+    @staticmethod
+    def _stored() -> Assistant:
+        row = Assistant(id="assistant-123", name="n", description="d", system_prompt="p", llm_model_type="gpt-4")
+        row.type = AssistantType.CODEMINION
+        row.codeminion = _codeminion_config()
+        row.project = "p1"
+        row.version_count = 3
+        return row
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    @patch.object(AssistantVersionService, 'get_version')
+    def test_unusable_setting_is_refused_and_nothing_saved(self, mock_get_version, mock_config_class, mock_user):
+        row = self._stored()
+        restored = CodeMinionConfig(repositories=[{"url": "https://github.com/org/repo.git"}], integrations=["theirs"])
+        mock_get_version.return_value = _version_row(restored)
+        refusal = ExtendedHTTPException(code=422, message="codeminion.integrations[0]: unknown or unusable")
+
+        with (
+            patch("codemie.service.codeminions_chat.assistant_settings.get_session") as session,
+            patch(
+                "codemie.service.codeminions_chat.assistant_settings.check_codeminion_settings", side_effect=refusal
+            ) as check,
+            patch.object(Assistant, "update") as row_update,
+            patch.object(Assistant, "refresh_marketplace_columns_from_db"),
+        ):
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                AssistantVersionService.rollback_to_version(assistant=row, target_version_number=1, user=mock_user)
+
+        assert exc_info.value.code == 422
+        db = session.return_value.__enter__.return_value
+        check.assert_called_once_with(db, restored, mock_user, "p1")
+        mock_config_class.assert_not_called()
+        row_update.assert_not_called()
+        assert row.codeminion == _codeminion_config()
+        assert row.version_count == 3
+
+    @staticmethod
+    def _git_setting(setting_id: str, url: str) -> Settings:
+        return Settings(
+            id=setting_id,
+            user_id="test-user",
+            project_name="p1",
+            setting_type=SettingType.USER,
+            credential_type=CredentialTypes.GIT,
+            # The token is stored encrypted; the gateway prefix check builds the Api without reading it.
+            credential_values=[CredentialValues(key="url", value=url), CredentialValues(key="token", value="stored")],
+        )
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    @patch.object(AssistantVersionService, 'get_version')
+    def test_two_settings_at_one_gateway_address_are_refused_naming_both(
+        self, mock_get_version, mock_config_class, mock_user
+    ):
+        row = self._stored()
+        restored = CodeMinionConfig(
+            repositories=[{"url": "https://github.com/org/repo.git"}], integrations=["gh-acme", "gh-other"]
+        )
+        mock_get_version.return_value = _version_row(restored)
+        rows = [
+            self._git_setting("gh-acme", "https://github.com/acme"),
+            self._git_setting("gh-other", "https://github.com/other"),
+        ]
+        settings = "codemie.service.codeminions.assistant_settings"
+
+        with (
+            patch("codemie.service.codeminions_chat.assistant_settings.get_session") as session,
+            patch(f"{settings}.load_user_by_id", return_value=MagicMock(user=mock_user)),
+            patch(f"{settings}.setting_access_cause", return_value=None),
+            patch.object(Assistant, "update") as row_update,
+            patch.object(Assistant, "refresh_marketplace_columns_from_db"),
+        ):
+            session.return_value.__enter__.return_value.exec.return_value.all.return_value = rows
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                AssistantVersionService.rollback_to_version(assistant=row, target_version_number=1, user=mock_user)
+
+        assert exc_info.value.code == 422
+        assert "'gh-acme'" in exc_info.value.message and "'gh-other'" in exc_info.value.message
+        assert "api.github.com/" in exc_info.value.message
+        mock_config_class.assert_not_called()
+        row_update.assert_not_called()
+
+
+class TestRollbackKeepsPersonalCodeMinionSettingsOffASharedAssistant:
+    """Restoring a version whose CodeMinion config names a personal setting onto a shared assistant is refused.
+
+    The restored version is an AssistantConfiguration, which has no type: the ids are read off its config field.
+    """
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    @patch.object(AssistantVersionService, 'get_version')
+    def test_personal_setting_is_refused_and_nothing_saved(self, mock_get_version, mock_config_class, mock_user):
+        from codemie.service.assistant.assistant_share_service import AssistantShareService
+
+        row = TestRollbackChecksCodeMinionSettings._stored()
+        restored = CodeMinionConfig(repositories=[{"url": "https://github.com/org/repo.git"}], integrations=["mine"])
+        mock_get_version.return_value = _version_row(restored)
+        personal = TestRollbackChecksCodeMinionSettings._git_setting("mine", "https://github.com/acme")
+        settings = "codemie.service.codeminions_chat.assistant_settings"
+
+        with (
+            patch(f"{settings}.get_session"),
+            patch(f"{settings}.check_codeminion_settings"),
+            patch.object(AssistantShareService, "has_named_grants", return_value=True),
+            patch.object(Settings, "get_by_ids", return_value=[personal]) as get_by_ids,
+            patch.object(Assistant, "update") as row_update,
+        ):
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                AssistantVersionService.rollback_to_version(assistant=row, target_version_number=1, user=mock_user)
+
+        assert exc_info.value.code == 400
+        assert "personal integrations" in exc_info.value.message.lower()
+        get_by_ids.assert_called_once_with(["mine"])
+        mock_config_class.assert_not_called()
+        row_update.assert_not_called()
+        assert row.codeminion == _codeminion_config()
+
+
+class TestVersioningCarriesCodeMinionPlugins:
+    """Plugins ride along with the CodeMinion config through version copy and restore."""
+
+    @staticmethod
+    def _with_plugins() -> CodeMinionConfig:
+        config = _codeminion_config()
+        config.plugins = CodeMinionConfig(
+            plugins=[{"marketplace": "https://example.com/org/market", "plugin": "p1"}]
+        ).plugins
+        return config
+
+    def test_restore_copies_plugins_onto_the_assistant(self):
+        row = Assistant(name="n", description="d", system_prompt="p", llm_model_type="gpt-4")
+        row.type = AssistantType.CODEMIE
+
+        AssistantVersionService.update_assistant_config_fields(row, _version_row(self._with_plugins()))
+
+        assert row.codeminion.plugins == self._with_plugins().plugins
+        assert len(row.codeminion.plugins) == 1
+
+    @patch('codemie.service.assistant.assistant_version_service.AssistantConfiguration')
+    def test_new_version_stores_plugins(self, mock_config_class, mock_assistant, mock_user):
+        request = AssistantRequest(name="n", system_prompt="p", llm_model_type="gpt-4", codeminion=self._with_plugins())
+        mock_config_class.get_current_version.return_value = None
+        mock_config_class.return_value = MagicMock()
+        mock_assistant.version_count = 1
+
+        AssistantVersionService.create_new_version(assistant=mock_assistant, request=request, user=mock_user)
+
+        assert mock_config_class.call_args[1]['codeminion'].plugins == self._with_plugins().plugins
+
+    def test_stored_config_without_plugins_loads_with_the_empty_default(self):
+        stored = {"repositories": [{"url": "https://github.com/org/repo.git"}]}
+
+        assert CodeMinionConfig.model_validate(stored).plugins == []

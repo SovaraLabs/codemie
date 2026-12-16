@@ -16,7 +16,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import importlib
 import json
+import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -49,6 +52,10 @@ from codemie.enterprise.litellm.runtime_budget_selection import RuntimeBudgetMod
 from codemie.enterprise.litellm.proxy_router import (
     LITELLM_CALL_ID_HEADER,
     LITELLM_CUSTOMER_ID_HEADER,
+    SPEND_SCOPE,
+    UPSTREAM_REDIRECT_REFUSED,
+    BudgetAvailability,
+    ProxyCaller,
     _apply_proxy_counterfactual_costs,
     _augment_models_list_response,
     _build_premium_budget_error_body,
@@ -58,7 +65,6 @@ from codemie.enterprise.litellm.proxy_router import (
     _extract_model,
     _extract_request_info,
     _finalize_stream_usage_tracking,
-    _get_integration_api_key,
     _handle_error_response,
     _is_models_list_endpoint,
     _prepare_proxy_headers,
@@ -66,8 +72,10 @@ from codemie.enterprise.litellm.proxy_router import (
     _resolve_non_premium_tracking_identity,
     _resolve_tracking_identity,
     _read_request_body,
+    _resolve_budget_attribution_stream,
     _resolve_project_budget_runtime,
     _validate_project_header,
+    is_budget_exceeded,
     register_proxy_endpoints,
 )
 from codemie.rest_api.models.settings import LiteLLMCredentials
@@ -200,10 +208,17 @@ class TestValidateProjectHeader:
 
         _validate_project_header(headers, user)  # should not raise
 
-    def test_background_consumer_exempt(self):
-        headers = Headers({HEADER_CODEMIE_INTEGRATION: "integration-123"})
+    def test_integration_header_does_not_exempt_project_check(self):
+        from codemie.core.project_validator import ProjectRequiredException
 
-        _validate_project_header(headers, user=None)  # should not raise
+        headers = Headers({HEADER_CODEMIE_INTEGRATION: "integration-1"})
+        user = MagicMock()
+        user.username = "not-a-real-project"
+        user.default_project = None
+
+        with patch("codemie.core.models.Application.find_by_id", return_value=None):
+            with pytest.raises(ProjectRequiredException):
+                _validate_project_header(headers, user)
 
     def test_username_fallback_accepted_when_it_resolves_to_a_real_project(self):
         headers = Headers({})
@@ -338,6 +353,43 @@ class TestBudgetBodyStreamWhitespaceUsername:
         assert request_info["litellm_customer_id"] == "real-user@example.com"
         assert b"".join([chunk async for chunk in stream]) == b"{}"
 
+    @pytest.mark.asyncio
+    async def test_global_budget_stream_runs_check_user_budget_in_thread(self):
+        user = MagicMock()
+        user.id = "user-123"
+        user.username = "someone"
+        request_info = {}
+
+        with (
+            patch(
+                "codemie.enterprise.litellm.proxy_router.budget_service.track_proxy_budget_assignment_for_request",
+                new_callable=AsyncMock,
+            ),
+            patch("codemie.enterprise.litellm.proxy_router.check_user_budget") as mock_check_user_budget,
+            patch(
+                "codemie.enterprise.litellm.proxy_router.asyncio.to_thread",
+                wraps=asyncio.to_thread,
+            ) as mock_to_thread,
+        ):
+            await _create_global_budget_body_stream(
+                body_bytes=b"{}",
+                user=user,
+                request_info=request_info,
+                category=BudgetCategory.PLATFORM,
+                username="real-user@example.com",
+                tracking_budget_id="budget-1",
+                llm_model="gpt-4",
+                project_name=None,
+            )
+
+        mock_to_thread.assert_awaited_once()
+        assert mock_to_thread.await_args.args[0] is mock_check_user_budget
+        mock_check_user_budget.assert_called_once_with(
+            username="real-user@example.com",
+            budget_id="budget-1",
+            user_id="user-123",
+        )
+
 
 class TestExtractRequestInfo:
     """Test _extract_request_info function."""
@@ -440,6 +492,8 @@ class TestExtractRequestInfo:
         headers = Headers({HEADER_CODEMIE_CLI_PROJECT: "my-project"})
         user = MagicMock()
         user.username = "user@example.com"
+        user.project_names = ["my-project"]  # a header is honoured for members only (EPMCDME-16625)
+        user.admin_project_names = []
         user.default_project = None
 
         result = _extract_request_info(headers, user)
@@ -473,6 +527,8 @@ class TestExtractRequestInfo:
         headers = Headers({HEADER_CODEMIE_CLI_PROJECT: "explicit-project"})
         user = MagicMock()
         user.username = "user@example.com"
+        user.project_names = ["explicit-project"]  # a header is honoured for members only (EPMCDME-16625)
+        user.admin_project_names = []
         user.default_project = "my-default-project"
 
         result = _extract_request_info(headers, user)
@@ -862,15 +918,16 @@ class TestProbeProjectBudgetScopes:
         }
 
         with (
-            patch("codemie.enterprise.litellm.proxy_router.get_async_session", return_value=ctx),
+            patch("codemie.clients.postgres.get_async_session", return_value=ctx),
             patch(
-                "codemie.enterprise.litellm.proxy_router.project_budget_assignment_repository.get_project_budget_categories_batch",
+                "codemie.service.budget.budget_resolution_service.project_budget_assignment_repository.get_project_budget_categories_batch",
                 new=AsyncMock(return_value=rows),
             ),
         ):
             scopes = await _probe_project_budget_scopes("proj-a", "user-1")
 
         assert scopes == {BudgetCategory.PLATFORM, BudgetCategory.CLI}
+        assert all(type(scope) is BudgetCategory for scope in scopes)
 
     @pytest.mark.parametrize("client_type", ["codemie-cli", "codemie_cli"])
     def test_cli_client_type_uses_cli_budget(self, client_type):
@@ -964,17 +1021,15 @@ class TestPrepareProxyHeaders:
             }
         )
 
-        with patch("codemie.enterprise.litellm.proxy_router._get_integration_api_key") as mock_get_key:
-            with patch("codemie.enterprise.litellm.proxy_router.config") as mock_config:
-                mock_config.LITE_LLM_APP_KEY = "platform-key"
-                mock_config.LITE_LLM_PROXY_APP_KEY = ""
-                with patch("codemie.enterprise.litellm.proxy_router.litellm_context") as mock_context:
-                    mock_context.get.side_effect = LookupError()
+        with patch("codemie.enterprise.litellm.proxy_router.config") as mock_config:
+            mock_config.LITE_LLM_APP_KEY = "platform-key"
+            mock_config.LITE_LLM_PROXY_APP_KEY = ""
+            with patch("codemie.enterprise.litellm.proxy_router.litellm_context") as mock_context:
+                mock_context.get.side_effect = LookupError()
 
-                    result = _prepare_proxy_headers(mock_request, request_info={}, user_credentials=None)
+                result = _prepare_proxy_headers(mock_request, request_info={}, user_credentials=None)
 
         assert result["Authorization"] == "Bearer platform-key"
-        mock_get_key.assert_not_called()
 
     def test_prepare_headers_uses_resolved_user_credentials(self):
         """Resolved user credentials should be used for proxy auth."""
@@ -1105,6 +1160,20 @@ class TestPrepareProxyHeaders:
         assert LITELLM_CALL_ID_HEADER not in forwarded
         assert "content-type" in forwarded
 
+    def test_an_inbound_litellm_end_user_id_is_stripped(self):
+        mock_request = MagicMock()
+        mock_request.headers = Headers({"content-type": "application/json", "X-LiteLLM-End-User-Id": "someone-else"})
+        with patch("codemie.enterprise.litellm.proxy_router.config") as mock_config:
+            mock_config.LITE_LLM_APP_KEY = "test-app-key"
+            mock_config.LITE_LLM_PROXY_APP_KEY = ""
+            with patch("codemie.enterprise.litellm.proxy_router.litellm_context") as mock_ctx:
+                mock_ctx.get.side_effect = LookupError()
+                result = _prepare_proxy_headers(mock_request)
+
+        forwarded = {k.lower() for k in result}
+        assert "x-litellm-end-user-id" not in forwarded
+        assert "content-type" in forwarded
+
     def test_all_codemie_internal_headers_are_stripped(self):
         """All nine HEADER_CODEMIE_* headers must be stripped before forwarding."""
         mock_request = MagicMock()
@@ -1163,80 +1232,6 @@ class TestPrepareProxyHeaders:
 
         assert "content-type" in result
         assert "x-custom-client-header" in result
-
-
-class TestGetIntegrationApiKey:
-    """Test _get_integration_api_key function."""
-
-    def test_get_api_key_success(self):
-        """Test successfully retrieving API key."""
-        mock_credentials = MagicMock()
-        mock_credentials.api_key = "decrypted-api-key"
-
-        # Clear cache first
-        _get_integration_api_key.cache_clear()
-
-        # Patch where SettingsService is used (inside the function)
-        with patch("codemie.service.settings.settings.SettingsService") as mock_service:
-            mock_service.get_credentials.return_value = mock_credentials
-            mock_service.LITELLM_FIELDS = ["api_key"]
-
-            result = _get_integration_api_key("integration-123")
-
-        assert result == "decrypted-api-key"
-        mock_service.get_credentials.assert_called_once()
-
-    def test_get_api_key_not_found(self):
-        """Test when integration not found."""
-        # Clear cache first
-        _get_integration_api_key.cache_clear()
-
-        with patch("codemie.service.settings.settings.SettingsService") as mock_service:
-            mock_service.get_credentials.return_value = None
-            mock_service.LITELLM_FIELDS = ["api_key"]
-
-            with pytest.raises(HTTPException) as exc_info:
-                _get_integration_api_key("nonexistent")
-
-        assert exc_info.value.status_code == 404
-        assert "not found" in exc_info.value.detail
-
-    def test_get_api_key_error(self):
-        """Test when error occurs during retrieval."""
-        # Clear cache first
-        _get_integration_api_key.cache_clear()
-
-        with patch("codemie.service.settings.settings.SettingsService") as mock_service:
-            mock_service.get_credentials.side_effect = Exception("Database error")
-            mock_service.LITELLM_FIELDS = ["api_key"]
-
-            with pytest.raises(HTTPException) as exc_info:
-                _get_integration_api_key("integration-123")
-
-        assert exc_info.value.status_code == 500
-        assert "Failed to retrieve API key" in exc_info.value.detail
-
-    def test_get_api_key_cached(self):
-        """Test that API key is cached."""
-        mock_credentials = MagicMock()
-        mock_credentials.api_key = "cached-api-key"
-
-        # Clear cache first
-        _get_integration_api_key.cache_clear()
-
-        with patch("codemie.service.settings.settings.SettingsService") as mock_service:
-            mock_service.get_credentials.return_value = mock_credentials
-            mock_service.LITELLM_FIELDS = ["api_key"]
-
-            # First call
-            result1 = _get_integration_api_key("integration-123")
-            # Second call (should use cache)
-            result2 = _get_integration_api_key("integration-123")
-
-        assert result1 == "cached-api-key"
-        assert result2 == "cached-api-key"
-        # Should only call get_credentials once (second call uses cache)
-        assert mock_service.get_credentials.call_count == 1
 
 
 async def _collect_stream(stream) -> bytes:
@@ -1443,6 +1438,10 @@ class TestResolveBudgetAttributionStream:
         user = MagicMock()
         user.id = "user-1"
         user.username = "user@example.com"
+        # No header: the request runs on the user's default project, which the attribution resolver re-derives.
+        user.project_names = ["project-a"]
+        user.admin_project_names = []
+        user.default_project = "project-a"
         request_info = {
             "llm_model": "gpt-4.1-mini",
             "session_id": "session-123",
@@ -1547,6 +1546,58 @@ class TestResolveBudgetAttributionStream:
         assert "litellm_customer_id" not in request_info
         assert request_info.get("budget_provider_api_key") == "sk-project-key"
         assert request_info.get("budget_provider_base_url") == "https://proxy.example.com"
+
+    @pytest.mark.asyncio
+    async def test_bypass_stream_strips_end_user_fields(self):
+        from codemie.enterprise.litellm.proxy_router import _resolve_budget_attribution_stream
+
+        user = MagicMock()
+        user.id = "user-1"
+        user.username = "user@example.com"
+        user_credentials = ResolvedLiteLLMUserCredentials(
+            credentials=LiteLLMCredentials(api_key="sk-user", url=""),
+            setting_id="setting-1",
+            alias="personal-key",
+        )
+        body = {"model": "gpt-4", "metadata": {"user_id": "client-chosen", "trace": "t"}}
+
+        stream = await _resolve_budget_attribution_stream(
+            body_bytes=json.dumps(body).encode(),
+            user=user,
+            request_info={"llm_model": "gpt-4", "project": "my-project"},
+            user_credentials=user_credentials,
+        )
+
+        forwarded = json.loads(await _collect_stream(stream))
+        assert forwarded == {"model": "gpt-4", "metadata": {"trace": "t"}}
+
+    @pytest.mark.asyncio
+    async def test_normal_routing_body_is_byte_identical(self):
+        from codemie.enterprise.litellm.proxy_router import _resolve_budget_attribution_stream
+
+        user = MagicMock()
+        user.username = "user@example.com"
+        request_info = {"llm_model": "claude-opus-4", "session_id": "session-123", "request_id": "request-456"}
+        body_bytes = (
+            b'{"model": "claude-opus-4", "user": "u", "safety_identifier": "s", '
+            b'"metadata": {"user_id": "u"}, "litellm_metadata": {"user": "u"}}'
+        )
+
+        with (
+            patch(
+                "codemie.enterprise.litellm.proxy_router.get_premium_username",
+                return_value="user@example.com_codemie_premium_models",
+            ),
+            patch("codemie.enterprise.litellm.proxy_router.get_category_budget_id", return_value="premium_models"),
+            patch("codemie.enterprise.litellm.proxy_router.check_user_budget"),
+        ):
+            stream = await _resolve_budget_attribution_stream(
+                body_bytes=body_bytes,
+                user=user,
+                request_info=request_info,
+            )
+
+        assert await _collect_stream(stream) == body_bytes
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -1968,6 +2019,75 @@ class TestStreamingResponseWithUsageTracking:
         ]
         assert len(routing_calls) == 0
 
+    def test_routing_metric_carries_run_id_from_spend_logs_header(self):
+        from codemie.core.routing_info import RoutingInfo
+        from codemie.enterprise.litellm.proxy_router import _queue_routing_metric
+        from codemie.service.monitoring.routing_monitoring_service import RoutingMonitoringService
+        from codemie.service.spend.spend_logs_metadata import KEY_RUN_ID, SPEND_LOGS_METADATA_HEADER
+
+        mock_request = MagicMock()
+        mock_request.headers = Headers({"content-type": "application/json"})
+        request_info = {"session_id": "s1", "request_id": "r1"}
+        mock_background_tasks = MagicMock()
+
+        with patch("codemie.enterprise.litellm.proxy_router.litellm_context") as mock_context:
+            mock_context.get.side_effect = LookupError()
+            headers = _prepare_proxy_headers(mock_request, request_info=request_info, user=MagicMock(id="u1"))
+
+        header_run_id = json.loads(headers[SPEND_LOGS_METADATA_HEADER])[KEY_RUN_ID]
+
+        _queue_routing_metric(
+            proxy_routing=RoutingInfo(routed_model="haiku", tier="efficient"),
+            user=MagicMock(),
+            session_id="s1",
+            request_info=request_info,
+            request_id="r1",
+            endpoint="/v1/chat/completions",
+            background_tasks=mock_background_tasks,
+        )
+
+        mock_background_tasks.add_task.assert_called_once()
+        call = mock_background_tasks.add_task.call_args
+        assert call.args[0] == RoutingMonitoringService.send_routing_metric
+        assert call.kwargs["llm_run_id"] == header_run_id
+
+    @pytest.mark.parametrize(
+        "request_info, expected",
+        [
+            pytest.param(
+                {
+                    "project": "alice@example.com",
+                    "spend_attribution_project": "team-a",
+                    "budget_fallback_from": "team-a",
+                    "budget_fallback_kind": "personal",
+                },
+                "team-a",
+                id="personal_pays_for_a_named_project",
+            ),
+            pytest.param({}, "", id="no_project"),
+        ],
+    )
+    def test_routing_metric_names_the_reported_project(self, request_info, expected):
+        from codemie.core.routing_info import RoutingInfo
+        from codemie.enterprise.litellm.proxy_router import _queue_routing_metric
+
+        mock_background_tasks = MagicMock()
+
+        _queue_routing_metric(
+            proxy_routing=RoutingInfo(routed_model="haiku", tier="efficient"),
+            user=MagicMock(),
+            session_id="s1",
+            request_info=request_info,
+            request_id="r1",
+            endpoint="/v1/chat/completions",
+            background_tasks=mock_background_tasks,
+        )
+
+        call = mock_background_tasks.add_task.call_args
+        assert call.kwargs["project"] == expected
+        assert call.kwargs["budget_fallback_from"] == request_info.get("budget_fallback_from")
+        assert call.kwargs["budget_fallback_kind"] == request_info.get("budget_fallback_kind")
+
     @pytest.mark.asyncio
     async def test_finalize_stream_usage_tracking_uses_router_session_routing_info(self):
         """_finalize_stream_usage_tracking builds the analytics routing record entirely from
@@ -2219,6 +2339,99 @@ class TestProxyToLLMProxy:
         assert mock_background_tasks.add_task.called
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("method", "endpoint", "charges_budget"),
+        [
+            pytest.param("GET", "/v1/models", False, id="models_list"),
+            pytest.param("GET", "/models", False, id="models_list_without_version"),
+            pytest.param("GET", "/v1/health", False, id="health"),
+            pytest.param("GET", "/health", False, id="health_without_version"),
+            pytest.param("POST", "/v1/messages/count_tokens", False, id="anthropic_token_count"),
+            pytest.param("POST", "/messages/count_tokens", False, id="anthropic_token_count_without_version"),
+            pytest.param("POST", "/v1/models/gemini-2.5-flash:countTokens", False, id="gemini_token_count"),
+            pytest.param("POST", "/v1/chat/completions", True, id="chat"),
+            pytest.param("POST", "/v1/models/gemini-2.5-flash:generateContent", True, id="gemini_generate"),
+        ],
+    )
+    async def test_only_budget_charging_endpoints_reach_the_personal_charge_guard(
+        self, method, endpoint, charges_budget
+    ):
+        class StopAfterBudgetStream(Exception):
+            pass
+
+        mock_request = MagicMock()
+        mock_request.method = method
+        mock_request.headers = Headers({HEADER_CODEMIE_CLIENT: "cli"})
+        mock_request.body = AsyncMock(return_value=b'{"messages": [], "model": "gpt-4"}')
+        mock_user = MagicMock()
+        mock_user.id = "user-123"
+        mock_user.username = "testuser"
+
+        with (
+            patch("codemie.enterprise.litellm.proxy_router.is_litellm_enabled", return_value=True),
+            patch("codemie.enterprise.litellm.proxy_router.resolve_litellm_user_credentials", return_value=None),
+            patch(
+                "codemie.enterprise.litellm.proxy_router._resolve_budget_attribution_stream",
+                new=AsyncMock(side_effect=StopAfterBudgetStream),
+            ) as budget_stream,
+            pytest.raises(StopAfterBudgetStream),
+        ):
+            await _proxy_to_llm_proxy(
+                request=mock_request, user=mock_user, endpoint=endpoint, background_tasks=MagicMock()
+            )
+
+        assert budget_stream.call_args.kwargs["charges_budget"] is charges_budget
+
+    @pytest.mark.asyncio
+    async def test_proxy_refused_redirect_closes_upstream_before_502(self):
+        """A refused upstream redirect closes the upstream response, then answers 502."""
+        mock_request = MagicMock()
+        mock_request.method = "POST"
+        mock_request.headers = Headers({HEADER_CODEMIE_CLIENT: "cli", HEADER_CODEMIE_CLI_MODEL: "gpt-4"})
+        mock_request.body = AsyncMock(return_value=b'{"messages": [], "model": "gpt-4"}')
+        mock_user = MagicMock()
+        mock_user.id = "user-123"
+        mock_user.username = "testuser"
+
+        downstream = MagicMock()
+        downstream.status_code = 302
+        downstream.headers = httpx.Headers({"location": "https://elsewhere.example/v1"})
+        downstream.aclose = AsyncMock()
+        caller = ProxyCaller(user=mock_user, request_info={}, refuse_redirects=True)
+
+        async def mock_stream():
+            yield b"{}"
+
+        with (
+            patch("codemie.enterprise.litellm.proxy_router.is_litellm_enabled", return_value=True),
+            patch(
+                "codemie.enterprise.litellm.proxy_router._resolve_budget_attribution_stream",
+                new_callable=AsyncMock,
+                return_value=mock_stream(),
+            ),
+            patch("codemie.enterprise.litellm.proxy_router._prepare_proxy_headers", return_value={"a": "b"}),
+            patch("codemie.enterprise.litellm.proxy_router.get_llm_proxy_client") as mock_get_client,
+            patch("codemie.enterprise.litellm.proxy_router.config") as mock_config,
+            patch("codemie.core.models.Application.find_by_id", return_value=MagicMock()),
+        ):
+            mock_client = MagicMock()
+            mock_client.build_request.return_value = MagicMock()
+            mock_client.send = AsyncMock(return_value=downstream)
+            mock_get_client.return_value = mock_client
+            mock_config.LLM_PROXY_TIMEOUT = 300
+            mock_config.LLM_PROXY_TRACK_USAGE = False
+            result = await _proxy_to_llm_proxy(
+                request=mock_request,
+                caller=caller,
+                endpoint="/v1/chat/completions",
+                background_tasks=MagicMock(),
+            )
+
+        downstream.aclose.assert_awaited_once()
+        assert result.status_code == 502
+        assert UPSTREAM_REDIRECT_REFUSED in result.body.decode()
+
+    @pytest.mark.asyncio
     async def test_proxy_resolves_user_credentials_without_header(self):
         """Proxy should resolve user credentials from backend settings without an integration header."""
 
@@ -2285,7 +2498,6 @@ class TestProxyToLLMProxy:
             username="user@example.com",
             project_name="user@example.com",
             llm_model="gpt-4",
-            integration_id=None,
         )
         mock_body.assert_called_once()
         assert mock_body.call_args.kwargs["user_credentials"] is user_credentials
@@ -2445,6 +2657,410 @@ class TestProxyToLLMProxy:
         assert mock_background_tasks.add_task.called
 
 
+def _integration_row(**overrides) -> MagicMock:
+    from codemie_tools.base.models import CredentialTypes
+
+    fields = {
+        "id": "integration-1",
+        "alias": "personal-integration",
+        "credential_type": CredentialTypes.LITE_LLM,
+        "setting_type": "user",
+        "user_id": "user-1",
+        "project_name": "project-a",
+        "is_global": False,
+    }
+    fields.update(overrides)
+    row = MagicMock()
+    for name, value in fields.items():
+        setattr(row, name, value)
+    row.credential_values = []
+    row.credential.side_effect = {"api_key": "sk-integration", "url": ""}.get
+    return row
+
+
+async def _proxy_with_integration_header(user, integration_id, *, row=None, lookup_error=None, project_header=None):
+    from codemie.core.exceptions import ExtendedHTTPException
+
+    headers = {HEADER_CODEMIE_CLIENT: "cli", HEADER_CODEMIE_CLI_MODEL: "gpt-4"}
+    if integration_id is not None:
+        headers[HEADER_CODEMIE_INTEGRATION] = integration_id
+    if project_header is not None:
+        headers[HEADER_CODEMIE_CLI_PROJECT] = project_header
+    mock_request = MagicMock()
+    mock_request.method = "POST"
+    mock_request.headers = Headers(headers)
+    mock_request.body = AsyncMock(return_value=b'{"messages": [], "model": "gpt-4"}')
+    downstream = MagicMock()
+    downstream.status_code = 200
+    downstream.headers = httpx.Headers({"content-type": "application/json"})
+
+    async def mock_iter():
+        yield b'{"choices": []}'
+
+    downstream.aiter_raw = mock_iter
+    by_id_effect = lookup_error if lookup_error is not None else (None if row is not None else KeyError("missing"))
+
+    with (
+        patch("codemie.enterprise.litellm.proxy_router.is_litellm_enabled", return_value=True),
+        patch(
+            "codemie.rest_api.models.settings.Settings.get_by_id", return_value=row, side_effect=by_id_effect
+        ) as by_id,
+        patch(
+            "codemie.enterprise.litellm.proxy_router.resolve_litellm_user_credentials", return_value=None
+        ) as mock_resolve,
+        patch(
+            "codemie.enterprise.litellm.proxy_router._resolve_budget_attribution_stream",
+            new_callable=AsyncMock,
+        ) as mock_body,
+        patch("codemie.enterprise.litellm.proxy_router._prepare_proxy_headers") as mock_headers,
+        patch("codemie.enterprise.litellm.proxy_router.get_llm_proxy_client") as mock_client_factory,
+        patch("codemie.enterprise.litellm.proxy_router.config") as mock_config,
+        patch("codemie.enterprise.litellm.proxy_router.logger") as mock_logger,
+        patch("codemie.enterprise.litellm.proxy_router._authorize_project_header", new_callable=AsyncMock),
+    ):
+
+        async def body_stream():
+            yield b"{}"
+
+        mock_body.return_value = body_stream()
+        mock_headers.return_value = {"Authorization": "Bearer test"}
+        mock_client = MagicMock()
+        mock_client.build_request.return_value = MagicMock()
+        mock_client.send = AsyncMock(return_value=downstream)
+        mock_client_factory.return_value = mock_client
+        mock_config.LLM_PROXY_TIMEOUT = 300
+        mock_config.LLM_PROXY_TRACK_USAGE = False
+        outcome = SimpleNamespace(
+            error=None, resolve=mock_resolve, body=mock_body, client=mock_client, by_id=by_id, logger=mock_logger
+        )
+        try:
+            await _proxy_to_llm_proxy(
+                request=mock_request,
+                user=user,
+                endpoint="/v1/chat/completions",
+                background_tasks=MagicMock(),
+            )
+        except ExtendedHTTPException as exc:
+            outcome.error = exc
+    return outcome
+
+
+class TestIntegrationHeader:
+    @pytest.fixture(autouse=True)
+    def _isolated(self, monkeypatch):
+        from codemie.configs import config
+        from codemie.enterprise.litellm.credentials import clear_litellm_user_credentials_cache
+
+        monkeypatch.setattr(config, "ENV", "development")
+        clear_litellm_user_credentials_cache()
+        yield
+        clear_litellm_user_credentials_cache()
+
+    @staticmethod
+    def _member():
+        from codemie.rest_api.security.user import User
+
+        return User(id="user-1", username="user@example.com", default_project="project-a", project_names=["project-a"])
+
+    @staticmethod
+    def _assert_rejected(outcome, code, message):
+        assert outcome.error is not None
+        assert outcome.error.code == code
+        assert outcome.error.message == message
+        outcome.resolve.assert_not_called()
+        outcome.body.assert_not_called()
+        outcome.client.send.assert_not_called()
+
+    def _assert_denied(self, outcome):
+        self._assert_rejected(outcome, 403, "Access to the integration is denied")
+        assert outcome.error.details == "The integration in the request does not exist or you cannot use it."
+        assert outcome.error.help == (
+            "Use your own LiteLLM integration for this project, or remove codeMieIntegration from your CLI profile."
+        )
+
+    @pytest.mark.parametrize(
+        ("row", "reason"),
+        [
+            (_integration_row(user_id="user-2"), "not_owned"),
+            (_integration_row(user_id="user-2", project_name="project-b", is_global=True), "not_owned"),
+            (_integration_row(setting_type="project"), "not_user_scope"),
+            (_integration_row(setting_type="project", is_global=True), "not_user_scope"),
+            (
+                _integration_row(setting_type="project", alias="codemie:project:project-a:category:platform"),
+                "not_user_scope",
+            ),
+            (None, "not_found"),
+        ],
+        ids=[
+            "other_users_integration",
+            "other_users_global_integration",
+            "project_integration",
+            "global_project_integration",
+            "budget_key",
+            "missing",
+        ],
+    )
+    @pytest.mark.parametrize("project_header", ["project-a", None])
+    @pytest.mark.asyncio
+    async def test_foreign_integration_is_rejected_with_one_answer(self, row, reason, project_header):
+        outcome = await _proxy_with_integration_header(
+            self._member(), "integration-1", row=row, project_header=project_header
+        )
+
+        self._assert_denied(outcome)
+        message = outcome.logger.warning.call_args.args[0]
+        assert "proxy_integration_access_denied" in message
+        assert "user_id='user-1'" in message
+        assert f"reason={reason}" in message
+        assert "integration_id='integration-1'" in message
+
+    @pytest.mark.asyncio
+    async def test_integration_id_over_length_cap_is_rejected_without_lookup(self):
+        outcome = await _proxy_with_integration_header(self._member(), "a" * 500, row=_integration_row(id="a" * 500))
+
+        self._assert_denied(outcome)
+        outcome.by_id.assert_not_called()
+        message = outcome.logger.warning.call_args.args[0]
+        assert "reason=not_found" in message
+        assert repr("a" * 200) in message
+        assert "a" * 201 not in message
+
+    @pytest.mark.asyncio
+    async def test_own_integration_of_another_project_names_both_projects(self):
+        outcome = await _proxy_with_integration_header(
+            self._member(), "integration-1", row=_integration_row(project_name="project-b"), project_header="project-a"
+        )
+
+        self._assert_rejected(outcome, 403, "The integration belongs to another project")
+        assert outcome.error.details == (
+            "Your integration belongs to project 'project-b', but the request runs under project 'project-a'."
+        )
+        assert "you must be a member of it" in outcome.error.help
+        assert "reason=project_mismatch" in outcome.logger.warning.call_args.args[0]
+
+    @pytest.mark.parametrize(
+        ("row", "project_header"),
+        [
+            (_integration_row(), "project-a"),
+            (_integration_row(project_name="project-b", is_global=True), "project-a"),
+            (_integration_row(project_name="Project-A"), "project-a"),
+            (_integration_row(project_name="project-b"), None),
+        ],
+        ids=["own_in_project", "own_global", "project_casing", "no_project_named"],
+    )
+    @pytest.mark.asyncio
+    async def test_own_integration_is_used(self, row, project_header):
+        outcome = await _proxy_with_integration_header(
+            self._member(), "integration-1", row=row, project_header=project_header
+        )
+
+        assert outcome.error is None
+        outcome.resolve.assert_not_called()
+        assert outcome.body.call_args.kwargs["user_credentials"].credentials.api_key == "sk-integration"
+        outcome.client.send.assert_called_once()
+
+    @pytest.mark.parametrize("failure", ["empty", "undecryptable"])
+    @pytest.mark.asyncio
+    async def test_own_integration_with_an_unusable_key_is_rejected(self, failure):
+        row = _integration_row()
+        decrypt_error = None
+        if failure == "empty":
+            row.credential.side_effect = {"api_key": "", "url": ""}.get
+        else:
+            decrypt_error = ValueError("sk-secret")
+
+        with patch(
+            "codemie.service.settings.settings.SettingsService._decrypt_fields",
+            side_effect=decrypt_error,
+            return_value=[],
+        ):
+            outcome = await _proxy_with_integration_header(self._member(), "integration-1", row=row)
+
+        self._assert_rejected(outcome, 400, "The key of your LiteLLM integration is missing or unreadable")
+        assert "sk-secret" not in outcome.logger.warning.call_args.args[0]
+
+    @pytest.mark.parametrize(
+        ("owner_id", "setting_type"),
+        [("user-2", "user"), ("admin-1", "project")],
+        ids=["other_users_integration", "project_integration"],
+    )
+    @pytest.mark.asyncio
+    async def test_admin_gets_no_exemption(self, owner_id, setting_type):
+        from codemie.rest_api.security.user import User
+
+        admin = User(id="admin-1", username="admin@example.com", is_admin=True, default_project="project-a")
+        assert admin.is_admin
+
+        outcome = await _proxy_with_integration_header(
+            admin, "integration-1", row=_integration_row(user_id=owner_id, setting_type=setting_type)
+        )
+
+        self._assert_denied(outcome)
+
+    @pytest.mark.asyncio
+    async def test_admin_naming_a_project_they_are_not_in_learns_which_project_was_used(self):
+        from codemie.rest_api.security.user import User
+
+        admin = User(id="admin-1", username="admin@example.com", is_admin=True, default_project="project-a")
+
+        outcome = await _proxy_with_integration_header(
+            admin,
+            "integration-1",
+            row=_integration_row(user_id="admin-1", project_name="project-x"),
+            project_header="project-x",
+        )
+
+        self._assert_rejected(outcome, 403, "The integration belongs to another project")
+        assert "'project-x'" in outcome.error.details
+        assert "'project-a'" in outcome.error.details
+
+    @pytest.mark.asyncio
+    async def test_unavailable_database_is_a_retryable_error(self):
+        from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+        outcome = await _proxy_with_integration_header(
+            self._member(), "integration-1", lookup_error=PoolTimeoutError("pool exhausted")
+        )
+
+        self._assert_rejected(outcome, 503, "Integration check is temporarily unavailable")
+        assert "exception_type=TimeoutError" in outcome.logger.warning.call_args.args[0]
+        assert "pool exhausted" not in "".join(traceback.format_exception(outcome.error))
+
+    @pytest.mark.asyncio
+    async def test_blank_project_header_is_refused_before_the_integration_is_looked_up(self):
+        outcome = await _proxy_with_integration_header(
+            self._member(), "integration-1", row=_integration_row(), project_header="   "
+        )
+
+        assert outcome.error.code == 400
+        outcome.by_id.assert_not_called()
+        outcome.client.send.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unexpected_lookup_error_propagates(self):
+        with pytest.raises(RuntimeError, match="bug"):
+            await _proxy_with_integration_header(self._member(), "integration-1", lookup_error=RuntimeError("bug"))
+
+    @pytest.mark.asyncio
+    async def test_no_header_uses_the_default_lookup(self):
+        outcome = await _proxy_with_integration_header(self._member(), None)
+
+        assert outcome.error is None
+        outcome.by_id.assert_not_called()
+        outcome.resolve.assert_called_once()
+        outcome.client.send.assert_called_once()
+
+
+_PERSONAL_CREDENTIALS = ResolvedLiteLLMUserCredentials(
+    credentials=LiteLLMCredentials(api_key="sk-user", url=""), setting_id="setting-1", alias="personal-key"
+)
+_PROJECT_CREDENTIALS = ResolvedLiteLLMUserCredentials(
+    credentials=LiteLLMCredentials(api_key="sk-premium", url=""),
+    setting_id="setting-2",
+    alias="premium-key",
+    is_personal=False,
+)
+
+
+async def _proxy_with_content_type(content_types: list[str], user_credentials):
+    from codemie.core.exceptions import ExtendedHTTPException
+
+    mock_request = MagicMock()
+    mock_request.method = "POST"
+    named_headers = [(HEADER_CODEMIE_CLIENT, "cli"), (HEADER_CODEMIE_CLI_MODEL, "gpt-4")]
+    content_type_headers = [("content-type", value) for value in content_types]
+    mock_request.headers = Headers(
+        raw=[(name.lower().encode(), value.encode()) for name, value in named_headers + content_type_headers]
+    )
+    mock_request.body = AsyncMock(return_value=b"model=gpt-4&user=someone-else")
+    mock_user = MagicMock()
+    mock_user.id = "user-123"
+    mock_user.username = "user@example.com"
+    mock_user.default_project = None
+    downstream = MagicMock()
+    downstream.status_code = 200
+    downstream.headers = httpx.Headers({"content-type": "application/json"})
+
+    async def mock_iter():
+        yield b'{"choices": []}'
+
+    downstream.aiter_raw = mock_iter
+
+    with (
+        patch("codemie.enterprise.litellm.proxy_router.is_litellm_enabled", return_value=True),
+        patch(
+            "codemie.enterprise.litellm.proxy_router.resolve_litellm_user_credentials",
+            return_value=user_credentials,
+        ),
+        patch(
+            "codemie.enterprise.litellm.proxy_router._resolve_budget_attribution_stream",
+            new_callable=AsyncMock,
+        ) as mock_body,
+        patch("codemie.enterprise.litellm.proxy_router._prepare_proxy_headers") as mock_headers,
+        patch("codemie.enterprise.litellm.proxy_router.get_llm_proxy_client") as mock_client_factory,
+        patch("codemie.enterprise.litellm.proxy_router.config") as mock_config,
+        patch("codemie.core.models.Application.find_by_id", return_value=MagicMock()),
+    ):
+
+        async def body_stream():
+            yield b"{}"
+
+        mock_body.return_value = body_stream()
+        mock_headers.return_value = {"Authorization": "Bearer sk-user"}
+        mock_client = MagicMock()
+        mock_client.build_request.return_value = MagicMock()
+        mock_client.send = AsyncMock(return_value=downstream)
+        mock_client_factory.return_value = mock_client
+        mock_config.LLM_PROXY_TIMEOUT = 300
+        mock_config.LLM_PROXY_TRACK_USAGE = False
+        try:
+            await _proxy_to_llm_proxy(
+                request=mock_request,
+                user=mock_user,
+                endpoint="/v1/chat/completions",
+                background_tasks=MagicMock(),
+            )
+        except ExtendedHTTPException as error:
+            return mock_client, error
+    return mock_client, None
+
+
+class TestOwnKeyFormBodyRejection:
+    @pytest.mark.parametrize(
+        "content_types",
+        [
+            ["application/x-www-form-urlencoded"],
+            ["Multipart/Form-Data; boundary=----abc"],
+            ["application/json", "application/x-www-form-urlencoded"],
+            ["application/x-www-form-urlencoded", "application/json"],
+        ],
+        ids=["urlencoded", "multipart", "form_after_json", "form_before_json"],
+    )
+    @pytest.mark.asyncio
+    async def test_own_key_form_body_is_rejected(self, content_types):
+        mock_client, error = await _proxy_with_content_type(content_types, _PERSONAL_CREDENTIALS)
+
+        assert error is not None
+        assert error.code == 400
+        mock_client.send.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("content_type", "user_credentials"),
+        [
+            ("application/x-www-form-urlencoded", None),
+            ("multipart/form-data; boundary=x", _PROJECT_CREDENTIALS),
+            ("application/json", _PERSONAL_CREDENTIALS),
+        ],
+        ids=["normal_routing_form", "non_personal_key_form", "own_key_json"],
+    )
+    @pytest.mark.asyncio
+    async def test_other_requests_are_forwarded(self, content_type, user_credentials):
+        mock_client, error = await _proxy_with_content_type([content_type], user_credentials)
+
+        assert error is None
+        mock_client.send.assert_called_once()
+
+
 class TestCreateProxyEndpoint:
     """Test _create_proxy_endpoint factory function."""
 
@@ -2462,7 +3078,7 @@ class TestCreateProxyEndpoint:
         # Mock dependencies
         mock_request = MagicMock()
         mock_background_tasks = MagicMock()
-        mock_user = MagicMock()
+        mock_caller = MagicMock()
 
         with patch("codemie.enterprise.litellm.proxy_router._proxy_to_llm_proxy") as mock_proxy:
             mock_proxy.return_value = MagicMock()
@@ -2470,7 +3086,7 @@ class TestCreateProxyEndpoint:
             await handler(
                 request=mock_request,
                 background_tasks=mock_background_tasks,
-                user=mock_user,
+                caller=mock_caller,
             )
 
         # Verify proxy was called with correct endpoint
@@ -2495,7 +3111,7 @@ class TestCreateProxyEndpoint:
         assert "request" in params
         assert "background_tasks" in params
         assert "model_name" in params  # Path parameter should be in signature
-        assert "user" in params
+        assert "caller" in params
 
     def test_create_endpoint_with_multiple_path_params(self):
         """Test creating endpoint with multiple path parameters."""
@@ -2544,6 +3160,46 @@ class TestRegisterProxyEndpoints:
                     # Should register all endpoints
                     assert mock_router.add_api_route.call_count == 3
 
+    def test_registered_user_routes_resolve_the_caller_with_user_proxy_caller(self):
+        """Authentication and project authorization of the user routes ride on this one dependency."""
+        import inspect
+
+        from codemie.enterprise.litellm.proxy_router import user_proxy_caller
+
+        mock_endpoints = [{"path": "/v1/chat/completions", "methods": ["POST"]}, {"path": "/v1/models/{model_id}"}]
+        with patch("codemie.enterprise.litellm.proxy_router.is_litellm_enabled", return_value=True):
+            with patch("codemie.enterprise.litellm.proxy_router.config") as mock_config:
+                mock_config.LITE_LLM_PROXY_ENDPOINTS = mock_endpoints
+                with patch("codemie.enterprise.litellm.proxy_router.proxy_router") as mock_router:
+                    register_proxy_endpoints()
+
+        handlers = [c.kwargs["endpoint"] for c in mock_router.add_api_route.call_args_list]
+        assert len(handlers) == 2
+        for handler in handlers:
+            assert inspect.signature(handler).parameters["caller"].default.dependency is user_proxy_caller
+
+    @pytest.mark.asyncio
+    async def test_user_proxy_caller_checks_version_and_authorizes_the_project(self):
+        module = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+
+        request = MagicMock()
+        request.headers = Headers({HEADER_CODEMIE_CLI_PROJECT: "not-mine"})
+        user = MagicMock()
+        refused = HTTPException(status_code=403, detail="Forbidden")
+        with (
+            patch.object(module, "_check_cli_version") as check,
+            patch.object(module, "_validate_project_header") as validate,
+            patch.object(module, "_extract_request_info", return_value={PROJECT: "not-mine"}),
+            patch.object(module, "_authorize_project_header", new=AsyncMock(side_effect=refused)) as authorize,
+        ):
+            with pytest.raises(HTTPException) as raised:
+                await module.user_proxy_caller(request, user)
+
+        assert raised.value.status_code == 403
+        check.assert_called_once_with(request)
+        validate.assert_called_once_with(request.headers, user)
+        authorize.assert_awaited_once_with(request.headers, {PROJECT: "not-mine"}, user)
+
     def test_register_with_invalid_config(self):
         """Test registration with invalid endpoint config."""
         mock_endpoints = [
@@ -2578,6 +3234,135 @@ class TestRegisterProxyEndpoints:
 
                     # Should have attempted registration
                     mock_router.add_api_route.assert_called_once()
+
+
+# LiteLLM's budget_exceeded refusals. The End User shape is the recorded sample in
+# TestBuildPremiumBudgetErrorBody; the project-budget and key-budget shapes below are ASSUMED (modelled on it)
+# and are to be swapped for recorded ones once captured on the stand.
+_END_USER_BUDGET_BODY = (
+    b'{"error":{"message":"ExceededBudget: End User=user@example.com_premium_models over budget.'
+    b' Spend=300.16, Budget=300.0","type":"budget_exceeded","param":null,"code":"400"}}'
+)
+# ASSUMED shape (not recorded): project budget refusal.
+_PROJECT_BUDGET_BODY = (
+    b'{"error":{"message":"Budget has been exceeded! Project=project-a Current cost: 120.5, Max budget: 100.0",'
+    b'"type":"budget_exceeded","param":null,"code":"400"}}'
+)
+# ASSUMED shape (not recorded): key budget refusal.
+_KEY_BUDGET_BODY = (
+    b'{"error":{"message":"Budget has been exceeded! Current cost: 12.5, Max budget: 10.0",'
+    b'"type":"budget_exceeded","param":null,"code":"400"}}'
+)
+_PREMIUM_REWRITE_BODY = (
+    b'{"error": {"message": "Your budget for premium models (opus) has been exceeded.",'
+    b' "type": "budget_exceeded", "param": null, "code": "400"}}'
+)
+
+
+class TestIsBudgetExceeded:
+    @pytest.mark.parametrize(
+        "body,expected",
+        [
+            (_END_USER_BUDGET_BODY, True),
+            (_PROJECT_BUDGET_BODY, True),
+            (_KEY_BUDGET_BODY, True),
+            (_PREMIUM_REWRITE_BODY, True),
+            (b"not json at all", False),
+            (b"", False),
+            (b'["budget_exceeded"]', False),
+            (b'{"error":"budget_exceeded"}', False),
+            (b'{"detail":"x"}', False),
+            (b'{"error":{"message":"Authentication Error","type":"auth_error","code":"401"}}', False),
+            (b'{"error":{"message":"Rate limit","type":"rate_limit_error","code":"429"}}', False),
+            (b'{"error":{"message":"boom","type":"internal_server_error","code":"500"}}', False),
+        ],
+    )
+    def test_is_budget_exceeded(self, body, expected):
+        assert is_budget_exceeded(body) is expected
+
+
+class TestSpendScopeRecorded:
+    @staticmethod
+    def _user():
+        user = MagicMock()
+        user.id = "user-1"
+        user.username = "user@example.com"
+        return user
+
+    @pytest.mark.asyncio
+    async def test_personal_credentials_bypass_records_user(self):
+        request_info = {"llm_model": "gpt-4.1", "project_name": "project-a"}
+        with patch("codemie.enterprise.litellm.proxy_router._resolve_bypass_mode_stream", return_value="s"):
+            await _resolve_budget_attribution_stream(
+                body_bytes=b"{}",
+                user=self._user(),
+                request_info=request_info,
+                user_credentials=SimpleNamespace(is_personal=True, alias="k"),
+            )
+        assert request_info[SPEND_SCOPE] == "user"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "premium_username,expected", [("user@example.com_premium_models", "premium"), (None, "user")]
+    )
+    async def test_global_exit_records_premium_or_user(self, premium_username, expected):
+        request_info = {"llm_model": "gpt-4.1", "session_id": "s", "request_id": "r"}
+        with patch("codemie.enterprise.litellm.proxy_router.get_premium_username", return_value=premium_username):
+            with patch("codemie.enterprise.litellm.proxy_router.get_category_budget_id", return_value="premium_models"):
+                with patch("codemie.enterprise.litellm.proxy_router.check_user_budget"):
+                    await _resolve_budget_attribution_stream(
+                        body_bytes=b"{}", user=self._user(), request_info=request_info
+                    )
+        assert request_info[SPEND_SCOPE] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "category,expected",
+        [(BudgetCategory.PREMIUM_MODELS, "premium"), (BudgetCategory.CLI, "project")],
+    )
+    async def test_project_exit_records_premium_or_project(self, category, expected):
+        pr = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+
+        request_info = {"llm_model": "gpt-4.1", pr.PROJECT: "project-a"}
+        with (
+            patch.object(pr.budget_service, "get_all_category_budget_ids_for_request", new=AsyncMock(return_value={})),
+            patch.object(pr, "_apply_budget_attribution", new=AsyncMock(return_value=MagicMock())),
+            patch.object(pr, "_runtime_steps", return_value=["project-a"]),
+            patch.object(pr, "_runtime_step_availability", new=AsyncMock(return_value=MagicMock())),
+            patch.object(pr, "_resolve_tracking_identity", return_value=(category, "u", None, "gpt-4.1")),
+            patch.object(pr, "_resolve_step_runtime", new=AsyncMock(return_value=MagicMock())),
+            patch.object(pr, "_record_paying_step"),
+            patch.object(pr, "_create_project_runtime_body_stream", new=AsyncMock(return_value="s")),
+        ):
+            await _resolve_budget_attribution_stream(body_bytes=b"{}", user=self._user(), request_info=request_info)
+        assert request_info[SPEND_SCOPE] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "category,username,expected",
+        [
+            (BudgetCategory.CLI, "", None),
+            (BudgetCategory.CLI, "   ", None),
+            (BudgetCategory.CLI, "u", "user"),
+            (BudgetCategory.PREMIUM_MODELS, "", "premium"),
+        ],
+    )
+    async def test_global_exit_records_user_only_with_a_customer_id(self, category, username, expected):
+        pr = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+
+        request_info = {"llm_model": "gpt-4.1"}
+        with (
+            patch.object(pr.budget_service, "get_all_category_budget_ids_for_request", new=AsyncMock(return_value={})),
+            patch.object(pr, "_apply_budget_attribution", new=AsyncMock(return_value=MagicMock())),
+            patch.object(pr, "_runtime_steps", return_value=[]),
+            patch.object(pr, "_runtime_step_availability", new=AsyncMock(return_value=MagicMock())),
+            patch.object(pr, "_resolve_tracking_identity", return_value=(category, username, None, "gpt-4.1")),
+            patch.object(pr, "_resolve_step_runtime", new=AsyncMock(return_value=None)),
+            patch.object(pr, "_flag_personal_budget_fallback"),
+            patch.object(pr, "_create_global_budget_body_stream", new=AsyncMock(return_value="s")),
+        ):
+            await _resolve_budget_attribution_stream(body_bytes=b"{}", user=self._user(), request_info=request_info)
+        assert request_info[SPEND_SCOPE] == expected
 
 
 class TestBuildPremiumBudgetErrorBody:
@@ -2936,6 +3721,19 @@ class TestCheckCliVersion:
             with pytest.raises(HTTPException) as exc_info:
                 _check_cli_version(request)
         assert exc_info.value.status_code == 426
+
+    @pytest.mark.parametrize("header", ["not-a-version", "0.9.0"])
+    def test_rejection_recommends_self_update(self, header):
+        """Both 426 paths recommend `codemie self-update`, never npm install."""
+        request = self._make_request({HEADER_CODEMIE_CLI: header})
+        with patch("codemie.enterprise.litellm.proxy_router.config") as mock_config:
+            mock_config.CODEMIE_MIN_CLI_VERSION = "1.0.0"
+            with pytest.raises(HTTPException) as exc_info:
+                _check_cli_version(request)
+        detail = exc_info.value.detail
+        assert detail.endswith("Run: codemie self-update")
+        assert "npm install" not in detail
+        assert header in detail and "1.0.0" in detail
 
 
 class TestProxyResponseHeaderFiltering:
@@ -3451,6 +4249,17 @@ class TestFlagPersonalBudgetFallback:
 
         assert "budget_fallback_from" not in request_info
 
+    @pytest.mark.parametrize("project", ["Alice@Example.com", "ALICE"])
+    def test_personal_identity_with_other_casing_is_not_a_fallback(self, project):
+        """EPMCDME-16566: the personal project can keep the casing the IdP first delivered."""
+        from codemie.enterprise.litellm.proxy_router import BudgetAvailability, _flag_personal_budget_fallback
+
+        request_info = {"project": project}
+
+        _flag_personal_budget_fallback(self._user(), request_info, BudgetAvailability(user_budget_ids={}))
+
+        assert "budget_fallback_from" not in request_info
+
     def test_funded_project_is_not_flagged(self):
         from codemie.enterprise.litellm.proxy_router import BudgetAvailability, _flag_personal_budget_fallback
 
@@ -3460,3 +4269,428 @@ class TestFlagPersonalBudgetFallback:
         _flag_personal_budget_fallback(self._user(), request_info, availability)
 
         assert "budget_fallback_from" not in request_info
+
+
+class TestCliBudgetAttribution:
+    """EPMCDME-16625 rows 14-16: CLI requests walk target -> default project -> personal like web traffic."""
+
+    @staticmethod
+    def _user(members=("team-a", "team-d"), default="team-d"):
+        return SimpleNamespace(
+            id="u-1",
+            username="alice",
+            email="alice@example.com",
+            project_names=list(members),
+            admin_project_names=[],
+            default_project=default,
+        )
+
+    @staticmethod
+    async def _apply(user, request_info, funded):
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+
+        funds = AsyncMock(side_effect=lambda _user, _info, project, _budget_ids=None: project in funded)
+
+        with (
+            patch.object(proxy_router, "_project_funds_request", new=funds),
+            patch.object(proxy_router, "logger") as log,
+        ):
+            decision = await proxy_router._apply_budget_attribution(user, request_info)
+        return decision, log
+
+    @pytest.mark.asyncio
+    async def test_cli_header_project_nonmember_is_ignored_and_logged(self):
+        request_info = {PROJECT: "foreign", "cli_requested_project": "foreign"}
+
+        decision, log = await self._apply(self._user(members=("team-d",)), request_info, {"foreign", "team-d"})
+
+        assert request_info[PROJECT] == "team-d"
+        assert "budget_fallback_from" not in request_info
+        assert "cli_requested_project" not in request_info
+        assert decision.ignored_cli_project == "foreign"
+        assert any("cli_project_header_ignored" in str(call) for call in log.info.call_args_list)
+
+    @pytest.mark.asyncio
+    async def test_cli_no_project_charges_funded_default(self):
+        request_info = {PROJECT: "team-d"}
+
+        await self._apply(self._user(), request_info, {"team-d"})
+
+        assert request_info[PROJECT] == "team-d"
+        assert "budget_fallback_kind" not in request_info
+
+    @pytest.mark.asyncio
+    async def test_cli_member_project_unfunded_falls_to_default(self):
+        request_info = {PROJECT: "team-a", "cli_requested_project": "team-a"}
+
+        await self._apply(self._user(), request_info, {"team-d"})
+
+        assert request_info[PROJECT] == "team-d"
+        assert request_info["budget_fallback_from"] == "team-a"
+        assert request_info["budget_fallback_kind"] == "default_project"
+
+    @pytest.mark.asyncio
+    async def test_cli_member_project_and_default_unfunded_falls_to_personal(self):
+        request_info = {PROJECT: "team-a", "cli_requested_project": "team-a"}
+
+        await self._apply(self._user(), request_info, set())
+
+        # Same personal project name the web path reports, so analytics keep one bucket per user.
+        assert request_info[PROJECT] == "alice@example.com"
+        assert request_info["budget_fallback_from"] == "team-a"
+        assert request_info["budget_fallback_kind"] == "personal"
+
+    @pytest.mark.asyncio
+    async def test_cli_user_without_default_and_projects_stays_personal_unflagged(self):
+        request_info = {PROJECT: "alice"}
+
+        await self._apply(self._user(members=(), default=None), request_info, set())
+
+        assert request_info[PROJECT] == "alice@example.com"
+        assert "budget_fallback_from" not in request_info
+
+    def test_extract_request_info_keeps_the_raw_header_project_for_attribution(self):
+        info = _extract_request_info({HEADER_CODEMIE_CLI_PROJECT: "foreign"}, self._user())
+
+        assert info["cli_requested_project"] == "foreign"
+
+    def test_non_member_header_project_never_reaches_credentials_or_analytics(self):
+        """CR-005: credential lookup and the personal-key bypass read PROJECT before attribution runs."""
+        info = _extract_request_info({HEADER_CODEMIE_CLI_PROJECT: "foreign"}, self._user())
+
+        assert info[PROJECT] == "team-d"
+
+    def test_non_member_header_without_default_uses_the_username(self):
+        info = _extract_request_info({HEADER_CODEMIE_CLI_PROJECT: "foreign"}, self._user(members=(), default=None))
+
+        assert info[PROJECT] == "alice"
+
+    def test_member_header_project_is_kept(self):
+        info = _extract_request_info({HEADER_CODEMIE_CLI_PROJECT: "team-a"}, self._user())
+
+        assert info[PROJECT] == "team-a"
+
+    def test_case_variant_header_maps_to_the_member_spelling(self):
+        """CR-008: a header typed in another case charges the member's own project, as named in the budget."""
+        info = _extract_request_info({HEADER_CODEMIE_CLI_PROJECT: "TEAM-A"}, self._user())
+
+        assert info[PROJECT] == "team-a"
+
+    @pytest.mark.asyncio
+    async def test_case_variant_header_is_charged_in_the_member_spelling(self):
+        request_info = {PROJECT: "team-a", "cli_requested_project": "TEAM-A"}
+
+        await self._apply(self._user(), request_info, {"team-a"})
+
+        assert request_info[PROJECT] == "team-a"
+        assert "budget_fallback_from" not in request_info
+
+    @pytest.mark.asyncio
+    async def test_funded_check_uses_the_request_category(self):
+        """A CLI-only project budget does not fund a platform-category request."""
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+
+        availability = BudgetAvailability(user_budget_ids={}, project_scopes={BudgetCategory.CLI})
+        with (
+            patch.object(proxy_router, "_resolve_budget_availability", new=AsyncMock(return_value=availability)),
+            patch.object(
+                proxy_router,
+                "_resolve_tracking_identity",
+                return_value=(BudgetCategory.PLATFORM, "alice", None, "gpt-4.1"),
+            ),
+        ):
+            assert await proxy_router._project_funds_request(self._user(), {}, "team-a") is False
+
+    def test_runtime_failure_keeps_the_original_target_and_marks_personal(self):
+        from codemie.enterprise.litellm.proxy_router import _flag_personal_budget_fallback
+
+        request_info = {PROJECT: "team-d", "budget_fallback_from": "team-a", "budget_fallback_kind": "default_project"}
+
+        _flag_personal_budget_fallback(
+            self._user(), request_info, BudgetAvailability(user_budget_ids={}), project_budget_used=False
+        )
+
+        assert request_info["budget_fallback_from"] == "team-a"
+        assert request_info["budget_fallback_kind"] == "personal"
+
+
+def _gateway_user(members=("Proj",)):
+    user = MagicMock()
+    user.id = "u-gw"
+    user.username = "gw-user"
+    user.email = "gw-user@example.com"
+    user.project_names = list(members)
+    user.admin_project_names = []
+    user.default_project = None
+    user.is_admin_or_maintainer = False
+    return user
+
+
+def test_gateway_request_info_ignores_inbound_headers():
+    """Gateway attribution comes from the session and the user only: no header is an input."""
+    from codemie.core.constants import CLIENT_TYPE, INTEGRATION, REQUEST_ID, SESSION_ID
+    from codemie.enterprise.litellm.proxy_router import _is_cli_request
+    from codemie.rest_api.routers.integration_gateway_llm_attribution import gateway_request_info
+
+    info = gateway_request_info(_gateway_user(), "proj")
+    other = gateway_request_info(_gateway_user(), "Proj")
+
+    assert info[PROJECT] == "Proj"
+    assert info["cli_requested_project"] == "Proj"
+    assert info[INTEGRATION] is None
+    assert _is_cli_request(info)
+    assert info[CLIENT_TYPE] == "codemie-cli"
+    assert info[SESSION_ID] and info[REQUEST_ID]
+    assert info[SESSION_ID] != other[SESSION_ID] and info[REQUEST_ID] != other[REQUEST_ID]
+
+    not_member = gateway_request_info(_gateway_user(members=("Other",)), "Proj")
+    assert not_member[PROJECT] is None
+    assert not_member["cli_requested_project"] is None
+    assert gateway_request_info(_gateway_user(), None)[PROJECT] is None
+
+
+def test_gateway_request_info_uses_a_given_request_id_and_mints_one_otherwise():
+    from codemie.core.constants import REQUEST_ID, SESSION_ID
+    from codemie.rest_api.routers.integration_gateway_llm_attribution import gateway_request_info
+
+    given = gateway_request_info(_gateway_user(), "proj", request_id="fixed-id")
+    again = gateway_request_info(_gateway_user(), "proj", request_id="fixed-id")
+    minted = gateway_request_info(_gateway_user(), "proj", request_id=None)
+
+    assert given[REQUEST_ID] == again[REQUEST_ID] == "fixed-id"
+    assert given[SESSION_ID] != again[SESSION_ID]  # the session id stays per call
+    assert minted[REQUEST_ID] and minted[REQUEST_ID] != "fixed-id"
+
+
+class TestGatewayProxyRoutes:
+    """Routes added with a gateway caller dependency take attribution from the caller, not the request."""
+
+    @staticmethod
+    def _app(user, project):
+        from fastapi import APIRouter, FastAPI
+
+        from codemie.enterprise.litellm.proxy_router import ProxyCaller, add_proxy_routes
+        from codemie.rest_api.routers.integration_gateway_llm_attribution import (
+            GATEWAY_STRIP_HEADERS,
+            GATEWAY_STRIP_PREFIXES,
+            gateway_request_info,
+        )
+
+        async def gateway_caller() -> ProxyCaller:
+            return ProxyCaller(
+                user,
+                gateway_request_info(user, project),
+                strip_headers=GATEWAY_STRIP_HEADERS,
+                strip_prefixes=GATEWAY_STRIP_PREFIXES,
+            )
+
+        router = APIRouter()
+        add_proxy_routes(router, gateway_caller)
+        app = FastAPI()
+        app.include_router(router, prefix="/gw")
+        return app
+
+    def _call(self, inbound_headers, project="Proj"):
+        from fastapi.testclient import TestClient
+
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+        app_key = "-".join(["app", "key", "value"])
+
+        downstream = MagicMock()
+        downstream.status_code = 200
+        downstream.headers = httpx.Headers({"content-type": "application/json"})
+
+        async def mock_iter():
+            yield b'{"choices": []}'
+
+        downstream.aiter_raw = mock_iter
+
+        async def body_stream():
+            yield b"{}"
+
+        client = MagicMock()
+        client.build_request.return_value = MagicMock()
+        client.send = AsyncMock(return_value=downstream)
+
+        with (
+            patch.object(proxy_router, "is_litellm_enabled", return_value=True),
+            patch.object(proxy_router.config, "LITE_LLM_PROXY_ENDPOINTS", [{"path": "/v1/chat/completions"}]),
+            patch.object(proxy_router.config, "LITE_LLM_PROXY_APP_KEY", app_key),
+            patch.object(proxy_router.config, "LLM_PROXY_TRACK_USAGE", False),
+            patch.object(proxy_router, "resolve_litellm_user_credentials", return_value=None) as resolve,
+            patch.object(proxy_router, "_resolve_budget_attribution_stream", new=AsyncMock(return_value=body_stream())),
+            patch.object(proxy_router, "_log_proxy_auth_source_selected") as auth_log,
+            patch.object(proxy_router, "get_llm_proxy_client", return_value=client),
+            patch.object(proxy_router.LLMProxyMonitoringService, "track_proxy_metrics"),
+        ):
+            app = self._app(_gateway_user(), project)
+            response = TestClient(app).post(
+                "/gw/v1/chat/completions", json={"model": "gpt-4", "messages": []}, headers=inbound_headers
+            )
+
+        assert response.status_code == 200
+        sent = {k.lower(): v for k, v in client.build_request.call_args.kwargs["headers"].items()}
+        return sent, resolve, auth_log, app_key
+
+    def test_caller_project_and_integration_headers_do_not_change_key(self):
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+        with patch.object(proxy_router, "resolve_integration_credentials") as integration:
+            sent, resolve, auth_log, app_key = self._call(
+                {HEADER_CODEMIE_CLI_PROJECT: "Elsewhere", HEADER_CODEMIE_INTEGRATION: "integration-x"}, project=None
+            )
+
+        assert resolve.call_args.kwargs["project_name"] is None
+        integration.assert_not_called()
+        assert auth_log.call_args.kwargs["auth_source"] == "app_key"
+        assert sent["authorization"] == f"Bearer {app_key}"
+
+    def test_user_route_never_gets_retry_header(self):
+        """A default ProxyCaller (the user LLM route) relays a budget 429 with no x-should-retry header."""
+        from fastapi.testclient import TestClient
+
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+        body = b'{"error":{"message":"over budget","type":"budget_exceeded","param":null,"code":"400"}}'
+        downstream = httpx.Response(429, content=body, headers={"content-type": "application/json"})
+
+        async def body_stream():
+            yield b"{}"
+
+        client = MagicMock()
+        client.build_request.return_value = MagicMock()
+        client.send = AsyncMock(return_value=downstream)
+
+        with (
+            patch.object(proxy_router, "is_litellm_enabled", return_value=True),
+            patch.object(proxy_router.config, "LITE_LLM_PROXY_ENDPOINTS", [{"path": "/v1/chat/completions"}]),
+            patch.object(proxy_router.config, "LITE_LLM_PROXY_APP_KEY", "-".join(["app", "key", "value"])),
+            patch.object(proxy_router.config, "LLM_PROXY_TRACK_USAGE", False),
+            patch.object(proxy_router, "resolve_litellm_user_credentials", return_value=None),
+            patch.object(proxy_router, "_resolve_budget_attribution_stream", new=AsyncMock(return_value=body_stream())),
+            patch.object(proxy_router, "_log_proxy_auth_source_selected"),
+            patch.object(proxy_router, "get_llm_proxy_client", return_value=client),
+            patch.object(proxy_router.LLMProxyMonitoringService, "track_proxy_metrics"),
+        ):
+            response = TestClient(self._app(_gateway_user(), "Proj")).post(
+                "/gw/v1/chat/completions", json={"model": "gpt-4", "messages": []}
+            )
+
+        assert (response.status_code, response.content) == (429, body)
+        assert "x-should-retry" not in response.headers
+
+    def test_member_session_project_is_used_for_credentials(self):
+        _sent, resolve, _auth_log, _app_key = self._call({HEADER_CODEMIE_CLI_PROJECT: "Elsewhere"}, project="proj")
+
+        assert resolve.call_args.kwargs["project_name"] == "Proj"
+
+    def test_inbound_credential_headers_never_reach_downstream(self):
+        secret = "-".join(["caller", "secret"])
+        sent, _resolve, _auth_log, app_key = self._call(
+            {
+                "authorization": f"Bearer {secret}",
+                "x-api-key": secret,
+                "api-key": secret,
+                "x-goog-api-key": secret,
+            }
+        )
+
+        assert "x-api-key" not in sent
+        assert "api-key" not in sent
+        assert "x-goog-api-key" not in sent
+        assert sent["authorization"] == f"Bearer {app_key}"
+        assert secret not in json.dumps(sent)
+
+    def test_inbound_litellm_credential_and_control_headers_never_reach_downstream(self):
+        secret = "-".join(["caller", "secret"])
+        sent, _resolve, _auth_log, _app_key = self._call(
+            {
+                "x-litellm-api-key": secret,
+                "ocp-apim-subscription-key": secret,
+                "x-litellm-tags": "chosen-tag",
+                "X-LiteLLM-Timeout": "1",
+                "cookie": f"session={secret}",
+            }
+        )
+
+        assert "x-litellm-api-key" not in sent
+        assert "ocp-apim-subscription-key" not in sent
+        assert "x-litellm-tags" not in sent
+        assert "x-litellm-timeout" not in sent
+        assert "cookie" not in sent
+        assert secret not in json.dumps(sent)
+
+    def test_gateway_attribution_lives_outside_the_user_proxy_module(self):
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+
+        for name in ("gateway_request_info", "GATEWAY_STRIP_HEADERS", "GATEWAY_CLIENT_TYPE"):
+            assert not hasattr(proxy_router, name)
+
+    def test_user_routes_keep_inbound_api_key_headers(self):
+        """The strip set is per caller: user routes forward what they forwarded before."""
+        from codemie.enterprise.litellm.proxy_router import _prepare_proxy_headers
+
+        request = MagicMock()
+        request.headers = Headers({"x-api-key": "kept"})
+        with patch("codemie.enterprise.litellm.proxy_router.config") as mock_config:
+            mock_config.LITE_LLM_PROXY_APP_KEY = "app"
+            headers = _prepare_proxy_headers(request, request_info={})
+
+        assert headers["x-api-key"] == "kept"
+
+
+class TestProxyCallerBodyFields:
+    """A caller with the default `strip_body_fields` (every user route) forwards the body untouched."""
+
+    def test_user_route_keeps_body_fields(self):
+        from fastapi import APIRouter, FastAPI
+        from fastapi.testclient import TestClient
+
+        from codemie.enterprise.litellm.proxy_router import ProxyCaller, add_proxy_routes
+
+        proxy_router = importlib.import_module("codemie.enterprise.litellm.proxy_router")
+        user = _gateway_user()
+        raw = b'{ "model": "gpt-4",  "messages": [], "user": "u1", "tags": ["t"], "metadata": {"k": 1} }'
+        seen: list[bytes] = []
+
+        async def capture(body_bytes, user, request_info, user_credentials=None, charges_budget=True):
+            seen.append(body_bytes)
+
+            async def stream():
+                yield body_bytes
+
+            return stream()
+
+        downstream = MagicMock()
+        downstream.status_code = 200
+        downstream.headers = httpx.Headers({"content-type": "application/json"})
+
+        async def mock_iter():
+            yield b'{"choices": []}'
+
+        downstream.aiter_raw = mock_iter
+        client = MagicMock()
+        client.build_request.return_value = MagicMock()
+        client.send = AsyncMock(return_value=downstream)
+
+        async def caller() -> ProxyCaller:
+            return ProxyCaller(user, {})
+
+        router = APIRouter()
+        add_proxy_routes(router, caller)
+        app = FastAPI()
+        app.include_router(router, prefix="/u")
+
+        with (
+            patch.object(proxy_router, "is_litellm_enabled", return_value=True),
+            patch.object(proxy_router.config, "LITE_LLM_PROXY_ENDPOINTS", [{"path": "/v1/chat/completions"}]),
+            patch.object(proxy_router.config, "LLM_PROXY_TRACK_USAGE", False),
+            patch.object(proxy_router, "resolve_litellm_user_credentials", return_value=None),
+            patch.object(proxy_router, "_resolve_budget_attribution_stream", new=capture),
+            patch.object(proxy_router, "get_llm_proxy_client", return_value=client),
+            patch.object(proxy_router.LLMProxyMonitoringService, "track_proxy_metrics"),
+        ):
+            response = TestClient(app).post(
+                "/u/v1/chat/completions", content=raw, headers={"content-type": "application/json"}
+            )
+
+        assert response.status_code == 200
+        assert seen == [raw]

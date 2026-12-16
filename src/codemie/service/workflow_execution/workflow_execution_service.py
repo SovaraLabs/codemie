@@ -26,8 +26,10 @@ from codemie.core.workflow_models import (
 )
 from codemie.core.thread import MessageQueue
 from codemie.core.constants import ChatRole
+from codemie.core.dependecies import get_current_project
 from codemie.rest_api.security.user import User
 from codemie.service.request_summary_manager import request_summary_manager
+from codemie.service.monitoring.headroom_monitoring_service import HeadroomMonitoringService
 from codemie.service.monitoring.workflow_monitoring_service import WorkflowMonitoringService
 
 REFRESH_WAIT_FOR = 'wait_for'
@@ -66,6 +68,8 @@ class WorkflowExecutionService:
         self.thought_queue = thought_queue  # For streaming state events
         self.workflow_execution = None
         self._run_attributes: dict[str, str] | None = None
+        # Set by WorkflowExecutor: one runtime contract checker per executor, shared by all its nodes
+        self.runtime_contract_checker: Any = None
         self._refresh_workflow_execution()
         self._current_history_index = self._compute_current_history_index()
 
@@ -127,7 +131,7 @@ class WorkflowExecutionService:
             additional_attributes={"error_class": error_class, "error_cause": error_message},
             run_attributes=self._run_attributes,
         )
-        request_summary_manager.clear_summary(self.workflow_execution_id)
+        self._finish_summary()
 
     def _cleanup_inflight_states(
         self, target_status: WorkflowExecutionStatusEnum = WorkflowExecutionStatusEnum.FAILED
@@ -186,7 +190,7 @@ class WorkflowExecutionService:
             request_id=self.workflow_execution_id,
             run_attributes=self._run_attributes,
         )
-        request_summary_manager.clear_summary(self.workflow_execution_id)
+        self._finish_summary()
         self._abort_active_sub_execution()
 
     @staticmethod
@@ -286,6 +290,55 @@ class WorkflowExecutionService:
 
             self._send_interrupted_event(interrupted_state, predecessor_execution_id)
 
+    def start_progress(self) -> WorkflowExecutionStatusEnum | None:
+        """Mark the execution IN_PROGRESS unless it is ABORTED; return the status it replaced.
+
+        Idempotent: an execution already IN_PROGRESS is left as is and IN_PROGRESS is returned.
+        Returns None when the execution is missing or ABORTED, so there is nothing to revert.
+        """
+        with self.workflow_execution_lock:
+            self._refresh_workflow_execution()
+            if not self.workflow_execution:
+                logger.error(
+                    f"Workflow execution not found for execution_id: {self.workflow_execution_id}. "
+                    "Cannot mark workflow as in progress."
+                )
+                return None
+
+            if self._is_aborted("start_progress"):
+                return None
+
+            previous_status = self.workflow_execution.overall_status
+            if previous_status == WorkflowExecutionStatusEnum.IN_PROGRESS:
+                return previous_status
+
+            self.workflow_execution.overall_status = WorkflowExecutionStatusEnum.IN_PROGRESS
+            self.workflow_execution.update(refresh=True)
+            logger.info(
+                f"Overall status for Execution ID: {self.workflow_execution.execution_id} "
+                f"set to {WorkflowExecutionStatusEnum.IN_PROGRESS}"
+            )
+            return previous_status
+
+    def revert_progress(self, previous_status: WorkflowExecutionStatusEnum | None) -> None:
+        """Restore the status start_progress replaced, only while the execution is still IN_PROGRESS."""
+        if previous_status is None or previous_status == WorkflowExecutionStatusEnum.IN_PROGRESS:
+            return
+
+        with self.workflow_execution_lock:
+            self._refresh_workflow_execution()
+            if not self.workflow_execution:
+                return
+            if self.workflow_execution.overall_status != WorkflowExecutionStatusEnum.IN_PROGRESS:
+                return
+
+            self.workflow_execution.overall_status = previous_status
+            self.workflow_execution.update(refresh=True)
+            logger.warning(
+                f"Overall status for Execution ID: {self.workflow_execution.execution_id} "
+                f"reverted to {previous_status}"
+            )
+
     def resume_states(self):
         states = WorkflowExecutionState.get_all_by_fields(fields={EXECUTION_ID_KEYWORD: self.workflow_execution_id})
         for state in states:
@@ -372,7 +425,7 @@ class WorkflowExecutionService:
             request_id=self.workflow_execution_id,
             run_attributes=self._run_attributes,
         )
-        request_summary_manager.clear_summary(self.workflow_execution_id)
+        self._finish_summary()
 
     def _compute_current_history_index(self) -> int:
         """Return the history_index for states created in this execution run.
@@ -467,6 +520,11 @@ class WorkflowExecutionService:
                     "it may have been deleted by a concurrent operation."
                 )
                 return
+            if state.status == WorkflowExecutionStatusEnum.ABORTED and status != WorkflowExecutionStatusEnum.ABORTED:
+                # An abort marked this in-flight state while the node was still finishing (abort reads and contract
+                # checks are not atomic with this write); the abort wins, as it does for the execution row.
+                logger.info(f"Execution state {execution_state_id} is ABORTED; keeping it instead of {status.value}")
+                status = WorkflowExecutionStatusEnum.ABORTED
             state.output = output
             state.status = status
             state.truncated = truncated
@@ -561,6 +619,31 @@ class WorkflowExecutionService:
         summary = request_summary_manager.get_summary(workflow_execution_id)
         return summary.tokens_usage if summary else None
 
+    def _finish_summary(self) -> None:
+        """Emit the execution's Headroom saving once, then drop the in-memory summary."""
+        self._emit_headroom_metric()
+        request_summary_manager.clear_summary(self.workflow_execution_id)
+
+    def _emit_headroom_metric(self) -> None:
+        """Emit headroom_compaction_usage from the request summary; the events are consumed so it never repeats."""
+        try:
+            summary = request_summary_manager.get_summary(self.workflow_execution_id)
+            headroom = summary.tokens_usage.headroom if summary and summary.tokens_usage else None
+            if headroom is None:
+                return
+            summary.headroom_events.clear()
+            execution = self.workflow_execution
+            HeadroomMonitoringService.send_compaction_metric(
+                user=self.user,
+                savings=headroom,
+                conversation_id=getattr(execution, "conversation_id", None),
+                assistant_id=None,
+                project=get_current_project(fallback=self.workflow_config.project),
+                request_id=self.workflow_execution_id,
+            )
+        except Exception as exc:
+            logger.warning(f"Headroom metric skipped for workflow execution ({type(exc).__name__})")
+
     def _flush_llm_usage_metric(
         self, status: WorkflowExecutionStatusEnum, additional_attributes: Optional[dict] = None
     ):
@@ -577,7 +660,7 @@ class WorkflowExecutionService:
                 additional_attributes=additional_attributes,
                 run_attributes=self._run_attributes,
             )
-        request_summary_manager.clear_summary(self.workflow_execution_id)
+        self._finish_summary()
 
     def _update_assistant_response_in_history(self, assistant_response: str | None):
         """
@@ -626,6 +709,8 @@ class WorkflowExecutionService:
         if self.workflow_execution.tokens_usage:
             assistant_message.input_tokens = self.workflow_execution.tokens_usage.input_tokens
             assistant_message.output_tokens = self.workflow_execution.tokens_usage.output_tokens
+            assistant_message.cache_read_input_tokens = self.workflow_execution.tokens_usage.cached_tokens
+            assistant_message.cache_creation_input_tokens = self.workflow_execution.tokens_usage.cache_creation_tokens
             assistant_message.money_spent = self.workflow_execution.tokens_usage.money_spent
 
         # Update response time

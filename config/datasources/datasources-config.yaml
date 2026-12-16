@@ -141,6 +141,7 @@ loaders:
   file_loader:
     chunk_size: 1500
     chunk_overlap: 100
+    processing_timeout: 1800
 
   azure_devops_wiki_loader:
     chunk_size: 1000
@@ -168,6 +169,7 @@ loaders:
     max_retries: 3
     graph_api_version: "v1.0"
     graph_base_url: "https://graph.microsoft.com"
+    fetch_timeout_seconds: 1800
 
   svn_loader:
     loader_batch_size: 250

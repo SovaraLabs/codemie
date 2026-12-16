@@ -21,6 +21,7 @@ from pydantic_settings import BaseSettings, YamlConfigSettingsSource
 
 from codemie.configs import logger
 from codemie.configs.config import config
+from codemie.configs.llm_effort import EffortLevel
 
 
 class CostConfig(BaseModel):
@@ -52,6 +53,10 @@ class LLMFeatures(BaseModel):
     system_prompt: Optional[bool] = True
     max_tokens: Optional[bool] = True
     top_p: Optional[bool] = True
+    # Per-model allowed effort levels, ceiling-aware (not a plain boolean): None means no
+    # effort support at all; otherwise the list of levels this specific model accepts, used
+    # by clamp_effort_level() to clamp a requested level down to the model's own ceiling.
+    effort: list[EffortLevel] | None = None
 
 
 class ModelCategory(str, Enum):
@@ -76,6 +81,20 @@ class ModelType(str, Enum):
     CHAT = "chat"
     EMBEDDING = "embedding"
     AUDIO_TRANSCRIPTION = "audio_transcription"
+
+
+class ModelStatus(str, Enum):
+    """Enum to define the CodeMie-owned persisted status of an LLM model"""
+
+    ENABLED = "enabled"
+    DISABLED = "disabled"
+    DEPRECATED = "deprecated"
+    RETIRED = "retired"
+
+
+def is_unavailable(status: "ModelStatus | None") -> bool:
+    """Whether a persisted status makes the model unusable for new and existing work."""
+    return status in (ModelStatus.DISABLED, ModelStatus.RETIRED)
 
 
 class ModelConfigurationSection(BaseModel):
@@ -196,6 +215,7 @@ class LlmRouterOption(BaseModel):
     # Always True for enabled routers (get_allowed_router_options only returns enabled ones).
     # Clients (e.g. codemie-code) gate on this field to decide whether to show the model.
     enabled: bool = True
+    status: ModelStatus | None = None
     provider: LLMProvider | None = None
     multimodal: bool | None = None
     supports_tools: bool | None = None
@@ -209,6 +229,8 @@ class LlmRouterOption(BaseModel):
     classifier_model: str | None = None
     # Minimum context window across the router's distinct tier models; None when any tier is unknown.
     max_input_tokens: int | None = None
+    # Mirrors LLMModel.forbidden_for_web: a CLI-only router, listed only when include_all is asked.
+    forbidden_for_web: bool = False
 
 
 class SttConfig(BaseModel):
@@ -259,6 +281,8 @@ class LLMModel(BaseModel):
     # Set only when a premium_models budget is configured; True if base_name matches LITELLM_PREMIUM_MODELS_ALIASES
     is_premium: Optional[bool] = None
     stt_config: SttConfig | None = None
+    # CodeMie-owned persisted tri-state status, layered on top of the provider-sourced `enabled` signal
+    status: ModelStatus = ModelStatus.ENABLED
 
     @model_validator(mode='after')
     def populate_default_field(self):

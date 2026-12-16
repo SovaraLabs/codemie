@@ -40,13 +40,15 @@ def _app(project_type: str = "shared") -> Application:
 def _user(*, global_write: bool) -> MagicMock:
     user = MagicMock()
     user.id = "u-1"
+    user.email = "u-1@example.com"
+    user.name = "User One"
     user.is_admin_or_maintainer = global_write
     return user
 
 
 def _ordinary_user() -> User:
     """A real user with no global or project-admin rights (ENV=local would make every User admin)."""
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id="u-1", email="u-1@example.com", project_names=["demo"])
 
 
@@ -145,6 +147,7 @@ def test_create_grants_creator_project_admin_on_the_request_user_without_global_
         patch.object(ProjectService, "ensure_chat_model_allowed"),
         patch("codemie.service.project.project_service.llm_service") as llm,
     ):
+        llm.assert_model_selectable = MagicMock()
         llm.get_allowed_chat_models.return_value = [MagicMock(deployment_name="gpt-x")]
         ProjectService.create_shared_project(user, "proj-name")
 

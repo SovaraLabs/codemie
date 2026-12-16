@@ -74,7 +74,9 @@ from codemie.service.spend.ledger import (
     HOLDER_BATCH_SIZE,
     AccessScope,
     BudgetHolder,
+    CliSpendRow,
     ComposedScope,
+    CopyMark,
     DimensionScope,
     PersonalHolder,
     PersonTotalHolder,
@@ -83,6 +85,7 @@ from codemie.service.spend.ledger import (
     ProjectMemberHolder,
     ReportFilter,
     RequestCost,
+    UsageSoFar,
     bucket_origin,
     bucket_starts,
     bucket_step,
@@ -148,6 +151,7 @@ _ROW_AGG = "rows"
 #: would invert the dependency between a consumer and the port it reads through. `MetricsAttributes`
 #: is the one source both spellings come from, and a test asserts the two agree so they cannot drift.
 _PROJECT_FIELD = f"attributes.{MetricsAttributes.PROJECT}.keyword"
+_BUDGET_FALLBACK_KIND_FIELD = f"attributes.{MetricsAttributes.BUDGET_FALLBACK_KIND}.keyword"
 
 #: Which metric names carry each call class's money. **This mapping is the double-count guard**, so
 #: it is one table read in one place rather than a filter assembled per query.
@@ -655,6 +659,17 @@ class DefaultSpendLedger:
             for traffic_class in TrafficClass
         }
 
+    async def cli_attribution_rows(
+        self,
+        period: TimeRange,
+        *,
+        access: AccessScope | None,
+        known_repositories: tuple[str, ...] = (),
+    ) -> tuple[CliSpendRow, ...] | None:
+        """Report unavailable for every request accepted by the ledger protocol."""
+        del period, access, known_repositories
+        return None
+
     async def aggregate_by_spend_group(
         self,
         period: TimeRange,
@@ -841,8 +856,8 @@ class DefaultSpendLedger:
         way.** It is the very `bool` `SecureQueryBuilder` injects into the analytics query beside
         this one, rendered by `AccessScope` rather than re-spelled here, and it goes into the shared
         outer filter list - an `AND` - so the boundary's own `OR` cannot leak past its parentheses.
-        A **restricted** scope with no accessible project matches nothing rather than everything,
-        which is `AccessScope`'s rule and not this adapter's to soften.
+        A **restricted** scope with no accessible project matches only the caller's own personally paid
+        calls, which is `AccessScope`'s rule and not this adapter's to soften.
 
         **No grouping field here is the field the boundary is rendered against**, which is why the
         two never need reconciling: the boundary is one clause of the outer query and each value's
@@ -1012,6 +1027,16 @@ class DefaultSpendLedger:
         """Unavailable for every id, for the reason `cost_for_request` gives."""
         return dict.fromkeys(request_ids, RequestCost.unavailable())
 
+    # SpendLedger Protocol: async without await, signature fixed by the Protocol it implements
+    async def copied_through(self) -> CopyMark | None:  # NOSONAR(S7503)
+        """No copy mark: the metric store has no uploader copy."""
+        return None
+
+    # SpendLedger Protocol: async without await, signature fixed by the Protocol it implements
+    async def usage_so_far(self, request_ids: Sequence[str]) -> dict[str, UsageSoFar]:  # NOSONAR(S7503)
+        """Unavailable for every id: this store has no per-request rows."""
+        return dict.fromkeys(request_ids, UsageSoFar.unavailable())
+
     async def request_count(
         self,
         period: TimeRange,
@@ -1074,7 +1099,11 @@ class DefaultSpendLedger:
         `elasticsearch_filter` returns `None` - matching the query builder's own admin path.
         """
         boundary = (
-            scoped_by.elasticsearch_filter(user_id_field=_USER_ID_FIELD, project_field=_PROJECT_FIELD)
+            scoped_by.elasticsearch_filter(
+                user_id_field=_USER_ID_FIELD,
+                project_field=_PROJECT_FIELD,
+                fallback_kind_field=_BUDGET_FALLBACK_KIND_FIELD,
+            )
             if scoped_by is not None
             else None
         )
@@ -1256,7 +1285,7 @@ class DefaultSpendLedger:
         Rendered by `ReportFilter` rather than re-spelled here, for the reason `AccessScope` renders
         its own boundary: one spelling of a `terms` clause per field, so the two whole-window reads
         cannot come to filter on different attributes. **Absent means unconstrained** - the opposite
-        of a restricted boundary with no project, which matches nothing - so `None` adds no clause
+        of a restricted boundary with no project, which still narrows - so `None` adds no clause
         rather than an empty `terms` that would match none.
         """
         if report_filter is None:

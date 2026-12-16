@@ -17,14 +17,14 @@
 from __future__ import annotations
 
 from contextlib import AsyncExitStack
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
 
-from codemie.configs import config
 from codemie.core.hosted_applications.errors import HostedApplicationError
 from codemie.core.hosted_applications.identity import VerifiedIdentityContext
 from codemie.hosted_apps_gateway.management import HostedAPIRoute
@@ -33,6 +33,7 @@ from codemie.rest_api.security.hosted_applications import (
     guard_mutation,
     hosted_actor,
     hosted_identity,
+    hosted_runtime,
     verified_context,
 )
 from codemie.rest_api.security.authentication import authenticate
@@ -44,40 +45,105 @@ from codemie.rest_api.models.hosted_application_requests import (
     UploadReset,
     VersionConfiguration,
     VersionSelection,
+    PublishRequest,
     RequestModel,
     SecurityReason,
     ShareLinkOpenRequest,
     ShareUsersRequest,
 )
 from codemie.rest_api.security.user import User
+from codemie.core.content_disposition import safe_disposition
+from codemie.service.hosted_applications.downloads import CONTENT_TYPES, OriginalDownload
 from codemie.service.hosted_applications.runtime import HostedApplicationsRuntime
 
 
 class LaunchRequest(RequestModel):
     purpose: Literal["owner_preview", "published_view"]
     version_id: UUID | None = None
-    path: None = None
+    path: str | None = Field(
+        default=None,
+        description=(
+            "Page of the version to open: path, query and fragment (`pathname + search + hash`), at most "
+            "4096 characters together. Null opens `/`. A page the content gateway would not serve is "
+            "422 INVALID_LAUNCH."
+        ),
+    )
 
 
 router = APIRouter(prefix="/v1", tags=["Hosted applications"], route_class=HostedAPIRoute)
 
 
-def runtime(request: Request) -> HostedApplicationsRuntime:
-    value = getattr(request.app.state, "hosted_applications", None)
-    if value is None or not value.settings.enabled:
-        raise HostedApplicationError("FEATURE_DISABLED", "Application hosting is unavailable", 403)
-    return value
+runtime = hosted_runtime
+
+
+class HostedErrorDetails(BaseModel):
+    code: str = Field(description="Stable error code; see docs/hosted-applications/architecture.md for each code.")
+
+
+class HostedErrorBody(BaseModel):
+    message: str
+    details: HostedErrorDetails
+
+
+class HostedErrorResponse(BaseModel):
+    error: HostedErrorBody
+
+
+_RETRY_AFTER = {
+    "description": "Seconds to wait before retrying. Present only when a retry can succeed.",
+    "schema": {"type": "integer"},
+}
+# The route streams a file, so the default JSON 200 is replaced by the two file types and their headers.
+DOWNLOAD_RESPONSES: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "The original upload, as an attachment.",
+        "content": {
+            "text/html": {"schema": {"type": "string", "format": "binary"}},
+            "application/zip": {"schema": {"type": "string", "format": "binary"}},
+        },
+        "headers": {
+            "Content-Disposition": {
+                "description": "attachment with the uploaded file name.",
+                "schema": {"type": "string"},
+            },
+            "Content-Length": {"description": "Size of the original in bytes.", "schema": {"type": "integer"}},
+        },
+    },
+    404: {
+        "model": HostedErrorResponse,
+        "description": (
+            "NOT_FOUND (also what a user who is not a manager gets), NO_LIVE_VERSION or VERSION_NOT_DOWNLOADABLE. "
+            "Never retryable."
+        ),
+    },
+    503: {
+        "model": HostedErrorResponse,
+        "description": (
+            "Retry-After is set (retry) for DOWNLOADS_BUSY and CONTENT_UNAVAILABLE on a storage failure; absent "
+            "(do not retry) for STORAGE_UNAVAILABLE, ORIGINAL_MISSING and CONTENT_UNAVAILABLE on a size mismatch."
+        ),
+        "headers": {"Retry-After": _RETRY_AFTER},
+    },
+}
+
+
+def download_response(download: OriginalDownload) -> StreamingResponse:
+    """The original upload as an attachment; the type comes from the artifact kind, never the file name."""
+    return StreamingResponse(
+        download.body,
+        media_type=CONTENT_TYPES[download.kind],
+        headers={
+            "Content-Disposition": safe_disposition(download.filename),
+            "Content-Length": str(download.size),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
+        },
+    )
 
 
 # Raw cover bodies; the service checks that each file's signature matches the declared type.
 COVER_MEDIA_TYPES = ("image/png", "image/jpeg", "image/webp")
-
-
-def user_management(value: HostedApplicationsRuntime = Depends(runtime)) -> HostedApplicationsRuntime:
-    """Named grants rest on the user directory; without user management the share routes are closed."""
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise HostedApplicationError("USER_MANAGEMENT_DISABLED", "User management not enabled", 400)
-    return value
 
 
 def mutation(request: Request, value: HostedApplicationsRuntime = Depends(runtime)) -> HostedApplicationsRuntime:
@@ -173,14 +239,17 @@ async def revoke(
 
 
 @router.get("/hosted-applications")
-async def catalog(
-    identity: HostedActor = Depends(hosted_actor),
+async def catalog(  # noqa: PLR0913 - the category filter joins a query signature that was already long
+    identity: HostedActor = Depends(hosted_actor),  # NOSONAR - S107 is reported on the parameter list
     value: HostedApplicationsRuntime = Depends(runtime),
     scope: str = Query("mine", description="mine, project, marketplace or shared"),
     q: str = Query("", max_length=200),
     artifact_kind: str | None = None,
     version_state: str | None = None,
     project: list[str] | None = Query(None, description="Project names (repeat the parameter for several)"),
+    category: list[str] | None = Query(  # noqa: B008 - FastAPI query parameter, as for project above
+        None, description="Category ids, any of them (repeat for several)"
+    ),
     created_by: str | None = Query(None, max_length=200, description="Creator display name, as in skills"),
     shared: str | None = Query(None, description="mine scope only: private, people or project"),
     status: str | None = Query(None, description="mine scope only: draft, published or unpublished"),
@@ -196,6 +265,7 @@ async def catalog(
             artifact_kind=artifact_kind,
             version_state=version_state,
             project=project,
+            category=category,
             created_by=created_by,
             shared=shared,
             status=status,
@@ -220,7 +290,7 @@ async def creators(
 async def open_share_link(
     body: ShareLinkOpenRequest,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
     _guard: HostedApplicationsRuntime = Depends(mutation),
 ) -> JSONResponse:
     """Exchange a share-link token for the app id; the token is never echoed back."""
@@ -231,9 +301,12 @@ async def open_share_link(
 async def shared_with(
     app_id: UUID,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
 ) -> JSONResponse:
-    """Owner only: the users who were granted view access by name."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    The users who were granted view access by name.
+    """
     return reply(await value.catalog.shared_with(identity, app_id))
 
 
@@ -242,9 +315,12 @@ async def sharable_users(
     app_id: UUID,
     q: str = Query(..., min_length=2, max_length=200),
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
 ) -> JSONResponse:
-    """Owner only: directory users that can be granted access, matching ``q``."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    Directory users that can be granted access, matching ``q``.
+    """
     return reply(await value.catalog.sharable_users(identity, app_id, q))
 
 
@@ -253,10 +329,13 @@ async def share(
     app_id: UUID,
     body: ShareUsersRequest,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
     _guard: HostedApplicationsRuntime = Depends(mutation),
 ) -> JSONResponse:
-    """Owner only: grant view-only access to the listed users."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    Grant view-only access to the listed users.
+    """
     return reply(await value.catalog.share(identity, app_id, body.user_ids))
 
 
@@ -265,10 +344,13 @@ async def unshare(
     app_id: UUID,
     body: ShareUsersRequest,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
     _guard: HostedApplicationsRuntime = Depends(mutation),
 ) -> JSONResponse:
-    """Owner only: revoke the listed users' access."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    Revoke the listed users' access.
+    """
     return reply(await value.catalog.unshare(identity, app_id, body.user_ids))
 
 
@@ -276,9 +358,12 @@ async def unshare(
 async def get_share_link(
     app_id: UUID,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
 ) -> JSONResponse:
-    """Owner only: the app's current share link, or null."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    The app's current share link, or null.
+    """
     return reply(await value.catalog.get_share_link(identity, app_id))
 
 
@@ -286,10 +371,13 @@ async def get_share_link(
 async def create_share_link(
     app_id: UUID,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
     _guard: HostedApplicationsRuntime = Depends(mutation),
 ) -> JSONResponse:
-    """Owner only: create (or return) the app's share link."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    Create (or return) the app's share link.
+    """
     return reply(await value.catalog.create_share_link(identity, app_id))
 
 
@@ -297,10 +385,13 @@ async def create_share_link(
 async def revoke_share_link(
     app_id: UUID,
     identity: HostedActor = Depends(hosted_actor),
-    value: HostedApplicationsRuntime = Depends(user_management),
+    value: HostedApplicationsRuntime = Depends(runtime),
     _guard: HostedApplicationsRuntime = Depends(mutation),
 ) -> JSONResponse:
-    """Owner, or a platform admin or maintainer: revoke the app's share link and the access it gave."""
+    """Only the app's managers (its creator, admins of its project, platform admins and maintainers) can call this.
+
+    Revoke the app's share link and the access it gave.
+    """
     return reply(await value.catalog.revoke_share_link(identity, app_id))
 
 
@@ -332,7 +423,7 @@ async def thumbnail(
     from codemie.service.hosted_applications.thumbnails import HostedThumbnailService
 
     # Live authorization always runs first; only then may a matching validator skip the transfer.
-    cover = await HostedThumbnailService(value.catalog).get(identity, app_id)
+    cover = await HostedThumbnailService(value.catalog).get(identity, app_id, if_none_match)
     headers = {
         "Cache-Control": "private, no-store",
         "X-Content-Type-Options": "nosniff",
@@ -342,9 +433,34 @@ async def thumbnail(
     if cover is None:
         return Response(status_code=204, headers=headers)
     headers |= {"Cache-Control": "private, no-cache", "ETag": cover.etag}
-    if etag_matches(if_none_match, cover.etag):
+    if cover.body is None or etag_matches(if_none_match, cover.etag):
         return Response(status_code=304, headers=headers)
     return Response(cover.body, media_type=cover.mime, headers=headers)
+
+
+@router.get("/hosted-applications/{app_id}/original", response_class=StreamingResponse, responses=DOWNLOAD_RESPONSES)
+async def download_live_original(
+    app_id: UUID,
+    identity: Annotated[HostedActor, Depends(hosted_actor)],
+    value: Annotated[HostedApplicationsRuntime, Depends(runtime)],
+) -> StreamingResponse:
+    """The original upload of the live version."""
+    return download_response(await value.catalog.open_original(identity, app_id, None))
+
+
+@router.get(
+    "/hosted-applications/{app_id}/versions/{version_id}/original",
+    response_class=StreamingResponse,
+    responses=DOWNLOAD_RESPONSES,
+)
+async def download_version_original(
+    app_id: UUID,
+    version_id: UUID,
+    identity: Annotated[HostedActor, Depends(hosted_actor)],
+    value: Annotated[HostedApplicationsRuntime, Depends(runtime)],
+) -> StreamingResponse:
+    """The original upload of a named version."""
+    return download_response(await value.catalog.open_original(identity, app_id, version_id))
 
 
 @router.patch("/hosted-applications/{app_id}")
@@ -393,7 +509,13 @@ async def launch(
     user: User = Depends(authenticate),
 ) -> JSONResponse:
     return reply(
-        await value.launch.issue(HostedActor(user, identity), app_id, purpose=body.purpose, version_id=body.version_id)
+        await value.launch.issue(
+            HostedActor(user, identity),
+            app_id,
+            purpose=body.purpose,
+            version_id=body.version_id,
+            path=body.path,
+        )
     )
 
 
@@ -485,13 +607,13 @@ async def activate(
 @router.post("/hosted-applications/{app_id}/marketplace/publish")
 async def publish(
     app_id: UUID,
-    body: RequestModel,
+    body: PublishRequest,
     identity: HostedActor = Depends(hosted_actor),
     value: HostedApplicationsRuntime = Depends(mutation),
     match: str | None = Header(None, alias="If-Match"),
     key: str = Header(..., alias="Idempotency-Key"),
 ) -> JSONResponse:
-    return reply(await value.catalog.publish(identity, app_id, match, key))
+    return reply(await value.catalog.publish(identity, app_id, body, match, key))
 
 
 @router.post("/hosted-applications/{app_id}/marketplace/unpublish")

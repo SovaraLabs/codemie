@@ -110,9 +110,10 @@ docker compose up --build codemie postgres elasticsearch
 | Base + codemie | `app` |
 | Base + codemie + LiteLLM | `app,litellm` |
 | Base + codemie + observability (jaeger, kibana, prometheus, grafana, pyroscope) | `app,observability` |
+| Base + codemie + Headroom context-compression sidecar | `app,headroom` |
 | Everything | `full` |
 
-When codemie runs on the host, set `CODE_EXECUTOR_KUBECONFIG_PATH=./.kube-local/kubeconfig.yaml` so the code executor reaches k3s. With the `app` profile this is wired automatically. LiteLLM is only started by its profile; enable `LLM_PROXY_ENABLED` / `LLM_PROXY_MODE` in `.env` for codemie to use it.
+When codemie runs on the host, set `CODE_EXECUTOR_KUBECONFIG_PATH=./.kube-local/kubeconfig.yaml` so the code executor reaches k3s. With the `app` profile this is wired automatically. LiteLLM is only started by its profile; enable `LLM_PROXY_ENABLED` / `LLM_PROXY_MODE` in `.env` for codemie to use it. The Headroom sidecar is also started only by its profile (`headroom` or `full`): set `HEADROOM_PROXY_TOKEN` in `.env` (the sidecar exits without it), plus `HEADROOM_MODE=sidecar` and the `features:headroom` flag for codemie to use it.
 
 **API Docs**: http://localhost:8080/docs
 
@@ -159,6 +160,7 @@ docker build -t codemie:latest .
 - **Build**: `make build`
 - **Run unit tests**: `make test`
 - **Lint/format (ruff)**: `make ruff`
+- **Substrate gRPC stubs**: `make substrate-stubs` - Regenerates `src/codemie/service/codeminions/sandbox/substrate/ateapi/v1/` from the vendored `ateapi.proto`; generated files are exempt from ruff, license headers, Sonar and coverage and are never edited by hand
 - **License headers**: `make license` - Fix and verify Apache 2.0 license headers
 - **Check license headers**: `make license-check` - Check for missing headers (CI mode)
 - **Fix license headers**: `make license-fix` - Add missing license headers
@@ -188,7 +190,7 @@ make install-hooks
 
 Hook toggle:
 - `pre-commit` and `commit-msg` run on every commit — no toggle, always active.
-- `pre-push`: the Alembic migration heads check always runs and blocks a push whose migration history has more than one head (the same check runs in the MR pipeline for MRs targeting `main`; run it by hand with `make check-alembic`). The heavy part is opt-in (disabled by default to avoid blocking pushes while pre-existing test failures exist on main):
+- `pre-push`: the Alembic migration heads check always runs and blocks a push whose migration history has more than one head (the same check runs first in the KRCI review pipeline, task `alembic-heads`, and stops the run when the MR merged with its target branch has more than one head; run it by hand with `make check-alembic`). The heavy part is opt-in (disabled by default to avoid blocking pushes while pre-existing test failures exist on main):
   - `CODEMIE_PREPUSH_ENABLED=false` (default) — pre-push hook is skipped
   - `CODEMIE_PREPUSH_ENABLED=true` — enables full pytest + sonar before every push
   - Add to `.env` (or `.env.local` for personal preference) or export in shell: `export CODEMIE_PREPUSH_ENABLED=true`

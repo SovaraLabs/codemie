@@ -20,7 +20,7 @@ from fastapi import APIRouter, status, Request, Depends
 from fastapi.responses import JSONResponse
 
 from codemie.configs.logger import set_logging_info
-from codemie.core.exceptions import ExtendedHTTPException, MCPAuthenticationRequiredException
+from codemie.core.exceptions import ExtendedHTTPException, MCPAuthenticationRequiredException, ServiceAccountBudgetError
 from codemie.rest_api.models.assistant import (
     MCPServerCheckRequest,
 )
@@ -33,6 +33,8 @@ from codemie.rest_api.models.assistant_generator import (
     RefineGeneratorResponse,
     RefineRequestBody,
 )
+from codemie.rest_api.routers.assistant._model_selection import validate_model_selection
+from codemie.rest_api.routers.utils import resolve_mcp_server_for_call
 from codemie.service.assistant_generator_service import AssistantGeneratorService, AssistantToolkit, RefinePromptDetails
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
@@ -70,6 +72,7 @@ def generate_assistant(raw_request: Request, request: AssistantGeneratorRequest,
     Generate assistant details from user input text.
     Returns assistant name, description, conversation starters, and comprehensive system prompt.
     """
+    validate_model_selection(request.llm_model)
     try:
         request_id = raw_request.state.uuid
         set_logging_info(uuid=request_id, user_id=user.id, username=user.username)
@@ -87,6 +90,8 @@ def generate_assistant(raw_request: Request, request: AssistantGeneratorRequest,
             request_id=request_id,
         )
         return result
+    except ServiceAccountBudgetError:
+        raise
     except Exception as e:
         raise ExtendedHTTPException(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -109,6 +114,7 @@ def generate_assistant_prompt(
     Returns assistant name, description, conversation starters, and comprehensive system prompt.
     Automatically includes available datasources from the user's project.
     """
+    validate_model_selection(request.llm_model)
     try:
         request_id = raw_request.state.uuid
         set_logging_info(uuid=request_id, user_id=user.id, username=user.username)
@@ -127,6 +133,8 @@ def generate_assistant_prompt(
             request_id=request_id,
         )
         return result
+    except ServiceAccountBudgetError:
+        raise
     except Exception as e:
         raise ExtendedHTTPException(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -149,6 +157,7 @@ def refine_with_ai(
     """
     Accepts assistant draft fields and returns LLM recommendations and datasource assessments.
     """
+    validate_model_selection(request.llm_model)
     try:
         request_id = raw_request.state.uuid
         set_logging_info(uuid=request_id, user_id=user.id, username=user.username)
@@ -200,8 +209,9 @@ def check_mcp_server(request: MCPServerCheckRequest, user: User = Depends(authen
     """
     Test if MCP server config is valid
     """
+    resolved_server = resolve_mcp_server_for_call(request.mcp_server, request.assistant_id, user, request.skill_id)
     try:
-        success, message = MCPServerTester(request, user).test()
+        success, message = MCPServerTester(request.model_copy(update={"mcp_server": resolved_server}), user).test()
 
         return JSONResponse(status_code=status.HTTP_200_OK, content={"success": success, "message": message})
     except BrokerAuthRequiredException:

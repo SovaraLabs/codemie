@@ -15,19 +15,45 @@
 import asyncio
 
 import pytest
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 from tests.codemie.repository.cli_analytics.support.bounded import bounded_to_itself
+from tests.codemie.repository.cli_analytics.support.grouped_money import fake_cost_money, price_groups
 from tests.codemie.repository.cli_analytics.support.scopes import DETAIL_SCOPE, EXCLUDE_SCOPE
+from tests.codemie.repository.cli_analytics.support.users_reads import install_users_reads
+from codemie.configs.config import config
 from codemie.configs.llm_config import CostConfig
 from codemie.repository.cli_analytics.filters import LocalAnalyticsFilter
-from codemie.repository.cli_analytics.ports import SESSION_PAGE_SORTS, ModelRates
+from codemie.service.analytics.handlers.coding_agent_pricing import CatalogPricer
+from codemie.service.analytics.handlers.session_money import token_counts
+from codemie.repository.cli_analytics.ports import (
+    RollupCost,
+    G_MODEL,
+    G_MODEL_PERSONAL,
+    G_MODEL_ROUTE,
+    G_PERSONAL,
+    G_ROUTE,
+    G_TOTAL,
+    G_USER,
+    G_USER_PERSONAL,
+    G_USER_ROUTE,
+    SESSION_PAGE_SORTS,
+    CostGroup,
+    GroupedMoney,
+    ModelRates,
+    ProjectPage,
+)
+from codemie.service.analytics.handlers.funding_buckets import buckets_from_groups
 from codemie.repository.cli_analytics.scope import ViewerScope
 from codemie.service.analytics.handlers.cli_analytics_handler import (
     LocalAnalyticsHandler,
     _count_dispatch_subtypes,
+    _dispatch_label_and_kind,
+    _group_repositories_into_projects,
     _iso,
+    _served_prompt,
 )
 
 
@@ -66,7 +92,22 @@ def with_window_reads(repo, cost_facts=None, flags=()):
     repo.get_cost_models = AsyncMock(return_value=[model for model, _ in flags])
     repo.get_cost_page = AsyncMock(return_value=(len(ids), list(ids), list(flags)))
     repo.get_framework_page = framework_page_reader([(sid, []) for sid in ids], flags)
+    repo.get_cost_money = window_money(repo)
     return repo
+
+
+def window_money(repo, priced_by_meta=(), unpriced=None):
+    """`get_cost_money` as the window's unpriced settle reads it: every model the request resolved rates for (or the
+    given `unpriced`) is reported unpriced, except `priced_by_meta`, which a session price meta prices (the handler
+    keeps only its own catalog candidates of the answer)."""
+
+    async def get_cost_money(f, rates, buckets=True):
+        names = [r.model for r in rates] if unpriced is None else list(unpriced)
+        unpriced_models = tuple(m for m in names if m not in priced_by_meta)
+        group = CostGroup({}, 0.0, 0.0, 1, unpriced_models, bool(unpriced_models))
+        return GroupedMoney({G_TOTAL: [group]})
+
+    return AsyncMock(side_effect=get_cost_money)
 
 
 def framework_page_reader(window, flags=()):
@@ -121,12 +162,13 @@ COSTLESS_ROW = {
 
 
 @pytest.mark.asyncio
-async def test_costless_session_is_listed_with_zero_cost_and_cost_available_false():
+async def test_costless_session_is_listed_with_zero_cost_and_cost_available_true():
+    """No model usage is a known $0.00 cost, not an unknown one (EPMCDME-17138)."""
     handler = make_handler(cost_facts=[COSTLESS_ROW])
     data, _, _ = await handler.get_sessions(make_filter(), page=0, per_page=20, sort_by="start_time", search=None)
     session = data["sessions"][0]
     assert session["cost_usd"] == 0.0
-    assert session["cost_available"] is False
+    assert session["cost_available"] is True
     assert session["input_tokens"] == 0
     assert handler._repo.get_session_cost_facts.call_args.kwargs["include_costless"] is True
 
@@ -140,6 +182,25 @@ async def test_priced_session_has_cost_available_true():
     with _two_model_catalog():
         data, _, _ = await handler.get_sessions(make_filter(), page=0, per_page=20, sort_by="start_time", search=None)
     assert data["sessions"][0]["cost_available"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_session_with_only_zero_token_rows_is_listed_cost_available_true():
+    """Zero-token (session, model) rows are no usage: the session is a known $0.00 and no model is unpriced."""
+    handler = make_handler(cost_facts=[BASE_COST_ROW])
+    handler._repo.get_session_model_costs = AsyncMock(
+        return_value=[
+            {"session_id": "s1", "model_name": ""},
+            {"session_id": "s1", "model_name": "zero-token-model-xyz", "input_tokens": -5},
+        ]
+    )
+    with _two_model_catalog():
+        data, pricer, _ = await handler.get_sessions(
+            make_filter(), page=0, per_page=20, sort_by="start_time", search=None
+        )
+    assert data["sessions"][0]["cost_available"] is True
+    assert data["sessions"][0]["cost_usd"] == 0.0
+    assert pricer.unpriced == []
 
 
 def _zero_rate_catalog():
@@ -452,6 +513,7 @@ async def test_an_empty_page_reports_no_unpriced_models_on_the_default_sort():
 @pytest.mark.asyncio
 async def test_an_empty_cost_sort_page_still_reports_the_windows_unpriced_models():
     handler = make_handler()
+    handler._repo.get_cost_models = AsyncMock(return_value=[UNPRICED_MODEL])
     handler._repo.get_cost_page = AsyncMock(return_value=(3, [], [(UNPRICED_MODEL, _INPUT_ONLY)]))
     _, pricer, _ = await handler.get_sessions(make_filter(), page=9, per_page=5, sort_by="cost_usd", search=None)
     assert pricer.unpriced == [UNPRICED_MODEL]
@@ -462,6 +524,7 @@ async def test_unpriced_models_come_from_the_viewers_own_sessions_under_own_only
     """Page rows are the viewer's own sessions; the cost sort's flags statement carries the viewer's scope."""
     own = LocalAnalyticsFilter(scope=OWN_SCOPE, start_dt=datetime(2026, 1, 1), end_dt=datetime(2026, 12, 31))
     handler = make_handler(cost_facts=[BASE_COST_ROW])
+    handler._repo.get_cost_models = AsyncMock(return_value=[UNPRICED_MODEL])
     handler._repo.get_cost_page = AsyncMock(return_value=(1, ["s1"], [(UNPRICED_MODEL, _INPUT_ONLY)]))
     _, pricer, _ = await handler.get_sessions(own, page=0, per_page=20, sort_by="cost_usd", search=None)
     flags_filter = handler._repo.get_cost_page.call_args.args[0]
@@ -469,21 +532,51 @@ async def test_unpriced_models_come_from_the_viewers_own_sessions_under_own_only
     assert pricer.unpriced == [UNPRICED_MODEL]
 
 
+@pytest.mark.parametrize("sort_by", ["cost_usd", "start_time"])
 @pytest.mark.asyncio
-async def test_costless_sessions_are_logged_as_a_count_only():
+async def test_a_model_the_session_meta_prices_is_not_unpriced_on_the_sessions_list(sort_by):
+    """The flags judge at the catalog; the window settles its candidates at the effective rates: a model the meta
+    prices is no `unpriced_models` entry (and so no `cost_incomplete`), one nothing prices stays."""
+    handler = make_handler(cost_facts=[BASE_COST_ROW])
+    repo = handler._repo
+    flags = [(UNPRICED_MODEL, _INPUT_ONLY), ("meta-priced-model", _INPUT_ONLY)]
+    repo.get_cost_models = AsyncMock(return_value=[model for model, _ in flags])
+    repo.get_cost_page = AsyncMock(return_value=(1, ["s1"], flags))
+    repo.get_framework_page = framework_page_reader([("s1", [])], flags)
+    repo.get_cost_money = window_money(repo, priced_by_meta=("meta-priced-model",))
+    with _two_model_catalog():
+        _, pricer, _ = await handler.get_sessions(
+            make_filter(), page=0, per_page=1, sort_by=sort_by, search=None, framework="Pure chat"
+        )
+    assert pricer.unpriced == [UNPRICED_MODEL]
+    assert repo.get_cost_money.call_args.kwargs == {"buckets": False}
+
+
+@pytest.mark.asyncio
+async def test_no_catalog_unpriced_model_in_the_flags_reads_no_money_statement():
+    handler = make_handler(cost_facts=[BASE_COST_ROW])
+    repo = handler._repo
+    repo.get_cost_page = AsyncMock(return_value=(1, ["s1"], [("claude-haiku", _INPUT_ONLY)]))
+    repo.get_cost_money = window_money(repo)
+    with _two_model_catalog():
+        _, pricer, _ = await handler.get_sessions(make_filter(), page=0, per_page=1, sort_by="cost_usd", search=None)
+    assert pricer.unpriced == []
+    repo.get_cost_money.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_costless_sessions_are_not_logged_as_cost_unavailable():
+    """No-usage sessions are a known $0.00 (EPMCDME-17138): nothing to log."""
     handler = make_handler(cost_facts=[COSTLESS_ROW, {**COSTLESS_ROW, "session_id": "s3"}])
     with patch("codemie.service.analytics.handlers.cli_analytics_handler.logger") as log:
         await handler.get_sessions(make_filter(), page=0, per_page=20, sort_by="start_time", search=None)
-    message, listed, no_token_rows, unpriced_models = log.info.call_args.args
-    assert (listed, no_token_rows, unpriced_models) == (2, 2, 0)
-    assert "cost_available=false" in message
-    assert "s2" not in str(log.info.call_args) and "dev" not in str(log.info.call_args.args[1:])
+    assert not any("cost_available=false" in str(c.args[0]) for c in log.info.call_args_list)
 
 
 @pytest.mark.parametrize(("sort_by", "framework"), [("cost_usd", None), ("start_time", "Pure chat")])
 @pytest.mark.asyncio
-async def test_costless_log_counts_only_the_listed_page(sort_by, framework):
-    """Three sessions match the window but one is listed: the log says 1, not 3."""
+async def test_costless_sessions_off_and_on_the_page_are_not_logged(sort_by, framework):
+    """Three no-usage sessions match the window and one is listed: none is logged as cost-unavailable."""
     rows = [{**COSTLESS_ROW, "session_id": f"s{n}"} for n in range(3)]
     handler = make_handler(cost_facts=rows[:1])
     handler._repo.get_session_page = AsyncMock(return_value=(3, ["s0"]))
@@ -494,12 +587,12 @@ async def test_costless_log_counts_only_the_listed_page(sort_by, framework):
             make_filter(), page=0, per_page=1, sort_by=sort_by, search=None, framework=framework
         )
     assert (len(data["sessions"]), data["total"]) == (1, 3)
-    assert log.info.call_args.args[1:] == (1, 1, 0)
+    assert not any("cost_available=false" in str(c.args[0]) for c in log.info.call_args_list)
 
 
 @pytest.mark.asyncio
-async def test_totals_only_session_is_not_counted_as_costless_in_the_log():
-    """A session with no cost_daily row but subagent totals rows ends with cost_available=true: not counted."""
+async def test_totals_only_and_no_usage_sessions_are_both_cost_available_and_not_logged():
+    """A session with no cost_daily row but subagent totals rows, and one with no usage: both available."""
     totals_only = {**COSTLESS_ROW, "session_id": "s4"}
     handler = make_handler(cost_facts=[COSTLESS_ROW, totals_only])
     handler._repo.get_session_model_costs = AsyncMock(
@@ -507,8 +600,8 @@ async def test_totals_only_session_is_not_counted_as_costless_in_the_log():
     )
     with patch("codemie.service.analytics.handlers.cli_analytics_handler.logger") as log, _two_model_catalog():
         data, _, _ = await handler.get_sessions(make_filter(), page=0, per_page=20, sort_by="start_time", search=None)
-    assert {s["trace_id"]: s["cost_available"] for s in data["sessions"]} == {"s2": False, "s4": True}
-    assert log.info.call_args.args[1:] == (1, 1, 0)
+    assert {s["trace_id"]: s["cost_available"] for s in data["sessions"]} == {"s2": True, "s4": True}
+    assert not any("cost_available=false" in str(c.args[0]) for c in log.info.call_args_list)
 
 
 @pytest.mark.asyncio
@@ -529,7 +622,10 @@ async def test_unpriced_only_session_is_listed_cost_available_false_with_zero_co
     assert by_id["s5"]["cost_usd"] == 0.0
     assert by_id["s1"]["cost_available"] is True
     assert by_id["s1"]["cost_usd"] == pytest.approx(1.0)
-    assert log.info.call_args.args[1:] == (1, 0, 1)
+    message, unpriced_count = log.info.call_args.args
+    assert "cost_available=false" in message
+    assert unpriced_count == 1
+    assert "s5" not in str(log.info.call_args) and "dev" not in str(log.info.call_args.args[1:])
 
 
 @pytest.mark.asyncio
@@ -767,6 +863,525 @@ async def test_repositories_zero_call_branch_does_not_drag_rate_down():
     assert branches["no-calls"]["tool_success_rate"] == 0.0  # denominator-guarded display, not a vote
 
 
+def _project_groups():
+    """The ranking groups of the page's sessions (project, repository, branch) and their counts."""
+    groups = [
+        {"part": "group", "key": "1", "n": 1, "project_name": "alpha", "repository": "repo-a", "branch": "main", "cost_usd": 1.0},
+        {"part": "group", "key": "2", "n": 1, "project_name": "alpha", "repository": "repo-b", "branch": "dev", "cost_usd": 2.0},
+        {"part": "group", "key": "3", "n": 1, "project_name": None, "repository": "repo-d", "branch": "main", "cost_usd": 0.5},
+    ]  # fmt: skip
+    facts = [
+        {"part": "group", "n": 1, "project_name": "alpha", "repository": "repo-a", "branch": "main",
+         "tool_calls": 1, "tool_calls_success": 0},
+        {"part": "group", "n": 1, "project_name": "alpha", "repository": "repo-b", "branch": "dev",
+         "tool_calls": 3, "tool_calls_success": 3},
+        {"part": "group", "n": 1, "project_name": None, "repository": "repo-d", "branch": "main"},
+    ]  # fmt: skip
+    return groups, facts
+
+
+def _bucket_row(key: str, cost: float, **names) -> dict:
+    route = {"funding_route": "api_based"} if key == "b_route" else {"personal_billed": True}
+    return {"part": "bucket", "key": key, "cost_usd": cost, "session_count": 1, "unpriced_models": [], **route, **names}
+
+
+def _project_page(**overrides) -> ProjectPage:
+    fields = {
+        "total": 4,
+        "project_names": ["alpha", None],
+        "session_ids": ["a1", "a2", "n1"],
+        "unattributed_session_ids": [],
+        "matched_session_ids": None,
+        "model_flags": [],
+    }
+    return ProjectPage(**{**fields, **overrides})
+
+
+def _project_facts():
+    """The facts of the page's sessions, as the restricted detail reads return them."""
+    return [
+        {**BASE_COST_FACT, "session_id": "a1", "repository": "repo-a", "branch": "main", "project_name": "alpha"},
+        {**BASE_COST_FACT, "session_id": "a2", "repository": "repo-b", "branch": "dev", "project_name": "alpha"},
+        {**BASE_COST_FACT, "session_id": "n1", "repository": "repo-d", "branch": "main", "project_name": None},
+    ]
+
+
+def _project_page(**overrides) -> ProjectPage:
+    fields = {
+        "total": 4,
+        "project_names": ["alpha", None],
+        "session_ids": ["a1", "a2", "n1"],
+        "unattributed_session_ids": [],
+        "matched_session_ids": None,
+        "model_flags": [],
+    }
+    return ProjectPage(**{**fields, **overrides})
+
+
+def _project_handler(page: ProjectPage | None = None, facts: list[dict] | None = None):
+    handler = make_repo_handler(_project_facts() if facts is None else facts)
+    repo = handler._repo
+    repo.get_cost_models = AsyncMock(return_value=["m"])
+    repo.get_project_page = AsyncMock(return_value=page or _project_page())
+    repo.get_tool_success_by_session = AsyncMock(
+        return_value=[
+            {"session_id": "a1", "tool_calls": 1, "tool_calls_success": 0},
+            {"session_id": "a2", "tool_calls": 3, "tool_calls_success": 3},
+        ]
+    )
+    return handler
+
+
+def _project_handler(page: ProjectPage | None = None):
+    groups, facts = _project_groups()
+    repo = MagicMock()
+    repo.get_cost_models = AsyncMock(return_value=["m"])
+    repo.get_project_page = AsyncMock(return_value=page or _project_page())
+    repo.get_repository_ranking = AsyncMock(
+        return_value=[*groups, _bucket_row("b_route", 3.0, project_name="alpha", repository="repo-a")]
+    )
+    repo.get_repository_facts = AsyncMock(return_value=facts)
+
+    async def project_buckets(f, rates=(), by_project=True):
+        if by_project:
+            return [_bucket_row("b_route", 3.0, project_name="alpha"), _bucket_row("b_billed", 0.5, project_name="")]
+        return [_bucket_row("b_route", 3.5)]
+
+    repo.get_project_buckets = AsyncMock(side_effect=project_buckets)
+
+    @asynccontextmanager
+    async def bounded():  # the statements are the reader's own here, not derived from per-session ones
+        yield repo
+
+    repo.bounded, repo.materialize_sel = bounded, AsyncMock()
+    return LocalAnalyticsHandler(repo)
+
+
+@pytest.mark.asyncio
+async def test_projects_sum_repositories_and_compute_success_from_counts():
+    handler = _project_handler()
+    data, _ = await handler.get_projects(make_filter(), page=0, per_page=10)
+    alpha = next(p for p in data["rows"] if p["project_name"] == "alpha")
+    assert (alpha["session_count"], alpha["repository_count"]) == (2, 2)
+    assert (alpha["tool_calls"], alpha["tool_calls_success"]) == (4, 3)
+    assert alpha["tool_success_rate"] == 75.0  # 3/4, not the average of 0% and 100%
+    assert {r["repository"] for r in alpha["repositories"]} == {"repo-a", "repo-b"}
+    assert all(r["branches"] for r in alpha["repositories"])
+    assert "_sids" not in alpha and all("_sids" not in r for r in alpha["repositories"])
+    assert alpha["net_lines"] is None  # no lines reported anywhere
+
+
+@pytest.mark.asyncio
+async def test_projects_buckets_come_from_the_grouping_of_their_level():
+    data, _ = await _project_handler().get_projects(make_filter(), page=0, per_page=10)
+    alpha, unattributed = data["rows"]
+    assert alpha["funding"]["api_based"]["cost_usd"] == 3.0
+    assert unattributed["personal_billed"]["cost_usd"] == 0.5  # the unattributed project reads '' in SQL
+    repo_a = next(r for r in alpha["repositories"] if r["repository"] == "repo-a")
+    assert repo_a["funding"]["api_based"]["cost_usd"] == 3.0
+    repo_b = next(r for r in alpha["repositories"] if r["repository"] == "repo-b")
+    assert repo_b["funding"]["api_based"]["session_count"] == 0  # no bucket row: an empty bucket, not a missing key
+    assert data["funding"]["api_based"]["cost_usd"] == 3.5  # the window's totals
+
+
+@pytest.mark.asyncio
+async def test_projects_keep_the_database_order_and_total():
+    # The database put the unattributed project last and counted 4 projects; the page is not re-sorted here.
+    handler = _project_handler(_project_page(project_names=[None, "alpha"], total=7))
+    data, _ = await handler.get_projects(make_filter(), page=1, per_page=2)
+    assert [p["project_name"] for p in data["rows"]] == [None, "alpha"]
+    assert data["pagination"] == {"page": 1, "per_page": 2, "total_count": 7, "has_more": True}
+
+
+@pytest.mark.asyncio
+async def test_projects_page_is_decided_by_the_database_with_the_window_rates():
+    handler = _project_handler()
+    f = make_filter()
+    await handler.get_projects(f, page=3, per_page=5, search="  Alpha ")
+    repo = handler._repo
+    repo.get_cost_models.assert_awaited_once_with(f)
+    (_, page, per_page, rates, search), _ = repo.get_project_page.await_args
+    assert (page, per_page, search) == (3, 5, "Alpha")
+    assert [r.model for r in rates] == ["m"]
+
+
+@pytest.mark.asyncio
+async def test_projects_group_reads_are_restricted_to_the_page_sessions():
+    handler = _project_handler()
+    await handler.get_projects(make_filter(), page=0, per_page=10)
+    repo = handler._repo
+    assert repo.get_repository_ranking.await_args.args[0].session_ids == ["a1", "a2", "n1"]
+    assert repo.get_repository_facts.await_args.args[0].session_ids == ["a1", "a2", "n1"]
+    assert repo.get_repository_ranking.await_args.args[1] is True  # with branches
+    page_buckets, window_buckets = repo.get_project_buckets.await_args_list
+    assert page_buckets.args[0].session_ids == ["a1", "a2", "n1"] and page_buckets.kwargs == {}
+    assert window_buckets.kwargs == {"by_project": False}
+
+
+@pytest.mark.asyncio
+async def test_projects_window_buckets_read_the_whole_window_without_a_search():
+    handler = _project_handler()
+    await handler.get_projects(make_filter(), page=0, per_page=10)
+    assert handler._repo.get_project_buckets.await_args.args[0].session_ids is None
+
+
+@pytest.mark.asyncio
+async def test_projects_window_buckets_read_only_the_matching_sessions_with_a_search():
+    handler = _project_handler(_project_page(matched_session_ids=["a1", "a2", "x9"]))
+    await handler.get_projects(make_filter(), page=0, per_page=10, search="alpha")
+    assert handler._repo.get_project_buckets.await_args.args[0].session_ids == ["a1", "a2", "x9"]
+
+
+@pytest.mark.asyncio
+async def test_projects_blank_search_is_no_search():
+    handler = _project_handler()
+    await handler.get_projects(make_filter(), page=0, per_page=10, search="   ")
+    assert handler._repo.get_project_page.await_args.args[4] is None
+
+
+@pytest.mark.asyncio
+async def test_projects_live_does_not_list_a_model_the_session_meta_prices_as_unpriced():
+    flags = [("meta-priced-model", (True,) * 5), ("uncatalogued-model", (True,) * 5)]
+    page = _project_page(total=2, project_names=[], session_ids=[], model_flags=flags)
+    handler = _project_handler(page)
+    handler._repo.get_cost_money = window_money(
+        handler._repo, priced_by_meta=("meta-priced-model",), unpriced=[m for m, _ in flags]
+    )
+    _, pricer = await handler.get_projects(make_filter(), page=5, per_page=10)
+    assert pricer.unpriced == ["uncatalogued-model"]
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_do_not_list_a_model_the_session_meta_prices_as_unpriced():
+    flags = [("meta-priced-model", (True,) * 5), ("uncatalogued-model", (True,) * 5)]
+    page = _drilldown_page(total=2, project_names=[], session_ids=[], unattributed_session_ids=[], model_flags=flags)
+    handler = _drilldown_handler(page, facts=[])
+    handler._repo.get_cost_money = window_money(
+        handler._repo, priced_by_meta=("meta-priced-model",), unpriced=[m for m, _ in flags]
+    )
+    _, pricer = await handler.get_projects(make_filter(), include_repositories=False, page=5, per_page=10)
+    assert pricer.unpriced == ["uncatalogued-model"]
+
+
+@pytest.mark.asyncio
+async def test_projects_empty_page_reads_no_groups_but_reports_the_window_unpriced_models():
+    page = _project_page(total=2, project_names=[], session_ids=[], model_flags=[("uncatalogued-model", (True,) * 5)])
+    handler = _project_handler(page)
+    handler._repo.get_cost_money = window_money(handler._repo, unpriced=["uncatalogued-model"])
+    data, pricer = await handler.get_projects(make_filter(), page=5, per_page=10)
+    assert data["rows"] == []
+    assert data["pagination"] == {"page": 5, "per_page": 10, "total_count": 2, "has_more": False}
+    handler._repo.get_repository_ranking.assert_not_awaited()
+    handler._repo.get_repository_facts.assert_not_awaited()
+    assert "uncatalogued-model" in pricer.unpriced
+    assert "funding" in data and "personal_billed" in data
+
+
+def test_projects_sort_repositories_by_cost_and_follow_the_given_project_order():
+    def repo(project, name, cost):
+        return {
+            "project_name": project,
+            "repository": name,
+            "session_count": 1,
+            "turns": 1,
+            "cost_usd": cost,
+            "files_changed": 0,
+            "lines_added": None,
+            "lines_removed": None,
+            "tool_calls": 0,
+            "tool_calls_success": 0,
+            "subscription_types": [],
+            "project_origins": [],
+            "_sids": {f"{project}-{name}"},
+        }
+
+    rows = [repo(None, "r0", 99.0), repo("cheap", "r1", 1.0), repo("big", "r2", 5.0), repo("big", "r3", 7.0)]
+    projects = _group_repositories_into_projects(rows, ["big", "cheap", None])
+    assert [p["project_name"] for p in projects] == ["big", "cheap", None]
+    assert projects[0]["cost_usd"] == 12.0
+    assert [r["repository"] for r in projects[0]["repositories"]] == ["r3", "r2"]
+
+
+@pytest.mark.asyncio
+async def test_projects_by_default_keep_the_nested_repositories_and_the_legacy_search():
+    handler = _project_handler()
+    data, _ = await handler.get_projects(make_filter(), page=0, per_page=10, search=" repo-b ")
+    alpha = next(p for p in data["rows"] if p["project_name"] == "alpha")
+    assert {r["repository"] for r in alpha["repositories"]} == {"repo-a", "repo-b"}
+    assert all(r["branches"] for r in alpha["repositories"])
+    # the database matches the repository name too: the legacy statement, not the drill-down one
+    (_, _, _, _, search), kwargs = handler._repo.get_project_page.await_args
+    assert search == "repo-b" and kwargs == {}  # the default statement, not the drill-down one
+
+
+@pytest.mark.asyncio
+async def test_projects_without_branches_null_the_branches_and_keep_every_other_figure_on_the_live_path():
+    """`include_branches=False` makes the response smaller and changes nothing else (the companion UI relies on it)."""
+    with_branches, _ = await _project_handler().get_projects(make_filter(), page=0, per_page=10, include_branches=True)
+    without, _ = await _project_handler().get_projects(make_filter(), page=0, per_page=10, include_branches=False)
+
+    repositories = [r for p in without["rows"] for r in p["repositories"]]
+    assert repositories and all(r["branches"] is None for r in repositories)
+    assert all(r["branches"] for p in with_branches["rows"] for r in p["repositories"])  # the default keeps them
+
+    def stripped(data):
+        return {
+            **data,
+            "rows": [
+                {**p, "repositories": [{k: v for k, v in r.items() if k != "branches"} for r in p["repositories"]]}
+                for p in data["rows"]
+            ],
+        }
+
+    assert stripped(without) == stripped(with_branches)
+
+
+@pytest.mark.asyncio
+async def test_projects_with_include_repositories_false_carry_no_repositories():
+    handler = _drilldown_handler()
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10)
+    assert all("repositories" not in p and p["repository_count"] >= 1 for p in data["rows"])
+
+
+def _drilldown_page(**overrides) -> ProjectPage:
+    fields = {
+        "total": 1,
+        "project_names": ["alpha"],
+        "session_ids": ["a1", "a2"],
+        "unattributed_session_ids": ["n1"],
+        "matched_session_ids": None,
+        "model_flags": [],
+    }
+    return ProjectPage(**{**fields, **overrides})
+
+
+def _drilldown_handler(page: ProjectPage | None = None, facts: list[dict] | None = None):
+    handler = make_repo_handler(_project_facts() if facts is None else facts)
+    repo = handler._repo
+    repo.get_cost_models = AsyncMock(return_value=["m"])
+    repo.get_project_page = AsyncMock(return_value=page or _drilldown_page())
+    repo.get_tool_success_by_session = AsyncMock(
+        return_value=[
+            {"session_id": "a1", "tool_calls": 1, "tool_calls_success": 0},
+            {"session_id": "a2", "tool_calls": 3, "tool_calls_success": 3},
+        ]
+    )
+    return handler
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_sum_repositories_and_compute_success_from_counts():
+    handler = _drilldown_handler()
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10)
+    alpha = next(p for p in data["rows"] if p["project_name"] == "alpha")
+    assert (alpha["session_count"], alpha["repository_count"]) == (2, 2)
+    assert (alpha["tool_calls"], alpha["tool_calls_success"]) == (4, 3)
+    assert alpha["tool_success_rate"] == 75.0  # 3/4, not the average of 0% and 100%
+    assert "repositories" not in alpha and "_sids" not in alpha
+    assert alpha["net_lines"] is None  # no lines reported anywhere
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_keep_the_database_order_and_total():
+    # The database ranked the named projects; the page is not re-sorted here and the null row waits for the last page.
+    handler = _drilldown_handler(_drilldown_page(project_names=["alpha"], total=7, unattributed_session_ids=[]))
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=1, per_page=2)
+    assert [p["project_name"] for p in data["rows"]] == ["alpha"]
+    assert data["pagination"] == {"page": 1, "per_page": 2, "total_count": 7, "has_more": True}
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_append_the_null_row_last_on_the_last_page_and_count_named_rows_only():
+    handler = _drilldown_handler()
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10)
+    assert [p["project_name"] for p in data["rows"]] == ["alpha", None]
+    assert data["pagination"] == {"page": 0, "per_page": 10, "total_count": 1, "has_more": False}
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_only_null_group_gives_that_row_with_total_zero():
+    handler = _drilldown_handler(_drilldown_page(total=0, project_names=[], session_ids=[]), facts=_project_facts()[2:])
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10)
+    assert [p["project_name"] for p in data["rows"]] == [None]
+    assert data["pagination"]["total_count"] == 0 and data["pagination"]["has_more"] is False
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_page_beyond_the_last_gives_no_rows():
+    handler = _drilldown_handler(_drilldown_page(total=1, session_ids=[], unattributed_session_ids=[]))
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=4, per_page=10)
+    assert data["rows"] == []
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_search_never_carries_the_null_row():
+    # The database returns no unattributed sessions under a search, so none are read.
+    page = _drilldown_page(matched_session_ids=["a1", "a2"], unattributed_session_ids=[])
+    handler = _drilldown_handler(page, facts=_project_facts()[:2])
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10, search="alpha")
+    assert [p["project_name"] for p in data["rows"]] == ["alpha"]
+    handler._repo.get_project_page.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_page_is_decided_by_the_database_with_the_window_rates():
+    handler = _drilldown_handler()
+    f = make_filter()
+    await handler.get_projects(f, include_repositories=False, page=3, per_page=5, search="  Alpha ")
+    repo = handler._repo
+    repo.get_cost_models.assert_awaited_once_with(f)
+    (_, page, per_page, rates, search), kwargs = repo.get_project_page.await_args
+    assert (page, per_page, search) == (3, 5, "Alpha")
+    assert kwargs == {"drilldown": True}
+    assert [r.model for r in rates] == ["m"]
+
+
+_PER_SESSION_READS = (
+    "get_session_cost_facts",
+    "get_turns_by_session",
+    "get_file_facts_by_session",
+    "get_tool_success_by_session",
+    "get_lines_by_session",
+    "get_session_model_costs",
+)
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_read_no_per_session_fact_and_build_no_repository_rows():
+    handler = _drilldown_handler()
+    repo = handler._repo
+    repo.get_project_totals = AsyncMock(
+        return_value=[
+            {
+                "project_name": "alpha",
+                "session_count": 2,
+                "turns": 5,
+                "cost_usd": 1.5,
+                "files_changed": 3,
+                "lines_added": None,
+                "lines_removed": None,
+                "tool_calls": 4,
+                "tool_calls_success": 3,
+                "subscription_types": ["api"],
+                "project_origins": ["none"],
+                "repository_count": 2,
+                "session_ids": ["a1", "a2"],
+            }
+        ]
+    )
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10)
+
+    for name in _PER_SESSION_READS:
+        getattr(repo, name).assert_not_called()
+    repo.get_project_totals.assert_awaited_once()
+    totals_filter = repo.get_project_totals.await_args.args[0]
+    assert sorted(totals_filter.session_ids) == ["a1", "a2", "n1"]
+    assert [r.model for r in repo.get_project_totals.await_args.args[1]] == ["m"]
+    (alpha,) = data["rows"]
+    assert (alpha["cost_usd"], alpha["tool_success_rate"], alpha["repository_count"]) == (1.5, 75.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_with_an_empty_page_read_no_totals():
+    handler = _drilldown_handler(_drilldown_page(total=1, session_ids=[], unattributed_session_ids=[]))
+    handler._repo.get_project_totals = AsyncMock(return_value=[])
+    data, _ = await handler.get_projects(make_filter(), include_repositories=False, page=4, per_page=10)
+
+    assert data["rows"] == []
+    handler._repo.get_project_totals.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_default_projects_never_read_the_drilldown_totals():
+    handler = _project_handler()
+    handler._repo.get_project_totals = AsyncMock(return_value=[])
+    await handler.get_projects(make_filter(), page=0, per_page=10)
+
+    handler._repo.get_project_totals.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_detail_reads_are_restricted_to_the_page_sessions():
+    handler = _drilldown_handler()
+    await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10)
+    detail_filter = handler._repo.get_session_cost_facts.await_args.args[0]
+    assert sorted(detail_filter.session_ids) == ["a1", "a2", "n1"]
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_window_buckets_read_the_whole_window_without_a_search():
+    handler = _drilldown_handler()
+    f = make_filter()
+    await handler.get_projects(f, include_repositories=False, page=0, per_page=10)
+    assert handler._repo.get_session_funding_costs.await_args.args[0].session_ids is None
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_window_buckets_read_only_the_matching_sessions_with_a_search():
+    handler = _drilldown_handler(_drilldown_page(matched_session_ids=["a1", "a2", "x9"]))
+    await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10, search="alpha")
+    assert handler._repo.get_session_funding_costs.await_args.args[0].session_ids == ["a1", "a2", "x9"]
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_blank_search_is_no_search():
+    handler = _drilldown_handler()
+    await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10, search="   ")
+    assert handler._repo.get_project_page.await_args.args[4] is None
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_empty_page_reads_no_details_but_reports_the_window_unpriced_models():
+    page = _drilldown_page(
+        total=2,
+        project_names=[],
+        session_ids=[],
+        unattributed_session_ids=[],
+        model_flags=[("uncatalogued-model", (True,) * 5)],
+    )
+    handler = _drilldown_handler(page, facts=[])
+    handler._repo.get_cost_money = window_money(handler._repo, unpriced=["uncatalogued-model"])
+    data, pricer = await handler.get_projects(make_filter(), include_repositories=False, page=5, per_page=10)
+    assert data["rows"] == []
+    assert data["pagination"] == {"page": 5, "per_page": 10, "total_count": 2, "has_more": False}
+    handler._repo.get_session_cost_facts.assert_not_awaited()
+    assert "uncatalogued-model" in pricer.unpriced
+    assert "funding" in data and "personal_billed" in data
+
+
+def test_drilldown_projects_roll_up_follow_the_given_project_order_and_carry_no_repositories():
+    def repo(project, name, cost):
+        return {
+            "project_name": project,
+            "repository": name,
+            "session_count": 1,
+            "turns": 1,
+            "cost_usd": cost,
+            "files_changed": 0,
+            "lines_added": None,
+            "lines_removed": None,
+            "tool_calls": 0,
+            "tool_calls_success": 0,
+            "subscription_types": [],
+            "project_origins": [],
+            "_sids": {f"{project}-{name}"},
+        }
+
+    rows = [repo(None, "r0", 99.0), repo("cheap", "r1", 1.0), repo("big", "r2", 5.0), repo("big", "r3", 7.0)]
+    projects = _group_repositories_into_projects(rows, ["big", "cheap", None], include_repositories=False)
+    assert [p["project_name"] for p in projects] == ["big", "cheap", None]
+    assert projects[0]["cost_usd"] == 12.0 and projects[0]["repository_count"] == 2
+    assert all("repositories" not in p for p in projects)
+
+
+@pytest.mark.asyncio
+async def test_drilldown_projects_search_is_a_project_name_search_only():
+    handler = _drilldown_handler()
+    await handler.get_projects(make_filter(), include_repositories=False, page=0, per_page=10, search="repo-b")
+    # The match itself is the database's: only the trimmed term is handed over, never a repository filter.
+    assert handler._repo.get_project_page.await_args.args[4] == "repo-b"
+
+
 @pytest.mark.parametrize(
     ("calls", "success", "expected_pct"),
     [
@@ -847,7 +1462,7 @@ async def test_is_unattributed_false_delegates_to_repository():
 
 @pytest.mark.asyncio
 async def test_repositories_search_delegates_to_repository():
-    """search param must be forwarded to get_session_cost_facts; handler does not filter in-memory."""
+    """search param must be forwarded to the reader's ranking and facts statements; handler does not filter in-memory."""
     cost_facts = [
         {**BASE_COST_FACT, "session_id": "s1", "repository": "codemie", "branch": "main"},
     ]
@@ -862,12 +1477,13 @@ async def test_repositories_search_delegates_to_repository():
     handler = LocalAnalyticsHandler(bounded_to_itself(repo))
 
     await handler.get_repositories(make_filter(), page=0, per_page=50, include_branches=False, search="codem")
-    repo.get_session_cost_facts.assert_called_once_with(ANY, search="codem", include_costless=True)
+    repo.get_repository_ranking.assert_called_once_with(ANY, False, "codem", ANY, 0, 50, unattributed_last=False)
+    repo.get_repository_facts.assert_called_once_with(ANY, False, "codem", ["codemie"], unattributed=False)
 
 
 @pytest.mark.asyncio
 async def test_repositories_search_none_delegates_to_repository():
-    """None search must be forwarded to get_session_cost_facts with search=None."""
+    """None search must be forwarded to the reader's ranking and facts statements as search=None."""
     cost_facts = [
         {**BASE_COST_FACT, "session_id": "s1", "repository": "codemie", "branch": "main"},
         {**BASE_COST_FACT, "session_id": "s2", "repository": None, "branch": None},
@@ -883,7 +1499,8 @@ async def test_repositories_search_none_delegates_to_repository():
     handler = LocalAnalyticsHandler(bounded_to_itself(repo))
 
     await handler.get_repositories(make_filter(), page=0, per_page=50, include_branches=False, search=None)
-    repo.get_session_cost_facts.assert_called_once_with(ANY, search=None, include_costless=True)
+    repo.get_repository_ranking.assert_called_once_with(ANY, False, None, ANY, 0, 50, unattributed_last=False)
+    repo.get_repository_facts.assert_called_once_with(ANY, False, None, ["codemie"], unattributed=True)
 
 
 @pytest.mark.asyncio
@@ -1137,13 +1754,24 @@ async def test_get_session_detail_tokens_include_totals_only_subagent_rows():
 
 
 @pytest.mark.asyncio
-async def test_get_session_detail_without_model_rows_reports_cost_available_false():
+async def test_get_session_detail_without_model_rows_reports_cost_available_true():
     handler = _priced_detail_handler([])
 
     detail, _, _ = await _priced(handler.get_session_detail("s1", scope=DETAIL_SCOPE))
 
     assert detail["cost_usd"] == 0.0
-    assert detail["cost_available"] is False
+    assert detail["cost_available"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_session_detail_with_only_zero_token_rows_reports_cost_available_true():
+    handler = _priced_detail_handler([{"model_name": ""}, {"model_name": "zero-token-model-xyz", "input_tokens": -5}])
+
+    detail, unpriced, _ = await _priced(handler.get_session_detail("s1", scope=DETAIL_SCOPE))
+
+    assert detail["cost_usd"] == 0.0
+    assert detail["cost_available"] is True
+    assert unpriced == []
 
 
 @pytest.mark.asyncio
@@ -1184,6 +1812,40 @@ async def test_get_session_detail_unpriced_model_contributes_zero_without_breaki
     assert unpriced == ["definitely-not-a-real-model-xyz-9999"]
     assert detail["cost_usd"] == pytest.approx(26.96510036, abs=1e-9)
     assert detail["cache_read_cost_usd"] == pytest.approx(8.87843836, abs=1e-9)
+
+
+@pytest.mark.asyncio
+async def test_get_session_detail_hook_only_request_is_priced_and_carries_the_ac4_fields():
+    """A hook-only request (dotted Claude id, cache write, thinking tokens) is priced at the catalog, not at $0;
+    an unknown model on one is reported as unpriced."""
+    request = {
+        "timestamp": datetime(2026, 1, 1, 0, 1),
+        "event_type": "api_request",
+        "model_name": "claude-opus-5.5",
+        "input_tokens": 1_000,
+        "output_tokens": 500,
+        "cache_read_tokens": 2_000,
+        "cache_creation_tokens": 300,
+        "cache_creation_5m_tokens": 200,
+        "cache_creation_1h_tokens": 100,
+        "reasoning_tokens": 120,
+        "tool_name": "",
+    }
+    unknown = request | {"model_name": "definitely-not-a-real-model-xyz-9999", "reasoning_tokens": None}
+    handler = _priced_detail_handler([], events=[request, unknown])
+
+    detail, unpriced, _ = await _priced(handler.get_session_detail("s1", scope=DETAIL_SCOPE))
+
+    priced, unknown_event = detail["events"]
+
+    async def catalog_price() -> float:
+        return CatalogPricer().price("claude-opus-5.5", token_counts(request))
+
+    assert priced["cost_usd"] > 0
+    assert priced["cost_usd"] == pytest.approx(await _priced(catalog_price()))
+    assert (priced["cache_creation_tokens"], priced["reasoning_tokens"]) == (300, 120)
+    assert unknown_event["cost_usd"] == 0 and unknown_event["reasoning_tokens"] is None
+    assert unpriced == ["definitely-not-a-real-model-xyz-9999"]
 
 
 @pytest.mark.asyncio
@@ -1356,96 +2018,79 @@ def test_skill_dispatch_ignores_subagent_duration_ms():
 
 
 def test_forked_skill_command_dispatch_uses_real_duration_ms():
-    """A forked skill (skill-tagged agent.subagent.start) is a "command"-kind row whose real_duration_ms
+    """A forked skill (skill-tagged agent.subagent.start) started by slash is a skill row whose real_duration_ms
     mirrors subagent_duration_ms at the SQL layer; the handler reads
     real_duration_ms for this kind unchanged, so duration_ms must reflect the forked skill's own run
-    time, not render as the free, instant row a main-thread slash command legitimately is."""
+    time, not render as the free, instant row a main-thread slash-started skill legitimately is."""
     rows = [
         _dispatch_row(skill_name="code-review", duration_ms=0, real_duration_ms=180_000)
         | {"is_slash_command": True, "subagent_duration_ms": 180_000}
     ]
     result = LocalAnalyticsHandler._build_dispatches(rows, datetime(2026, 1, 1, 0, 0, 0), 300_000, 3.5)
-    command = next(d for d in result if d["kind"] == "command")
-    assert command["duration_ms"] == 180_000
+    skill = next(d for d in result if d["kind"] == "skill")
+    assert skill["duration_ms"] == 180_000
 
 
 def test_main_thread_slash_command_dispatch_stays_instant():
-    """A main-thread slash command (no fork, no agentId) has real_duration_ms 0 and no
+    """A main-thread slash-started skill (no fork, no agentId) has real_duration_ms 0 and no
     subagent_duration_ms at the SQL layer: it must still render as the free, instant row it is."""
     rows = [
         _dispatch_row(skill_name="code-review", duration_ms=0, real_duration_ms=0)
         | {"is_slash_command": True, "subagent_duration_ms": None}
     ]
     result = LocalAnalyticsHandler._build_dispatches(rows, datetime(2026, 1, 1, 0, 0, 0), 300_000, 0.0)
-    command = next(d for d in result if d["kind"] == "command")
-    assert command["duration_ms"] == 0
+    skill = next(d for d in result if d["kind"] == "skill")
+    assert skill["duration_ms"] == 0
 
 
 @pytest.mark.parametrize("real_duration_ms", [0, 4000])
 def test_a_slash_command_at_the_session_end_keeps_its_duration(real_duration_ms):
-    """A command dispatched at the session's last event cannot be clamped: it keeps its known duration, 0 included."""
+    """A slash-started skill dispatched at the session's last event cannot be clamped: it keeps its known duration, 0 included."""
     rows = [
         _dispatch_row(skill_name="code-review", duration_ms=0, real_duration_ms=real_duration_ms, offset_s=300)
         | {"is_slash_command": True}
     ]
     result = LocalAnalyticsHandler._build_dispatches(rows, datetime(2026, 1, 1, 0, 0, 0), 300_000, 0.0)
-    command = next(d for d in result if d["kind"] == "command")
-    assert command["duration_ms"] == real_duration_ms
+    skill = next(d for d in result if d["kind"] == "skill")
+    assert skill["duration_ms"] == real_duration_ms
+
+
+def test_a_slash_started_skill_row_is_a_skill_dispatch():
+    """EPMCDME-17201: a skill started by a slash command is a skill, not a "command" row."""
+    row = {"skill_name": "code-review", "is_slash_command": 1}
+    assert _dispatch_label_and_kind(row, {}, {}) == ("skill · code-review", "skill")
+
+
+@pytest.mark.parametrize("is_slash_command", [0, 1])
+def test_a_skill_tool_row_and_a_slash_started_row_get_the_same_kind(is_slash_command):
+    row = {"skill_name": "sdlc-standard", "is_slash_command": is_slash_command}
+    assert _dispatch_label_and_kind(row, {}, {}) == ("skill · sdlc-standard", "skill")
+
+
+def test_an_agent_row_stays_an_agent_even_when_it_carries_the_slash_flag():
+    row = {"subagent_type": "Explore", "skill_name": "x", "is_slash_command": 1}
+    assert _dispatch_label_and_kind(row, {"Explore": 1}, {}) == ("agent · Explore", "agent")
+
+
+def test_a_row_with_neither_skill_nor_agent_is_not_a_dispatch():
+    row = {"skill_name": "", "subagent_type": "", "is_slash_command": 1}
+    assert _dispatch_label_and_kind(row, {}, {}) is None
+
+
+def test_slash_started_and_skill_tool_skills_are_both_skill_bars():
+    rows = [
+        _dispatch_row(skill_name="forkme") | {"is_slash_command": True},
+        _dispatch_row(skill_name="viatool", offset_s=20) | {"is_slash_command": False},
+    ]
+    result = LocalAnalyticsHandler._build_dispatches(rows, datetime(2026, 1, 1, 0, 0, 0), 300_000, 1.0)
+    kinds = sorted((d["label"], d["kind"]) for d in result if d["kind"] != "session")
+    assert kinds == [("skill · forkme", "skill"), ("skill · viatool", "skill")]
 
 
 def test_a_skill_in_a_zero_length_session_keeps_its_duration():
     rows = [_dispatch_row(skill_name="probe-skill", real_duration_ms=2500, offset_s=0)]
     result = LocalAnalyticsHandler._build_dispatches(rows, datetime(2026, 1, 1, 0, 0, 0), 0, 0.0)
     assert next(d for d in result if d["kind"] == "skill")["duration_ms"] == 2500
-
-
-def test_dead_sessions_counts_a_session_with_no_successful_file_change_as_dead():
-    """A priced session whose only file touches were rejected/failed (files_changed == 0, once
-    rollups.py/reader.py gate it on success) must be classified dead with its cost wasted
-    (EPMCDME-15583)."""
-    session_money = {"s1": 2.0}
-    files_by_session = {"s1": {"files_changed": 0}}
-    dead, wasted = LocalAnalyticsHandler._dead_sessions(session_money, files_by_session)
-    assert dead == 1
-    assert wasted == 2.0
-
-
-def test_dead_sessions_excludes_a_session_with_a_successful_file_change():
-    """A priced session with at least one genuinely successful Write/Edit (files_changed == 1)
-    must not be classified dead, even though other calls in the session may have been rejected
-    or failed."""
-    session_money = {"s1": 2.0}
-    files_by_session = {"s1": {"files_changed": 1}}
-    dead, wasted = LocalAnalyticsHandler._dead_sessions(session_money, files_by_session)
-    assert dead == 0
-    assert wasted == 0.0
-
-
-def test_dead_sessions_counts_a_prompt_only_session_as_dead():
-    """A priced session with no tool-call rows at all (prompt-only - no entry in files_by_session,
-    not just files_changed == 0) must still be classified dead with its cost wasted (EPMCDME-15448)."""
-    session_money = {"s1": 2.0}
-    files_by_session: dict[str, dict] = {}
-    dead, wasted = LocalAnalyticsHandler._dead_sessions(session_money, files_by_session)
-    assert dead == 1
-    assert wasted == 2.0
-
-
-def test_dead_sessions_counts_a_read_only_session_as_dead():
-    """A priced session that only read files (successfully or not) produces files_changed == 0,
-    same as the rejected/failed-write case - a Read is never written/edited (EPMCDME-15448), so
-    this must be classified dead with its cost wasted."""
-    session_money = {"s1": 0.0426152}
-    files_by_session = {"s1": {"files_changed": 0}}
-    dead, wasted = LocalAnalyticsHandler._dead_sessions(session_money, files_by_session)
-    assert dead == 1
-    assert wasted == 0.0426152
-
-
-def test_dead_sessions_counts_a_priced_session_with_no_files_changed():
-    dead, wasted = LocalAnalyticsHandler._dead_sessions({"s1": 2.0}, {"s1": {"files_changed": 0}})
-    assert dead == 1
-    assert wasted == 2.0
 
 
 def test_subtypes_count_only_the_agent_rows_the_reader_returns():
@@ -1458,61 +2103,25 @@ def test_subtypes_count_only_the_agent_rows_the_reader_returns():
     assert _count_dispatch_subtypes(rows) == {"Explore": 1, "Plan": 1}
 
 
-def _users_repo(user_rows):
+def _users_repo(user_rows, avg=None):
     repo = MagicMock()
-    for name in (
-        "get_users_daily_activity",
-        "get_users_last_active",
-        "get_lines_by_user",
-        "get_turns_by_session",
-        "get_file_facts_by_session",
-        "get_tool_success_by_session",
-        "get_session_model_costs",
-        "get_session_funding_costs",
-    ):
-        setattr(repo, name, AsyncMock(return_value=[]))
-    repo.get_users = AsyncMock(return_value=user_rows)
-    repo.get_session_durations = AsyncMock(
-        return_value=[
-            {"session_id": "s1", "duration_ms": 1000},
-            {"session_id": "s2", "duration_ms": 3000},
-            {"session_id": "s3", "duration_ms": 50000},
-        ]
-    )
-    return repo
+    install_users_reads(repo, user_rows, avg=avg)
+    return bounded_to_itself(repo)
 
 
 @pytest.mark.asyncio
-async def test_get_users_avg_duration_only_priced_sessions():
-    repo = _users_repo([{"developer_name": "dev", "session_ids": ["s1", "s2"]}])
-    result, _ = await LocalAnalyticsHandler(bounded_to_itself(repo)).get_users(make_filter(), page=None, per_page=None)
+async def test_get_users_reports_the_windows_average_duration():
+    """The reader's window mean (unknown durations skipped there) is the response figure, whatever the page."""
+    repo = _users_repo([{"developer_name": "dev"}], avg=2000)
+    result, _ = await LocalAnalyticsHandler(repo).get_users(make_filter(), page=None, per_page=None)
     assert result["avg_session_duration_ms"] == 2000
 
 
 @pytest.mark.asyncio
-async def test_get_users_avg_duration_none_when_no_priced_sessions():
+async def test_get_users_avg_duration_none_when_no_known_duration():
     repo = _users_repo([])
-    result, _ = await LocalAnalyticsHandler(bounded_to_itself(repo)).get_users(make_filter(), page=None, per_page=None)
-    assert result["avg_session_duration_ms"] is None
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("durations", "expected"),
-    [
-        ([1000, 3000, None], 2000),  # an unknown end is skipped, not averaged in as 0
-        ([0, 3000, None], 1500),  # a genuine zero stays in the denominator
-        ([None, None, None], None),  # nothing known -> no average
-    ],
-)
-async def test_get_users_avg_duration_skips_unknown_durations(durations, expected):
-    repo = _users_repo([{"developer_name": "dev", "session_ids": ["s1", "s2", "s3"]}])
-    repo.get_session_durations = AsyncMock(
-        return_value=[{"session_id": f"s{n}", "duration_ms": d} for n, d in enumerate(durations, 1)]
-        + [{"session_id": "other", "duration_ms": 90000}]  # not listed: never part of the average
-    )
     result, _ = await LocalAnalyticsHandler(repo).get_users(make_filter(), page=None, per_page=None)
-    assert result["avg_session_duration_ms"] == expected
+    assert result["avg_session_duration_ms"] is None
 
 
 def test_iso_attaches_utc_to_naive_datetime():
@@ -1560,24 +2169,8 @@ async def test_rows_with_developer_name_also_carry_user_email() -> None:
 
     email = "dev@example.com"
     repo = MagicMock()
-    repo.get_users = AsyncMock(
-        return_value=[
-            {
-                "developer_name": email,
-                "session_count": 1,
-                "input_tokens": 1,
-                "output_tokens": 1,
-                "cache_read_tokens": 0,
-                "cache_creation_tokens": 0,
-                "cost_usd": 1.0,
-                "session_ids": [],
-            }
-        ]
-    )
+    install_users_reads(repo, [{"developer_name": email, "session_count": 1}])
     for name in (
-        "get_users_daily_activity",
-        "get_users_last_active",
-        "get_lines_by_user",
         "get_turns_by_session",
         "get_file_facts_by_session",
         "get_tool_success_by_session",
@@ -1597,7 +2190,8 @@ async def test_rows_with_developer_name_also_carry_user_email() -> None:
         "get_class_lists",
     ):
         setattr(repo, name, AsyncMock(return_value=[]))
-    repo.get_cost_by_user = AsyncMock(return_value=[{"developer_name": email, "session_ids": ["s1"]}])
+    repo.get_cost_by_user = AsyncMock(return_value=[{"developer_name": email}])
+    repo.get_cost_money = fake_cost_money([])
     repo.get_session_cost_facts = AsyncMock(return_value=[{**BASE_COST_ROW, "developer_name": email}])
     repo.get_session_page = page_reader([BASE_COST_ROW])
     with_window_reads(repo)
@@ -1780,6 +2374,17 @@ def make_detail_handler(meta_row):
     repo.get_session_detail_model_costs = AsyncMock(return_value=[])
     repo.get_skill_names_by_session = AsyncMock(return_value=[{"skill_names": []}])
     return LocalAnalyticsHandler(bounded_to_itself(repo))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active_ms", [None, 0, 13_221])
+async def test_session_detail_distinguishes_unreported_active_time_from_measurements(active_ms):
+    handler = make_detail_handler({"session_id": "s1"})
+    handler._repo.get_session_detail_scalars = AsyncMock(return_value=[{"active_ms": active_ms}])
+
+    detail, _, _ = await handler.get_session_detail("s1", scope=DETAIL_SCOPE)
+
+    assert detail["active_ms"] == active_ms
 
 
 @pytest.mark.asyncio
@@ -2003,8 +2608,15 @@ def _money_handler(model_rows, **overrides):
         setattr(repo, name, AsyncMock(return_value=[]))
     repo.get_session_model_costs = AsyncMock(return_value=model_rows)
     repo.get_session_funding_costs = AsyncMock(return_value=[])
+    user_rows = overrides.pop("get_users", None)
     for name, rows in overrides.items():
         setattr(repo, name, AsyncMock(return_value=rows))
+    repo.get_cost_models = AsyncMock(return_value=[])
+    sessions = {sid: u["developer_name"] for u in overrides.get("get_cost_by_user", []) for sid in u["session_ids"]}
+    repo.get_cost_money = fake_cost_money(model_rows, sessions or None)
+    if user_rows is not None:  # the users' own money is priced from the sessions their rows list
+        by_session = {sid: u["developer_name"] for u in user_rows for sid in u.get("session_ids", [])}
+        install_users_reads(repo, user_rows, money=lambda: price_groups(model_rows, by_session))
     return LocalAnalyticsHandler(bounded_to_itself(repo))
 
 
@@ -2117,6 +2729,8 @@ async def test_repositories_and_sessions_price_only_the_sessions_they_return():
         get_cost_page=(1, ["s-opus"], [("claude-opus-5-5", (True,) * 5), ("mystery-model", (True,) * 5)]),
     )
 
+    # The window money statement prices every session of the window, the unlisted one included.
+    session_handler._repo.get_cost_money = window_money(session_handler._repo, unpriced=["mystery-model"])
     repos, repo_pricer = await _priced(repo_handler.get_repositories(make_filter(), 0, 20, False, search="repo"))
     sessions, session_pricer, _ = await _priced(
         session_handler.get_sessions(make_filter(), 0, 20, "cost_usd", "parser")
@@ -2319,6 +2933,139 @@ async def test_efficiency_worst_session_prompt_is_truncated_after_cleaning():
     assert len(worst) == _PROMPT_PREVIEW_LEN and worst.startswith(_CLEAN)
 
 
+# ── EPMCDME-17317: Desktop's own auto-title must not be served as the prompt ─
+
+
+@pytest.mark.parametrize("entrypoint", ["claude-desktop", "claude-desktop-3p", "local-agent", "remote_cowork"])
+def test_a_desktop_entrypoint_ignores_the_title(entrypoint):
+    assert _served_prompt("Auto Name", "first prompt", "repo", "branch", entrypoint) == "first prompt"
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "codemie-cli", None, "", "   "])
+def test_a_non_desktop_or_blank_entrypoint_keeps_the_title(entrypoint):
+    assert _served_prompt("My Name", "first prompt", "repo", "branch", entrypoint) == "My Name"
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        "Claude-Desktop",
+        "CLAUDE-DESKTOP-3P",
+        " local-agent ",
+        "Local-Agent\n",
+        "\tclaude-desktop\t",
+        "LOCAL-AGENT",
+        " Remote_Cowork ",
+        "REMOTE_COWORK\n",
+    ],
+)
+def test_a_desktop_entrypoint_with_stray_case_or_whitespace_still_ignores_the_title(entrypoint):
+    """CR-002: a client sending different casing or stray whitespace than the four canonical literals must
+    not bypass the exclusion."""
+    assert _served_prompt("Auto Name", "first prompt", "repo", "branch", entrypoint) == "first prompt"
+
+
+@pytest.mark.asyncio
+async def test_a_code_tab_session_falls_back_to_its_first_prompt():
+    (row,) = await _served_sessions(
+        {
+            "prompt": "Hey Desktop claude hey...",
+            "session_title": "Hello world text and PDF",
+            "entrypoint": "claude-desktop",
+        }
+    )
+    assert row["prompt"] == "Hey Desktop claude hey..."
+
+
+@pytest.mark.asyncio
+async def test_a_cowork_session_falls_back_to_its_first_prompt():
+    (row,) = await _served_sessions(
+        {
+            "prompt": "hey cowork, run a few skill and subagents...",
+            "session_title": "Helloworld.txt to PDF",
+            "entrypoint": "local-agent",
+        }
+    )
+    assert row["prompt"] == "hey cowork, run a few skill and subagents..."
+
+
+@pytest.mark.asyncio
+async def test_a_cloud_cowork_session_falls_back_to_its_first_prompt():
+    """remote_cowork (cloud-hosted Cowork, distinct from the local-VM local-agent) confirmed live off a
+    running Desktop build after disconnecting it from a gateway proxy."""
+    (row,) = await _served_sessions(
+        {
+            "prompt": "hey",
+            "session_title": "New conversation",
+            "entrypoint": "remote_cowork",
+        }
+    )
+    assert row["prompt"] == "hey"
+
+
+@pytest.mark.asyncio
+async def test_a_codemie_claude_session_keeps_its_explicit_title():
+    (row,) = await _served_sessions(
+        {"prompt": "first words", "session_title": "Release plan", "entrypoint": "codemie-claude"}
+    )
+    assert row["prompt"] == "Release plan"
+
+
+@pytest.mark.asyncio
+async def test_session_detail_ignores_a_desktop_titled_session():
+    handler = make_detail_handler(
+        {
+            "session_id": "s1",
+            "prompt": "first words",
+            "session_title": "Hello world text and PDF",
+            "entrypoint": "claude-desktop",
+        }
+    )
+    detail, _, _ = await handler.get_session_detail("s1", scope=DETAIL_SCOPE)
+    assert detail["prompt"] == "first words"
+
+
+@pytest.mark.asyncio
+async def test_session_detail_ignores_a_cowork_titled_session():
+    """CR-004: Cowork's own entrypoint (local-agent), not just the Code tab's, must be excluded here too."""
+    handler = make_detail_handler(
+        {
+            "session_id": "s1",
+            "prompt": "hey cowork, run a few skill and subagents...",
+            "session_title": "Helloworld.txt to PDF",
+            "entrypoint": "local-agent",
+        }
+    )
+    detail, _, _ = await handler.get_session_detail("s1", scope=DETAIL_SCOPE)
+    assert detail["prompt"] == "hey cowork, run a few skill and subagents..."
+
+
+@pytest.mark.asyncio
+async def test_efficiency_worst_session_prompt_ignores_a_desktop_titled_session():
+    row = {**BASE_COST_ROW, "cache_read_tokens": 1000, "api_call_count": 10}
+    row |= {"prompt": "first words", "session_title": "Hello world text and PDF", "entrypoint": "claude-desktop"}
+
+    data, _ = await _efficiency_handler(row).get_efficiency(make_filter())
+
+    assert data["kpis"]["worst_session_prompt"] == "first words"
+
+
+@pytest.mark.asyncio
+async def test_efficiency_worst_session_prompt_ignores_a_cowork_titled_session():
+    """CR-004: get_efficiency reads entrypoint through its own independent query path (get_efficiency_facts'
+    worst CTE), so Cowork's exclusion here is not proven by the Sessions-list or Session Detail tests."""
+    row = {**BASE_COST_ROW, "cache_read_tokens": 1000, "api_call_count": 10}
+    row |= {
+        "prompt": "hey cowork, run a few skill and subagents...",
+        "session_title": "Helloworld.txt to PDF",
+        "entrypoint": "local-agent",
+    }
+
+    data, _ = await _efficiency_handler(row).get_efficiency(make_filter())
+
+    assert data["kpis"]["worst_session_prompt"] == "hey cowork, run a few skill and subagents..."
+
+
 # ── EPMCDME-16713: unknown lines are null, real zeros stay 0 ─────────────────
 
 
@@ -2407,9 +3154,9 @@ async def test_repositories_lines_unknown_partial_and_known():
 async def test_users_net_lines_none_for_user_without_lines_row_and_zero_for_known_zero():
     repo = _users_repo(
         [
-            {"developer_name": "none", "session_ids": ["s1"]},
-            {"developer_name": "zero", "session_ids": ["s2"]},
-            {"developer_name": "some", "session_ids": ["s3"]},
+            {"developer_name": "none"},
+            {"developer_name": "zero"},
+            {"developer_name": "some"},
         ]
     )
     repo.get_lines_by_user = AsyncMock(
@@ -2557,3 +3304,749 @@ async def test_a_failing_detail_statement_raises_itself_and_cancels_its_siblings
     with pytest.raises(TimeoutError, match="statement timeout"):  # not an ExceptionGroup
         await handler.get_sessions(make_filter(), page=0, per_page=20, sort_by="start_time", search=None)
     assert cancelled == ["turns"]  # cancelled and awaited before get_sessions returned
+
+
+# ── /cost on one bounded connection (EPMCDME-17051) ──
+
+
+def _cg(keys, cost, sessions=1, unpriced=(), cache=0.0):
+    return CostGroup(keys, cost, cache, sessions, tuple(unpriced), bool(unpriced))
+
+
+class _CostReader:
+    """The bounded reader of a /cost request: records the statements in order and answers from `money`."""
+
+    def __init__(self, money, by_user=(), calls=None, hold=0.0):
+        self.calls = [] if calls is None else calls
+        self.exited = False
+        self._hold = hold
+
+        async def record(name, value):
+            self.calls.append(name)
+            if self._hold:
+                await asyncio.sleep(self._hold)
+            return value
+
+        async def models(f):
+            return await record("get_cost_models", ["claude-sonnet-4-6"])
+
+        async def get_money(f, rates, buckets=True):
+            self.rates = list(rates)
+            return await record("get_cost_money", money)
+
+        async def kpis(f):
+            return await record("get_cost_kpis", [{"total_sessions": 2, "spend_sessions": 2}])
+
+        async def classes(f, by="all"):
+            return await record(f"get_class_lists:{by}", [])
+
+        async def users(f, with_classes=True):
+            return await record("get_cost_by_user", [{"developer_name": u} for u in by_user])
+
+        async def materialize_sel(f):
+            self.calls.append("materialize_sel")
+
+        self.materialize_sel = materialize_sel
+        self.get_cost_models, self.get_cost_money, self.get_cost_kpis = models, get_money, kpis
+        self.get_class_lists, self.get_cost_by_user = classes, users
+
+    def top_level(self):
+        outer = MagicMock(spec=["bounded"])
+        reader = self
+
+        @asynccontextmanager
+        async def bounded():
+            try:
+                yield reader
+            finally:
+                reader.exited = True
+
+        outer.bounded = bounded
+        return outer
+
+
+def _cost_handler(money, by_user=(), hold=0.0):
+    reader = _CostReader(money, by_user, hold=hold)
+    return LocalAnalyticsHandler(reader.top_level()), reader
+
+
+@pytest.mark.asyncio
+async def test_cost_runs_in_one_bounded_connection_in_order():
+    handler, reader = _cost_handler(GroupedMoney({}), by_user=["alice"])
+
+    await _priced(handler.get_cost(make_filter()))
+
+    assert reader.calls == [
+        "materialize_sel",
+        "get_cost_models",
+        "get_cost_money",
+        "get_cost_kpis",
+        "get_class_lists:all",
+        "get_class_lists:model",
+        "get_cost_by_user",
+    ]
+    assert [r.model for r in reader.rates] == ["claude-sonnet-4-6"]
+    assert reader.exited
+
+
+@pytest.mark.asyncio
+async def test_cost_without_the_class_lists_skips_their_statements_and_leaves_them_empty():
+    handler, reader = _cost_handler(GroupedMoney({}), by_user=["alice"])
+
+    data, _ = await handler.get_cost(make_filter(), include_class_lists=False)
+
+    assert reader.calls == [
+        "materialize_sel",
+        "get_cost_models",
+        "get_cost_money",
+        "get_cost_kpis",
+        "get_cost_by_user",
+    ]
+    assert data["kpis"]["subscription_types"] == [] and data["kpis"]["project_origins"] == []
+    assert data["cost_by_user"][0]["subscription_types"] == []
+
+
+@pytest.mark.asyncio
+async def test_cost_without_the_buckets_asks_only_for_the_spend_groupings_and_zeroes_them():
+    sonnet = "claude-sonnet-4-6"
+    money = GroupedMoney(
+        {
+            G_TOTAL: [_cg({}, 5.0, 2)],
+            G_USER: [_cg({"user": "alice"}, 5.0, 2)],
+            G_MODEL: [_cg({"model": sonnet}, 5.0, 2)],
+            G_ROUTE: [_cg({"funding_route": "api_based"}, 7.0, 3)],
+            G_PERSONAL: [_cg({"personal_billed": True}, 2.0, 1)],
+            G_MODEL_PERSONAL: [_cg({"model": "personal-only", "personal_billed": True}, 2.0, 1)],
+        }
+    )
+    handler, reader = _cost_handler(money, by_user=["alice"])
+    asked = []
+    inner = reader.get_cost_money
+
+    async def spy(f, rates, buckets=True):
+        asked.append(buckets)
+        return await inner(f, rates, buckets=buckets)
+
+    reader.get_cost_money = spy
+
+    full, _ = await handler.get_cost(make_filter())
+    lean, _ = await handler.get_cost(make_filter(), include_buckets=False)
+
+    assert asked == [True, False]
+    assert full["funding"]["api_based"]["cost_usd"] == 7.0
+    assert full["models_without_spend"] == lean["models_without_spend"] == []
+    assert "funding" not in lean and "personal_billed" not in lean  # the response model fills the zero buckets
+    # what the Cost tab reads is the same either way
+    assert lean["kpis"]["total_cost_usd"] == full["kpis"]["total_cost_usd"] == 5.0
+    assert [(r["developer_name"], r["cost_usd"]) for r in lean["cost_by_user"]] == [("alice", 5.0)]
+    assert [(r["model_name"], r["cost_usd"]) for r in lean["cost_by_model"]] == [(sonnet, 5.0)]
+
+
+def _rollup_cost_handler(answer):
+    """A /cost handler whose repository answers the rollup read with `answer` and whose live reader records calls."""
+    live = _CostReader(GroupedMoney({}), by_user=["live-user"])
+    outer = live.top_level()
+    outer.rollup_cost = AsyncMock(return_value=answer)
+    return LocalAnalyticsHandler(outer), live, outer.rollup_cost
+
+
+def _rollup_cost():
+    return RollupCost(
+        money=GroupedMoney(
+            {
+                G_TOTAL: [_cg({}, 6.0, 4)],
+                G_USER: [_cg({"user": "alice"}, 4.0, 3), _cg({"user": "bob"}, 2.0, 1)],
+                G_MODEL: [_cg({"model": "claude-sonnet-4-6"}, 6.0, 4)],
+            }
+        ),
+        developers=["alice", "bob", "carol"],
+        total_sessions=9,
+        spend_sessions=4,
+        total_tokens=1234,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cost_without_the_optional_parts_is_served_from_the_rollup_when_it_answers():
+    handler, live, rollup = _rollup_cost_handler(_rollup_cost())
+
+    data, _ = await handler.get_cost(make_filter(), include_class_lists=False, include_buckets=False)
+
+    rollup.assert_awaited_once()
+    assert live.calls == []  # no connection, no statement of the live path
+    assert data["kpis"]["total_sessions"] == 9 and data["kpis"]["total_tokens"] == 1234
+    assert data["kpis"]["total_cost_usd"] == 6.0 and data["kpis"]["avg_cost_per_session"] == 1.5
+    assert [(r["developer_name"], r["cost_usd"]) for r in data["cost_by_user"]] == [
+        ("alice", 4.0),
+        ("bob", 2.0),
+        ("carol", 0.0),  # listed, no spend figure
+    ]
+    assert [(r["model_name"], r["cost_usd"]) for r in data["cost_by_model"]] == [("claude-sonnet-4-6", 6.0)]
+
+
+@pytest.mark.asyncio
+async def test_cost_takes_the_live_statements_when_the_rollup_does_not_answer():
+    handler, live, rollup = _rollup_cost_handler(None)
+
+    await handler.get_cost(make_filter(), include_class_lists=False, include_buckets=False)
+
+    rollup.assert_awaited_once()
+    assert "get_cost_money" in live.calls and "get_cost_by_user" in live.calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flags", [{"include_class_lists": True}, {"include_buckets": True}, {}])
+async def test_cost_with_an_optional_part_never_asks_the_rollup_which_holds_neither(flags):
+    handler, live, rollup = _rollup_cost_handler(_rollup_cost())
+
+    await handler.get_cost(make_filter(), **flags)
+
+    rollup.assert_not_awaited()
+    assert "get_cost_money" in live.calls
+
+
+@pytest.mark.asyncio
+async def test_a_window_the_rollup_refused_goes_straight_to_the_live_statements_for_the_cache_ttl(monkeypatch):
+    from codemie.service.analytics import dashboard_cache
+
+    monkeypatch.setattr(config, "CLI_ANALYTICS_DASHBOARD_CACHE_TTL_S", 30)
+    dashboard_cache.reset_dashboard_cache()
+    handler, live, rollup = _rollup_cost_handler(None)
+    f = make_filter()  # as the test above: the scope the rollup's cache key is made for
+
+    await handler.get_cost(f, include_class_lists=False, include_buckets=False)
+    await handler.get_cost(f, include_class_lists=False, include_buckets=False)
+
+    rollup.assert_awaited_once()  # the second request does not repeat the reads that end in the same refusal
+    assert live.calls.count("get_cost_money") == 2
+    assert not dashboard_cache.rollup_recently_used()  # a request the rollup did not answer keeps no warm-up going
+    dashboard_cache.reset_dashboard_cache()
+
+
+@pytest.mark.asyncio
+async def test_a_second_cost_request_reuses_the_rollup_answer_for_the_cache_ttl(monkeypatch):
+    monkeypatch.setattr(config, "CLI_ANALYTICS_DASHBOARD_CACHE_TTL_S", 30)
+    handler, _, rollup = _rollup_cost_handler(_rollup_cost())
+
+    await handler.get_cost(make_filter(), include_class_lists=False, include_buckets=False)
+    await handler.get_cost(make_filter(), include_class_lists=False, include_buckets=False)
+
+    rollup.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cost_budget_timeout_releases_connection(monkeypatch):
+    from codemie.configs.config import config as app_config
+
+    monkeypatch.setattr(app_config, "CLI_ANALYTICS_DASHBOARD_REQUEST_BUDGET_S", 0.01)
+    handler, reader = _cost_handler(GroupedMoney({}), hold=1.0)
+
+    with pytest.raises(TimeoutError):
+        await _priced(handler.get_cost(make_filter()))
+
+    assert reader.exited
+
+
+@pytest.mark.asyncio
+async def test_cost_subagent_only_session_in_totals_not_users():
+    """A session with only subagent-totals rows is in the total and the model, but in no user's figure."""
+    sonnet = "claude-sonnet-4-6"
+    money = GroupedMoney(
+        {
+            G_TOTAL: [_cg({}, 5.0, 2)],
+            G_USER: [_cg({"user": "alice"}, 3.0)],
+            G_MODEL: [_cg({"model": sonnet}, 5.0, 2)],
+        }
+    )
+    handler, _ = _cost_handler(money, by_user=["alice", "bob"])
+
+    data, _ = await _priced(handler.get_cost(make_filter()))
+
+    assert data["kpis"]["total_cost_usd"] == 5.0
+    assert [(r["developer_name"], r["cost_usd"]) for r in data["cost_by_user"]] == [("alice", 3.0), ("bob", 0.0)]
+    assert [(r["model_name"], r["cost_usd"]) for r in data["cost_by_model"]] == [(sonnet, 5.0)]
+
+
+@pytest.mark.asyncio
+async def test_cost_empty_filter_returns_todays_empty_response():
+    handler, _ = _cost_handler(GroupedMoney({}))
+
+    data, pricer = await _priced(handler.get_cost(make_filter()))
+
+    assert data["kpis"]["total_cost_usd"] == 0.0 and data["kpis"]["avg_cost_per_session"] == 0.0
+    assert (data["cost_by_user"], data["cost_by_model"], data["models_without_spend"]) == ([], [], [])
+    assert data["funding"] == buckets_from_groups([], [])["funding"]
+    assert data["personal_billed"] == buckets_from_groups([], [])["personal_billed"]
+    assert pricer.unpriced == []
+
+
+@pytest.mark.asyncio
+async def test_cost_unpriced_from_spend_total_only():
+    """metadata.unpriced is the spend total's; an estimate bucket's unpriced models stay in that bucket."""
+    money = GroupedMoney(
+        {
+            G_TOTAL: [_cg({}, 1.0, unpriced=["mystery"])],
+            G_ROUTE: [_cg({"funding_route": "api_based"}, 2.0, unpriced=["estimate-only"])],
+        }
+    )
+    handler, _ = _cost_handler(money)
+
+    data, pricer = await _priced(handler.get_cost(make_filter()))
+
+    assert pricer.unpriced == ["mystery"]
+    assert data["funding"]["api_based"]["unpriced_models"] == ["estimate-only"]
+    assert data["funding"]["api_based"]["cost_incomplete"] is True
+
+
+@pytest.mark.asyncio
+async def test_cost_joins_buckets_by_user_and_model_and_leaves_models_without_spend_empty():
+    money = GroupedMoney(
+        {
+            G_TOTAL: [_cg({}, 4.0, 2)],
+            G_USER: [_cg({"user": "alice"}, 4.0, 2)],
+            G_MODEL: [_cg({"model": "m-spend"}, 4.0, 2)],
+            G_USER_PERSONAL: [
+                _cg({"user": "alice", "personal_billed": True}, 7.0),
+                _cg({"user": "alice", "personal_billed": False}, 4.0),
+            ],
+            G_MODEL_PERSONAL: [_cg({"model": "m-personal", "personal_billed": True}, 9.0)],
+            G_MODEL_ROUTE: [_cg({"model": "m-spend", "funding_route": "api_based"}, 4.0)],
+        }
+    )
+    handler, _ = _cost_handler(money, by_user=["alice"])
+
+    data, _ = await _priced(handler.get_cost(make_filter()))
+
+    assert data["cost_by_user"][0]["personal_billed"]["cost_usd"] == 7.0
+    assert data["cost_by_model"][0]["funding"]["api_based"]["cost_usd"] == 4.0
+    # buckets of a model without a G_MODEL row (impossible since EPMCDME-17260: the same sessions) add no row
+    assert [r["model_name"] for r in data["cost_by_model"]] == ["m-spend"]
+    assert data["models_without_spend"] == []
+
+
+# ── /users and /user-charts on one bounded connection (EPMCDME-17051) ──
+
+
+class _UsersReader:
+    """The bounded reader of a /users request: records the statements in order, with the developers each got."""
+
+    def __init__(self, user_rows, money=None, facts=None, avg=None, hold=0.0):
+        self.calls: list = []
+        self.exited = False
+        self.file_facts_fetched = False
+        repo = MagicMock()
+        install_users_reads(repo, user_rows, money=money, facts=facts, avg=avg, calls=self.calls)
+        self.repo = repo
+
+        async def record(name, rows, f=None):
+            self.calls.append((name, f.developers) if f is not None else name)
+            if hold:
+                await asyncio.sleep(hold)
+            return rows
+
+        async def lines(f):
+            return await record("get_lines_by_user", [], f)
+
+        async def last_active(f):
+            return await record("get_users_last_active", [], f)
+
+        async def daily(f):
+            return await record("get_users_daily_activity", [], f)
+
+        async def file_facts(f):
+            self.file_facts_fetched = True
+            return []
+
+        async def materialize_sel(f):
+            self.calls.append("materialize_sel")
+
+        repo.materialize_sel = materialize_sel
+        repo.get_lines_by_user, repo.get_users_last_active = lines, last_active
+        repo.get_users_daily_activity, repo.get_file_facts_by_session = daily, file_facts
+        if hold:
+            inner = repo.get_users_money_page
+
+            async def slow_page(f, rates, limit, offset):
+                await asyncio.sleep(hold)
+                return await inner(f, rates, limit, offset)
+
+            repo.get_users_money_page = slow_page
+
+    def top_level(self):
+        outer = MagicMock(spec=["bounded"])
+        reader = self
+
+        @asynccontextmanager
+        async def bounded():
+            try:
+                yield reader.repo
+            finally:
+                reader.exited = True
+
+        outer.bounded = bounded
+        return outer
+
+
+def _users_handler(user_rows, **kwargs):
+    reader = _UsersReader(user_rows, **kwargs)
+    return LocalAnalyticsHandler(reader.top_level()), reader
+
+
+def _page_money():
+    return GroupedMoney(
+        {
+            G_TOTAL: [_cg({}, 9.0, 3)],
+            G_USER: [_cg({"user": "alice"}, 3.0), _cg({"user": "bob"}, 6.0)],
+            G_USER_ROUTE: [_cg({"user": "bob", "funding_route": "api_based"}, 6.0)],
+        }
+    )
+
+
+_TWO_USERS = [{"developer_name": "alice", "session_count": 1}, {"developer_name": "bob", "session_count": 2}]
+
+
+@pytest.mark.asyncio
+async def test_users_runs_in_one_bounded_connection_in_order():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    data, _ = await handler.get_users(make_filter(), 0, 1)  # the page is bob alone
+
+    assert reader.calls == [
+        "materialize_sel",
+        "get_cost_models",
+        ("get_users_money_page", None, 0),  # the money of everyone; the page is cut from the ranking
+        "get_avg_session_duration_ms",
+        ("get_users", ["bob"]),
+        ("get_developer_session_facts", ["bob"]),
+        ("get_lines_by_user", ["bob"]),
+        ("get_users_last_active", ["bob"]),
+        ("get_users_daily_activity", ["bob"]),
+    ]
+    assert reader.exited
+    assert [(r["developer_name"], r["cost_usd"]) for r in data["rows"]] == [("bob", 6.0)]
+    assert data["total_count"] == 2
+    assert data["rows"][0]["funding"]["api_based"]["cost_usd"] == 6.0
+
+
+@pytest.mark.asyncio
+async def test_user_charts_returns_every_user():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    data, _ = await handler.get_users(make_filter(), None, None)
+
+    assert [r["developer_name"] for r in data["rows"]] == ["bob", "alice"]
+    assert data["total_count"] == 2  # the router replaces it with None for /user-charts
+    assert ("get_users_money_page", None, 0) in reader.calls
+    assert ("get_users", None) in reader.calls  # no developer restriction
+
+
+@pytest.mark.asyncio
+async def test_user_charts_only_reads_the_money_and_leaves_the_other_fields_at_their_defaults():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    data, _ = await handler.get_users(make_filter(), None, None, charts_only=True)
+
+    assert reader.calls == ["materialize_sel", "get_cost_models", ("get_users_money_page", None, 0)]
+    assert reader.exited
+    assert [(r["developer_name"], r["cost_usd"]) for r in data["rows"]] == [("bob", 6.0), ("alice", 3.0)]
+    assert data["rows"][0]["funding"]["api_based"]["cost_usd"] == 6.0  # the buckets come from the money statement
+    assert data["avg_session_duration_ms"] is None
+    bob = data["rows"][0]
+    assert (bob["session_count"], bob["input_tokens"], bob["turns"], bob["tool_calls"]) == (0, 0, 0, 0)
+    assert (bob["subscription_types"], bob["project_origins"], bob["daily_activity"]) == ([], [], [])
+    assert bob["net_lines"] is None and bob["last_active"] is None
+
+
+@pytest.mark.asyncio
+async def test_users_page_with_the_chart_ranks_everyone_once_and_serves_the_page_and_the_chart():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    data, _ = await handler.get_users(make_filter(), 1, 1, include_chart=True)  # the second page: alice
+
+    assert ("get_users_money_page", None, 0) in reader.calls  # the money of everyone, in one statement
+    assert not any(
+        c[0] == "get_users_money_page" and c != ("get_users_money_page", None, 0)
+        for c in reader.calls
+        if isinstance(c, tuple)
+    )
+    assert [r["developer_name"] for r in data["rows"]] == ["alice"]
+    assert data["total_count"] == 2
+    assert [(c["developer_name"], c["cost_usd"]) for c in data["chart"]] == [("bob", 6.0), ("alice", 3.0)]
+    assert ("get_users", ["alice"]) in reader.calls  # the facts stay those of the page's developers
+
+
+@pytest.mark.asyncio
+async def test_users_page_with_the_chart_gives_the_rows_of_the_page_without_it():
+    plain, _ = await _users_handler(_TWO_USERS, money=_page_money())[0].get_users(make_filter(), 0, 1)
+    charted, _ = await _users_handler(_TWO_USERS, money=_page_money())[0].get_users(
+        make_filter(), 0, 1, include_chart=True
+    )
+
+    assert charted.pop("chart") is not None
+    assert charted == plain
+
+
+@pytest.mark.asyncio
+async def test_users_page_past_the_end_still_reports_the_chart_and_the_count():
+    handler, _ = _users_handler(_TWO_USERS, money=_page_money())
+
+    data, _ = await handler.get_users(make_filter(), 5, 50, include_chart=True)
+
+    assert data["rows"] == [] and data["total_count"] == 2
+    assert [c["developer_name"] for c in data["chart"]] == ["bob", "alice"]
+
+
+@pytest.mark.asyncio
+async def test_users_page_reads_daily_activity_and_average_duration_only_when_asked():
+    asked, asked_reader = _users_handler(_TWO_USERS, money=_page_money(), avg=1234)
+    skipped, skipped_reader = _users_handler(_TWO_USERS, money=_page_money(), avg=1234)
+
+    full, _ = await asked.get_users(make_filter(), 0, 10)
+    slim, _ = await skipped.get_users(make_filter(), 0, 10, include_daily_activity=False, include_avg_duration=False)
+
+    assert "get_avg_session_duration_ms" in asked_reader.calls
+    assert ("get_users_daily_activity", ["bob", "alice"]) in asked_reader.calls
+    assert full["avg_session_duration_ms"] == 1234
+    assert "get_avg_session_duration_ms" not in skipped_reader.calls
+    assert not any(c[0] == "get_users_daily_activity" for c in skipped_reader.calls if isinstance(c, tuple))
+    assert slim["avg_session_duration_ms"] is None
+    assert all(r["daily_activity"] == [] for r in slim["rows"])
+    assert [r["developer_name"] for r in slim["rows"]] == [
+        r["developer_name"] for r in full["rows"]
+    ]  # the rest is intact
+
+
+@pytest.mark.asyncio
+async def test_a_second_page_reuses_the_ranking_and_reads_only_its_own_facts():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    first, _ = await handler.get_users(make_filter(), 0, 1)
+    reader.calls.clear()
+    second, _ = await handler.get_users(make_filter(), 1, 1)
+
+    assert [r["developer_name"] for r in first["rows"]] == ["bob"]
+    assert [r["developer_name"] for r in second["rows"]] == ["alice"]
+    assert second["total_count"] == 2
+    assert "get_cost_models" not in reader.calls  # the ranking came from the cache
+    assert not any(c[0] == "get_users_money_page" for c in reader.calls if isinstance(c, tuple))
+    assert ("get_users", ["alice"]) in reader.calls  # the facts are those of the new page
+
+
+@pytest.mark.asyncio
+async def test_user_charts_shares_the_ranking_with_the_pages():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    await handler.get_users(make_filter(), 0, 50)
+    reader.calls.clear()
+    charts, _ = await handler.get_users(make_filter(), None, None, charts_only=True)
+
+    assert [r["developer_name"] for r in charts["rows"]] == ["bob", "alice"]
+    assert not any(c[0] == "get_users_money_page" for c in reader.calls if isinstance(c, tuple))
+
+
+@pytest.mark.asyncio
+async def test_another_viewer_scope_never_reuses_the_ranking():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+    other = make_filter()
+    other.scope = ViewerScope(
+        viewer_email="b@example.com", unrestricted=False, admin_projects=frozenset({"p"}), mode="detail"
+    )
+
+    await handler.get_users(make_filter(), 0, 50)
+    reader.calls.clear()
+    await handler.get_users(other, 0, 50)
+
+    assert ("get_users_money_page", None, 0) in reader.calls
+
+
+@pytest.mark.asyncio
+async def test_a_zero_ttl_computes_the_ranking_for_every_request():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    with patch.object(config, "CLI_ANALYTICS_DASHBOARD_CACHE_TTL_S", 0):
+        await handler.get_users(make_filter(), 0, 50)
+        reader.calls.clear()
+        await handler.get_users(make_filter(), 0, 50)
+
+    assert ("get_users_money_page", None, 0) in reader.calls
+
+
+# ── served from the user rollup ──
+
+# What the route passes: the two reads over the whole window are off unless asked for.
+SLIM = {"include_daily_activity": False, "include_avg_duration": False}
+
+
+def _rollup_users():
+    from codemie.repository.cli_analytics.ports import RollupUsers, UsersMoneyPage
+
+    money = _page_money()
+    page = UsersMoneyPage(["bob", "alice"], 2, money)
+    users = [
+        {"developer_name": "bob", "session_count": 2, "input_tokens": 5, "top_model": "m", "subscription_types": ["x"]},
+        {"developer_name": "alice", "session_count": 1, "input_tokens": 1, "subscription_types": []},
+    ]
+    facts = [{"developer": "bob", "turns": 4, "tool_calls": 3, "tool_successes": 3}, {"developer": "alice", "turns": 1}]
+    return RollupUsers(page, users, facts, [{"developer_name": "bob", "net_lines": 7}], [])
+
+
+class _RollupRepo:
+    """A repo with the rollup read and nothing else: the live statements must not be reached."""
+
+    def __init__(self, served):
+        self.served, self.calls = served, []
+
+    async def rollup_users(self, f, rate_of, max_age_s):
+        self.calls.append(max_age_s)
+        return self.served
+
+    def bounded(self):
+        raise AssertionError("the live statements ran")
+
+
+@pytest.mark.asyncio
+async def test_the_rollup_answers_a_page_without_touching_the_live_statements():
+    repo = _RollupRepo(_rollup_users())
+
+    data, _ = await LocalAnalyticsHandler(repo).get_users(make_filter(), 1, 1, include_chart=True, **SLIM)
+
+    assert [r["developer_name"] for r in data["rows"]] == ["alice"]  # the second page of the ranking
+    assert data["total_count"] == 2
+    assert [(c["developer_name"], c["cost_usd"]) for c in data["chart"]] == [("bob", 6.0), ("alice", 3.0)]
+    assert data["avg_session_duration_ms"] is None and data["rows"][0]["daily_activity"] == []
+
+
+@pytest.mark.asyncio
+async def test_the_rollup_rows_of_a_page_carry_the_facts_of_its_developers():
+    repo = _RollupRepo(_rollup_users())
+
+    data, _ = await LocalAnalyticsHandler(repo).get_users(make_filter(), 0, 1, **SLIM)
+
+    (bob,) = data["rows"]
+    assert (bob["session_count"], bob["turns"], bob["tool_calls"], bob["net_lines"], bob["top_model"]) == (
+        2,
+        4,
+        3,
+        7,
+        "m",
+    )
+
+
+@pytest.mark.asyncio
+async def test_user_charts_from_the_rollup_returns_every_user_with_money_only():
+    repo = _RollupRepo(_rollup_users())
+
+    data, _ = await LocalAnalyticsHandler(repo).get_users(make_filter(), None, None, charts_only=True)
+
+    assert [(r["developer_name"], r["cost_usd"]) for r in data["rows"]] == [("bob", 6.0), ("alice", 3.0)]
+    assert data["rows"][0]["turns"] == 0  # the facts are not read for the chart
+
+
+@pytest.mark.asyncio
+async def test_a_second_request_reuses_the_rollup_answer():
+    repo = _RollupRepo(_rollup_users())
+    handler = LocalAnalyticsHandler(repo)
+
+    await handler.get_users(make_filter(), 0, 1, **SLIM)
+    await handler.get_users(make_filter(), 1, 1, **SLIM)
+
+    assert len(repo.calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs", [{"include_daily_activity": True}, {"include_avg_duration": True}])
+async def test_reads_over_the_whole_window_skip_the_rollup(kwargs):
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+    served = _RollupRepo(_rollup_users())
+    handler._repo.rollup_users = served.rollup_users
+
+    await handler.get_users(make_filter(), 0, 1, **kwargs)
+
+    assert served.calls == []
+    assert "materialize_sel" in reader.calls  # the live statements ran
+
+
+@pytest.mark.asyncio
+async def test_without_a_rollup_answer_the_live_statements_run():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+    served = _RollupRepo(None)
+    handler._repo.rollup_users = served.rollup_users
+
+    data, _ = await handler.get_users(make_filter(), 0, 1, **SLIM)
+
+    assert len(served.calls) == 1
+    assert [r["developer_name"] for r in data["rows"]] == ["bob"]
+    assert "materialize_sel" in reader.calls
+
+
+@pytest.mark.asyncio
+async def test_a_switched_off_rollup_is_not_asked():
+    repo = _RollupRepo(_rollup_users())
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+    handler._repo.rollup_users = repo.rollup_users
+
+    with patch.object(config, "CLI_ANALYTICS_USER_ROLLUP_ENABLED", False):
+        await handler.get_users(make_filter(), 0, 1, **SLIM)
+
+    assert repo.calls == []
+
+
+@pytest.mark.asyncio
+async def test_users_without_include_chart_carry_no_chart():
+    handler, _ = _users_handler(_TWO_USERS, money=_page_money())
+
+    data, _ = await handler.get_users(make_filter(), 0, 1)
+
+    assert "chart" not in data
+
+
+@pytest.mark.asyncio
+async def test_users_never_fetches_file_facts():
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money())
+
+    await handler.get_users(make_filter(), None, None)
+
+    assert not reader.file_facts_fetched
+
+
+@pytest.mark.asyncio
+async def test_users_budget_timeout_releases_connection(monkeypatch):
+    from codemie.configs.config import config as app_config
+
+    monkeypatch.setattr(app_config, "CLI_ANALYTICS_DASHBOARD_REQUEST_BUDGET_S", 0.01)
+    handler, reader = _users_handler(_TWO_USERS, money=_page_money(), hold=1.0)
+
+    with pytest.raises(TimeoutError):
+        await handler.get_users(make_filter(), 0, 10)
+
+    assert reader.exited
+
+
+@pytest.mark.asyncio
+async def test_users_empty_filter_returns_todays_empty_response():
+    handler, reader = _users_handler([], money=GroupedMoney({}))
+
+    data, pricer = await handler.get_users(make_filter(), 0, 50)
+
+    assert data["rows"] == [] and data["total_count"] == 0 and data["avg_session_duration_ms"] is None
+    assert data["funding"] == buckets_from_groups([], [])["funding"]
+    assert data["personal_billed"] == buckets_from_groups([], [])["personal_billed"]
+    assert pricer.unpriced == []
+    # An empty page must not turn into "no developer restriction" for the page facts.
+    assert [
+        c for c in reader.calls if isinstance(c, tuple) and c[0] in ("get_users", "get_developer_session_facts")
+    ] == []
+
+
+@pytest.mark.asyncio
+async def test_users_row_facts_come_from_the_developer_reads_and_overall_avg_from_the_window():
+    facts = [{"developer": "bob", "turns": 7, "tool_calls": 4, "tool_successes": 3}]
+    handler, _ = _users_handler(_TWO_USERS, money=_page_money(), facts=facts, avg=1234)
+
+    data, _ = await handler.get_users(make_filter(), None, None)
+
+    bob = next(r for r in data["rows"] if r["developer_name"] == "bob")
+    alice = next(r for r in data["rows"] if r["developer_name"] == "alice")
+    assert (bob["turns"], bob["tool_calls"], bob["tool_success_rate"]) == (7, 4, 75.0)
+    assert (alice["turns"], alice["tool_calls"]) == (0, 0)
+    assert data["avg_session_duration_ms"] == 1234

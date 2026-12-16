@@ -14,19 +14,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import List, Literal, Optional
+from typing import Any, ClassVar, List, Literal, Optional
 
 from codemie_tools.base.models import Tool
-from pydantic import BaseModel, ConfigDict, Field, model_serializer, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 from codemie.chains.base import Thought
 from codemie.clients.postgres import get_session
 from codemie.configs import config, logger
 from codemie.core.ability import Owned, Action
 from codemie.core.db_utils import escape_like_wildcards
+from codemie.core.empty_answer import is_empty_answer_failure
 from codemie.core.exceptions import ValidationException
+from codemie.core.headroom_savings import HeadroomSavings
 from codemie.core.models import CodeIndexType, ChatMessage, ChatRole, ConfiguredModel, ToolCallPolicy
 from codemie.core.run_attributes import CONVERSATION_RUN_ATTRIBUTES_RESPONSE_DESC
 from codemie.core.routing_info import RoutingInfo
@@ -35,14 +38,16 @@ from codemie.rest_api.models.base import (
     BaseModelWithSQLSupport,
     PaginationData,
     PydanticListType,
+    _remove_null_bytes,
     PydanticType,
     ConversationStatus,
 )
 from codemie.rest_api.models.feedback import MarkEnum
 from codemie.rest_api.security.user import User
 from sqlmodel import Field as SQLField, Session, delete, select, Column, text
-from sqlalchemy import Boolean, func, String
+from sqlalchemy import BigInteger, Boolean, bindparam, func, String
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import Dialect
 from sqlalchemy.ext.mutable import MutableList
 from enum import StrEnum
 
@@ -62,8 +67,9 @@ class ChatTurnData:
     thoughts: List[Thought]
     history_index: int
     time_elapsed: float
-    input_tokens: int
-    output_tokens: int
+    #: None on a pending turn means the ledger fills it by request_id.
+    input_tokens: int | None
+    output_tokens: int | None
     file_names: list[str]
     money_spent: float
     #: The two flags travel with the figure, spelled exactly as on `TokensUsage` (their producer)
@@ -71,15 +77,23 @@ class ChatTurnData:
     #: them keeps meaning "settled", unchanged.
     money_spent_pending: bool = False
     money_spent_unavailable: bool = False
+    cache_read_input_tokens: int = 0
+    cache_creation_input_tokens: int = 0
     #: The request this turn ran under - the key a pending `money_spent` is settled by later
     #: (AD-28 rule 7), and the same uuid the LLM calls carried to the ledger as `codemie_request_id`.
     request_id: Optional[str] = None
+    #: The GET key of the entry this turn saves over when it is not `request_id`: a resumed turn's paused entry.
+    history_key: str | None = None
     user_message_received_at: datetime | None = None
     a2ui_envelopes: Optional[list[dict]] = None
     a2ui_action: Optional[dict] = None
     a2ui_data_model: Optional[dict] = None
     in_progress: bool = False
     status: ConversationStatus = ConversationStatus.SUCCESS
+    #: Encoded tokens of the files published during this turn (the assistant message's `file_names`;
+    #: the user's `file_names` are the uploads).
+    generated_file_names: list[str] = field(default_factory=list)
+    headroom: HeadroomSavings | None = None
 
 
 @dataclass(frozen=True)
@@ -183,10 +197,29 @@ class FinalOperatorFeedback(UserMark):
     operator: Optional[Operator] = None
 
 
+class HistoryRef(BaseModel):
+    """Pointer a history entry holds instead of a stored copy; a materializer expands it on read.
+
+    `kind` names the materializer that expands it (registered in `history_materializer`); `ref` is the kind's own
+    opaque key of the referenced item. A new kind adds a materializer, never a field here.
+    """
+
+    kind: str
+    ref: str
+
+
+#: Fields a `history_ref` entry keeps in the JSONB history. The rest is expanded from the referenced
+#: source on read, so persisting it would store a stale copy. The User text is kept: the writer stores it;
+#: so are the Assistant's `file_names` when the turn published files and its `turn_ids` once a turn ended in it (the
+#: turn-end step records both).
+_HISTORY_REF_PERSISTED_FIELDS = frozenset({"role", "history_index", "date", "request_id", "history_ref"})
+
+
 class GeneratedMessage(ChatMessage):
     history_index: Optional[int] = None
     date: Optional[datetime] = None
     response_time: Optional[float] = None
+    # None on a pending turn means the ledger fills it by request_id.
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
     cache_creation_input_tokens: Optional[int] = None  # Cache write tokens (Claude prompt caching)
@@ -205,6 +238,14 @@ class GeneratedMessage(ChatMessage):
     #: `money_spent` above hydrates by (AD-28 rule 7). None on user messages and on every turn
     #: persisted before it was recorded - those can never settle and are presented as unavailable.
     request_id: Optional[str] = None
+    #: A CodeMinion reference entry only: the ids of every runtime turn whose boundary falls in the entry, in order
+    #: (the turn-end step appends them; `request_id` keeps the first). The entry is billed as the sum of these turns,
+    #: each once. None everywhere else: the entry is billed by `request_id` alone (`billed_request_ids`).
+    turn_ids: list[str] | None = None
+    #: The key the entry is shown under (`with_entry_keys`) when it is not `request_id`: a resumed turn saves under
+    #: its own request id but keeps the paused entry's key, so the client's entry and the live frames still match.
+    #: Never a fence or ledger key; those stay on `request_id`.
+    history_key: str | None = None
     user_mark: Optional[UserMark] = None
     operator_mark: Optional[UserMark] = None
     ## User message fields
@@ -214,12 +255,15 @@ class GeneratedMessage(ChatMessage):
     assistant_id: Optional[str] = None
     thoughts: Optional[List[Thought]] = None
     routing: Optional[RoutingInfo] = None
+    headroom: HeadroomSavings | None = None
     in_progress: Optional[bool] = None
     status: Optional[str] = None
     ## Workflow execution reference fields
     workflow_execution_ref: Optional[bool] = None  # Marker that this is a reference to workflow execution
     execution_id: Optional[str] = None  # Reference to WorkflowExecution.execution_id
     execution_status: Optional[str] = None  # WorkflowExecutionStatusEnum value, e.g. "In Progress"
+    ## History reference: when set, this entry is a pointer and persists as reference fields only
+    history_ref: HistoryRef | None = None
     ## A2UI fields (assistant message carries the raw versioned surface envelopes,
     ## user message the action envelope + resulting data model). Explicit aliases:
     ## pydantic's to_camel would emit "a2Ui..." — the wire name is "a2ui...".
@@ -240,6 +284,16 @@ class GeneratedMessage(ChatMessage):
                 values["file_names"] = [file_name]
         return values
 
+    def billed_request_ids(self) -> list[str]:
+        """The request ids this entry's cost is the sum of: its `turn_ids`, else its `request_id`, else none."""
+        if self.turn_ids:
+            return list(dict.fromkeys(self.turn_ids))
+        return [self.request_id] if self.request_id is not None else []
+
+    def is_empty_answer_failure(self) -> bool:
+        """True for a stored assistant message recorded as an empty-answer failure (EPMCDME-17344)."""
+        return self.role == ChatRole.ASSISTANT.value and is_empty_answer_failure(self.status, self.message)
+
     def model_dump(self, **kwargs):
         """Custom model_dump method to include file_name if file_names has a single item."""
         data = super().model_dump(**kwargs)
@@ -247,6 +301,45 @@ class GeneratedMessage(ChatMessage):
         if data.get('file_names') and len(data['file_names']) == 1:
             data['file_name'] = data['file_names'][0]
         return data
+
+    def model_dump_for_storage(self, **kwargs: Any) -> dict[str, Any]:
+        """The JSONB form of this entry; a `history_ref` entry is reduced to its reference fields."""
+        data = self.model_dump(**kwargs)
+        if self.history_ref is None:
+            return data
+        kept = _HISTORY_REF_PERSISTED_FIELDS | ({"message"} if self.role == ChatRole.USER else set())
+        if self.role == ChatRole.ASSISTANT and self.file_names:
+            kept |= {"file_names"}
+        if self.role == ChatRole.ASSISTANT and self.turn_ids:
+            kept |= {"turn_ids"}
+        return {key: value for key, value in data.items() if key in kept}
+
+
+class ConversationHistoryEntry(GeneratedMessage):
+    """A history entry as the conversation response shows it: the stored entry plus its read-only `entry_key`."""
+
+    #: The key live frames of this entry carry in `history_ref` (contract 7.2): a reference entry's own `history_ref`;
+    #: for an assistant exchange `{kind: "assistant", ref: <request id of its answer>}`, on both its entries. Computed
+    #: when the response is built, never stored. None: no live frame can name the entry (an answer saved without a
+    #: request id, or a question whose answer is not on this page).
+    entry_key: HistoryRef | None = None
+
+    @classmethod
+    def of(cls, message: GeneratedMessage, entry_key: HistoryRef | None = None) -> ConversationHistoryEntry:
+        """`message` as a response entry (no re-validation: the stored entry is already valid)."""
+        values = {name: getattr(message, name) for name in GeneratedMessage.model_fields}
+        return cls.model_construct(_fields_set=set(message.model_fields_set), **values, entry_key=entry_key)
+
+
+class HistoryListType(PydanticListType):
+    """`PydanticListType` for `GeneratedMessage` lists that persists through `model_dump_for_storage`."""
+
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
+        if isinstance(value, list) and value and all(isinstance(item, GeneratedMessage) for item in value):
+            return _remove_null_bytes([item.model_dump_for_storage() for item in value])
+        return super().process_bind_param(value, dialect)
 
 
 class UpsertHistoryRequest(BaseModel):
@@ -338,6 +431,28 @@ class ConversationMetricsOut(BaseModel):
     #: Whether `total_money_spent` above is the whole cost, spelled exactly as on `ConversationMetrics`.
     money_spent_pending: bool | None = None
     money_spent_unavailable: bool | None = None
+    # Present only when Headroom saved tokens in this conversation (None is dropped from the JSON).
+    headroom_tokens_saved: int | None = None
+    headroom_tokens_original: int | None = None
+
+    @classmethod
+    def headroom_fields(cls, savings: HeadroomSavings | None) -> dict[str, int | None]:
+        """Field values for a conversation total; both None unless tokens were actually saved."""
+        if savings is None or savings.tokens_saved <= 0:
+            return {"headroom_tokens_saved": None, "headroom_tokens_original": None}
+        return {
+            "headroom_tokens_saved": savings.tokens_saved,
+            "headroom_tokens_original": savings.tokens_original,
+        }
+
+
+#: The columns of the chat's one running turn; `service/conversation/turns.py` re-exports it.
+TURN_COLUMNS = ("active_turn_id", "active_turn_source", "active_turn_owner", "turn_stop_requested")
+
+
+class TurnFenced(Exception):
+    """A write bound to a turn (``Conversation.expect_turn``) found the row no longer holding that turn: the write was
+    rolled back and nothing changed."""
 
 
 class Conversation(BaseModelWithSQLSupport, Owned, table=True):
@@ -346,12 +461,35 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
     conversation_id: str = SQLField(index=True)
     conversation_name: Optional[str] = None
     llm_model: Optional[str] = None
+    legacy_ide_model_selection_pending: bool = SQLField(
+        default=False,
+        exclude=True,
+        sa_column=Column(Boolean, nullable=False, server_default=text("false")),
+        description="Migration-set allowance to adopt a model once for a pre-release IDE conversation",
+    )
     enable_image_generation: Optional[bool] = None
     image_generation_model: Optional[str] = None
     folder: Optional[str] = None
     pinned: Optional[bool] = False
     history: Optional[List[GeneratedMessage]] = SQLField(
-        default_factory=list, sa_column=Column(PydanticListType(GeneratedMessage))
+        default_factory=list, sa_column=Column(HistoryListType(GeneratedMessage))
+    )
+    #: The one running turn of the chat, written only by targeted UPDATEs (`service/conversation/turns.py`); never
+    #: part of the API and never written by `update()` (`_MERGE_EXCLUDED_COLUMNS`).
+    active_turn_id: str | None = SQLField(default=None, exclude=True, sa_column=Column(String, nullable=True))
+    active_turn_source: str | None = SQLField(default=None, exclude=True, sa_column=Column(String, nullable=True))
+    active_turn_owner: int | None = SQLField(default=None, exclude=True, sa_column=Column(BigInteger, nullable=True))
+    turn_stop_requested: bool = SQLField(
+        default=False,
+        exclude=True,
+        sa_column=Column(Boolean, nullable=False, server_default=text("false")),
+    )
+    #: The references of reference entries the user deleted (`HistoryRef` dumps): the writer of a kind never puts
+    #: a deleted reference back, and the repair of a dropped entry skips it. Not part of the API.
+    history_tombstones: list[dict[str, str]] = SQLField(
+        default_factory=list,
+        exclude=True,
+        sa_column=Column(MutableList.as_mutable(JSONB), nullable=False, server_default=text("'[]'")),
     )
     user_id: Optional[str] = SQLField(default=None, index=True)
     user_name: Optional[str] = None
@@ -399,6 +537,86 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
     import_source: Optional[str] = None
 
     tool_call_policy: Optional[ToolCallPolicy] = SQLField(default=None, sa_column=Column(String))
+
+    #: `update()` never writes the turn columns or `history_tombstones` from this object: a save made from an older
+    #: read would put a finished turn back, drop a running one or put a deleted entry's tombstone list back. Only
+    #: targeted UPDATEs write them (tombstones are only appended, in one statement: `add_history_tombstones`).
+    _MERGE_EXCLUDED_COLUMNS: ClassVar[tuple[str, ...]] = (*TURN_COLUMNS, "history_tombstones")
+
+    def expect_turn(self, turn_id: str | None) -> None:
+        """Bind this instance's next ``update()`` to the turn ``turn_id``: it locks the row and commits only while the
+        row still holds that turn, else raises ``TurnFenced`` and writes nothing. ``None`` unbinds it.
+
+        Set with ``object.__setattr__``, not a ``PrivateAttr``: instances SQLAlchemy loads carry no private dict."""
+        object.__setattr__(self, "_expected_turn_id", turn_id)
+
+    def _columns_kept_on_merge(self, existing: Any) -> tuple[str, ...]:
+        expected = getattr(self, "_expected_turn_id", None)
+        if expected is not None and existing.active_turn_id != expected:
+            raise TurnFenced(f"Conversation {self.id} no longer holds turn {expected}")
+        if expected is not None:
+            self._own_entry_onto(existing.history)
+        return super()._columns_kept_on_merge(existing)
+
+    def _own_entry_onto(self, stored: list[GeneratedMessage] | None) -> None:
+        """A turn-bound save writes the history read under its row lock with only its own entry applied, so an entry
+        another writer (the CodeMinion pair writer, the turn-end step) put there after this save's load survives. The
+        loaded history is put back on the instance after the write (`update`), so callers see what they built."""
+        own = getattr(self, "_own_entry", None)
+        if own is None:
+            return
+        history_index, replace_latest_variant, user_message, assistant_message = own
+        retained = self._build_retained_history(list(stored or []), history_index, replace_latest_variant)
+        object.__setattr__(self, "_loaded_history", self.history)
+        self.history = [*retained, user_message, assistant_message]
+
+    def update(self, refresh=False, validate=True, touch_timestamp=True):
+        try:
+            return super().update(refresh=refresh, validate=validate, touch_timestamp=touch_timestamp)
+        finally:
+            object.__setattr__(self, "_own_entry", None)  # written (or refused): a later save re-applies nothing
+            loaded = getattr(self, "_loaded_history", None)
+            if loaded is not None:
+                self.history = loaded
+                object.__setattr__(self, "_loaded_history", None)
+
+    def _merge_row_lock(self) -> dict[str, bool] | None:
+        # A turn-bound write reads the turn under the row lock, so no claim can commit between its check and its commit.
+        # FOR NO KEY UPDATE: it conflicts with the claim's UPDATE, not with foreign-key checks on the row.
+        return {"key_share": True} if getattr(self, "_expected_turn_id", None) is not None else None
+
+    @staticmethod
+    def next_history_index(history: Sequence[GeneratedMessage] | None) -> int:
+        """The position a new exchange takes: one past the highest `history_index` held (0 for an empty chat).
+
+        The one rule every history writer numbers a new exchange by (the assistant chat's save and the CodeMinion
+        pair writer). It is not a reservation: two writers reading the same history get the same position.
+        """
+        indexes = [message.history_index for message in history or [] if message.history_index is not None]
+        return max(indexes, default=-1) + 1
+
+    @classmethod
+    def add_history_tombstones(cls, id_: str, refs: Sequence[dict[str, str]]) -> list[dict[str, str]] | None:
+        """Append the references `refs` the chat's tombstones lack, in one UPDATE, and return the whole list (None:
+        no such chat).
+
+        The append is computed in SQL from the row as it stands when the UPDATE takes its lock, so a concurrent
+        append or a save from an older read never drops a tombstone.
+        """
+        unique: list[dict[str, str]] = []
+        for ref in refs:
+            if ref not in unique:
+                unique.append(ref)
+        statement = text(
+            "UPDATE conversations SET history_tombstones = conversations.history_tombstones || COALESCE("
+            "(SELECT jsonb_agg(item) FROM jsonb_array_elements(:refs) AS item"
+            " WHERE NOT conversations.history_tombstones @> jsonb_build_array(item)), '[]'::jsonb)"
+            " WHERE id = :id RETURNING history_tombstones"
+        ).bindparams(bindparam("refs", type_=JSONB))
+        with get_session(cls.get_engine()) as session:
+            row = session.execute(statement, {"refs": unique, "id": id_}).first()
+            session.commit()
+        return None if row is None else list(row[0])
 
     def get_average_user_rating(self):
         user_ratings = []
@@ -486,6 +704,14 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
                     total += classifier_cost_usd
         return total
 
+    def get_headroom_savings(self) -> HeadroomSavings | None:
+        """Sum of the Headroom savings persisted on the assistant messages; None when there are none."""
+        total: HeadroomSavings | None = None
+        for message in self.history:
+            if isinstance(message, GeneratedMessage) and message.headroom is not None:
+                total = message.headroom if total is None else total.merged(message.headroom)
+        return total
+
     @staticmethod
     def _routing_from_thoughts(thoughts: List[Thought]) -> RoutingInfo | None:
         """Derive message-level RoutingInfo from the turn's thoughts — the single source of
@@ -544,8 +770,11 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
             date=assistant_responded_at,
             role=ChatRole.ASSISTANT,
             message=turn.assistant_response,
+            file_names=turn.generated_file_names,
             input_tokens=turn.input_tokens,
             output_tokens=turn.output_tokens,
+            cache_read_input_tokens=turn.cache_read_input_tokens,
+            cache_creation_input_tokens=turn.cache_creation_input_tokens,
             money_spent=turn.money_spent,
             # A settled subtotal without its flags is indistinguishable from a final cost, and on
             # the LiteLLM path a streamed turn with no cost header is the normal case - dropping
@@ -553,12 +782,14 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
             money_spent_pending=turn.money_spent_pending,
             money_spent_unavailable=turn.money_spent_unavailable,
             request_id=turn.request_id,
+            history_key=turn.history_key,
             response_time=turn.time_elapsed if not turn.in_progress else None,
             history_index=turn.history_index,
             thoughts=turn.thoughts,
             assistant_id=turn.assistant_id,
             a2ui_envelopes=turn.a2ui_envelopes,
             routing=Conversation._routing_from_thoughts(turn.thoughts),
+            headroom=turn.headroom,
             in_progress=turn.in_progress,
             status=turn.status.value if turn.status else None,
         )
@@ -602,6 +833,10 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
 
         self.history = [*retained_history, user_message, assistant_message]
         self.project = project
+        # What a turn-bound `update()` re-applies onto the row's history as read under its lock (`_own_entry_onto`).
+        object.__setattr__(
+            self, "_own_entry", (turn.history_index, replace_latest_variant, user_message, assistant_message)
+        )
 
     def update_conversation_assistants(self, active_assistant_id: str = None):
         # Make active_assistant_id to be the first in the list
@@ -627,7 +862,7 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
         return self.conversation_name or (message[:50] + '...' if message and len(message) > 50 else message)
 
     @classmethod
-    def get_by_id(cls, id_: str) -> "Conversation":
+    def get_by_id(cls, id_: str, *, content: bool = True) -> "Conversation":
         """
         Get conversation by ID and automatically materialize workflow execution references.
 
@@ -644,15 +879,14 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
         Raises:
             KeyError: If conversation not found
         """
-        from codemie.service.conversation.history_materializer import materialize_workflow_conversation
+        from codemie.service.conversation.history_materializer import materialize
 
         conversation = super().get_by_id(id_)
-        result = materialize_workflow_conversation(conversation.history, conversation.initial_assistant_id)
-        conversation.history = result.history
+        conversation.history = materialize(conversation.history, conversation, content=content)
         return conversation
 
     @classmethod
-    def find_by_id(cls, id_: str) -> Optional["Conversation"]:
+    def find_by_id(cls, id_: str, *, content: bool = True) -> Optional["Conversation"]:
         """
         Find conversation by ID and automatically materialize workflow execution references.
 
@@ -660,17 +894,34 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
 
         Args:
             id_: The conversation ID
+            content: False for a load that does not render the history (a turn end's bookkeeping): reference entries
+                get only their cost fields, with no read of the referenced source (`history_materializer`).
 
         Returns:
             Conversation with materialized history, or None if not found
         """
-        from codemie.service.conversation.history_materializer import materialize_workflow_conversation
+        # One expansion: `get_by_id` expands (the base `find_by_id` would expand its result a second time).
+        try:
+            return cls.get_by_id(id_) if content else cls.get_by_id(id_, content=False)
+        except KeyError:
+            return None
 
-        conversation = super().find_by_id(id_)
-        if conversation:
-            result = materialize_workflow_conversation(conversation.history, conversation.initial_assistant_id)
-            conversation.history = result.history
-        return conversation
+    @classmethod
+    def find_owner_ref(cls, id_: str) -> Conversation | None:
+        """The row's id, owner and assistant binding only: no history, so nothing is expanded."""
+        with Session(cls.get_engine()) as session:
+            row = session.exec(
+                select(cls.id, cls.user_id, cls.initial_assistant_id, cls.is_workflow_conversation).where(cls.id == id_)
+            ).first()
+        if row is None:
+            return None
+        return cls(
+            id=row[0],
+            conversation_id=row[0],
+            user_id=row[1],
+            initial_assistant_id=row[2],
+            is_workflow_conversation=row[3],
+        )
 
     @classmethod
     def exists(cls, id_: str) -> bool:
@@ -875,6 +1126,51 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
         ai_message = messages[message_index * 2 + 1]
         return user_message, ai_message
 
+    def empty_answer_failure_indexes(self) -> set[int]:
+        """History indexes whose latest assistant message is an empty-answer failure.
+
+        Such a turn carries nothing worth replaying to the model, so history builders skip its
+        user and assistant messages and a retry at the same index replaces it (EPMCDME-17344).
+        """
+        latest_assistant: dict[int, GeneratedMessage] = {}
+        for message in self.history or []:
+            if (
+                isinstance(message, GeneratedMessage)
+                and message.history_index is not None
+                and message.role == ChatRole.ASSISTANT.value
+            ):
+                latest_assistant[message.history_index] = message
+        return {index for index, message in latest_assistant.items() if message.is_empty_answer_failure()}
+
+    def _dedupe_history_messages(self, failed_indexes: set[int]) -> dict[tuple, GeneratedMessage]:
+        """Keep one message per (role, history_index); the last write wins, first-seen order is kept."""
+        unique_messages: dict[tuple, GeneratedMessage] = {}
+        for message in self.history or []:
+            if not isinstance(message, GeneratedMessage):
+                continue
+            if message.history_index is None or message.history_index in failed_indexes:
+                continue
+            unique_messages[(message.role, message.history_index)] = message
+        return unique_messages
+
+    @staticmethod
+    def _user_chat_message(message: GeneratedMessage) -> ChatMessage:
+        user_text = message.message or ""
+        if message.a2ui_action is not None:
+            from codemie.service.conversation.a2ui_intake import materialize_a2ui_action_text
+
+            user_text = materialize_a2ui_action_text(user_text, message.a2ui_action, message.a2ui_data_model)
+        return ChatMessage(role=ChatRole.USER, message=user_text)
+
+    @staticmethod
+    def _assistant_chat_message(message: GeneratedMessage) -> ChatMessage:
+        assistant_text = message.message or ""
+        if message.a2ui_envelopes:
+            from codemie.service.conversation.a2ui_intake import materialize_a2ui_request_text
+
+            assistant_text = materialize_a2ui_request_text(assistant_text, message.a2ui_envelopes)
+        return ChatMessage(role=ChatRole.ASSISTANT, message=assistant_text)
+
     def to_chat_history(self) -> List[ChatMessage]:
         """
         Convert conversation history to ChatMessage list.
@@ -886,40 +1182,15 @@ class Conversation(BaseModelWithSQLSupport, Owned, table=True):
         if not self.history:
             return []
 
-        unique_messages = {}
-
-        for message in self.history:
-            if not isinstance(message, GeneratedMessage):
-                continue
-
-            if message.history_index is None:
-                continue
-
-            # Use tuple of (role, history_index) as the key
-            key = (message.role, message.history_index)
-            unique_messages[key] = message
+        unique_messages = self._dedupe_history_messages(self.empty_answer_failure_indexes())
 
         chat_messages: List[ChatMessage] = []
         for (role, _), message in unique_messages.items():
             match role:
                 case ChatRole.USER.value:
-                    user_text = message.message or ""
-                    if message.a2ui_action is not None:
-                        from codemie.service.conversation.a2ui_intake import materialize_a2ui_action_text
-
-                        user_text = materialize_a2ui_action_text(
-                            user_text, message.a2ui_action, message.a2ui_data_model
-                        )
-                    chat_message = ChatMessage(role=ChatRole.USER, message=user_text)
-                    chat_messages.append(chat_message)
+                    chat_messages.append(self._user_chat_message(message))
                 case ChatRole.ASSISTANT.value:
-                    assistant_text = message.message or ""
-                    if message.a2ui_envelopes:
-                        from codemie.service.conversation.a2ui_intake import materialize_a2ui_request_text
-
-                        assistant_text = materialize_a2ui_request_text(assistant_text, message.a2ui_envelopes)
-                    chat_message = ChatMessage(role=ChatRole.ASSISTANT, message=assistant_text)
-                    chat_messages.append(chat_message)
+                    chat_messages.append(self._assistant_chat_message(message))
                 case _:
                     # Skip messages with unknown roles
                     logger.debug(f"Skipping message with unknown role: {role}")
@@ -1089,7 +1360,7 @@ class ConversationResponse(BaseModel):
     image_generation_model: Optional[str] = None
     folder: Optional[str] = None
     pinned: Optional[bool] = False
-    history: Optional[List[GeneratedMessage]] = Field(default_factory=list)
+    history: Optional[List[ConversationHistoryEntry]] = Field(default_factory=list)
     user_id: Optional[str] = None
     user_name: Optional[str] = None
     assistant_ids: Optional[List[str]] = Field(default_factory=list)
@@ -1115,6 +1386,19 @@ class ConversationResponse(BaseModel):
     attributes: dict[str, str] | None = Field(default=None, description=CONVERSATION_RUN_ATTRIBUTES_RESPONSE_DESC)
 
     pagination: Optional[ConversationHistoryPaginationData] = None
+
+    @field_validator("history", mode="before")
+    @classmethod
+    def _as_entries(cls, history: Any) -> Any:
+        """Stored entries become response entries with no key; the route sets the keys (`with_entry_keys`)."""
+        if not isinstance(history, list):
+            return history
+        return [
+            ConversationHistoryEntry.of(item)
+            if isinstance(item, GeneratedMessage) and not isinstance(item, ConversationHistoryEntry)
+            else item
+            for item in history
+        ]
 
     @model_serializer(mode="wrap")
     def _exclude_null_pagination(self, handler):

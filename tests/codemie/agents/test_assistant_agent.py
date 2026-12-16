@@ -286,6 +286,21 @@ def test_generate_forwards_chat_history_to_orchestrator(mock_invoke, _mock_persi
     assert kwargs["history"] == history
 
 
+@patch(f"{_AGENT_MOD}.record_empty_answer")
+@patch(f"{_AGENT_MOD}.AIToolsAgent._get_tool_errors", return_value=[])
+@patch(f"{_AGENT_MOD}.AIToolsAgent._persist_generated_workspace_files")
+@patch("codemie.agents.aws_bedrock.agentcore_executor.BedrockAgentCoreRuntimeService.invoke_agentcore_runtime")
+def test_generate_keeps_empty_agentcore_output_as_success(mock_invoke, _mock_persist, _mock_errors, mock_record):
+    mock_invoke.return_value = {"output": "", "thoughts": [], "time_elapsed": 0.1}
+
+    result = _make_agentcore_agent().generate()
+
+    assert result.success is True
+    assert result.generated == ""
+    assert result.agent_error is None
+    mock_record.assert_not_called()
+
+
 class TestResolveLlmModel:
     """_resolve_llm_model delegates the project rule to ProjectModelPolicy."""
 
@@ -296,6 +311,7 @@ class TestResolveLlmModel:
         agent = AIToolsAgent.__new__(AIToolsAgent)
         agent.assistant = MagicMock(project=project, is_global=is_global)
         agent.llm_model = llm_model
+        agent.user = None
         agent._resolved_llm_model = None
         return agent
 

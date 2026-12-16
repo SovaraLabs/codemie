@@ -351,6 +351,26 @@ class TestWatchStaleIndexing:
 
         assert "idx-lost" not in cron_watchdog._resuming_ids
 
+    def test_failed_claim_writes_nothing(self, cron_watchdog):
+        """EPMCDME-13219: a lost claim neither resumes nor rotates the SharePoint run token."""
+        mock_index = MagicMock()
+        mock_index.id = "idx-sp-lost"
+        mock_index.index_type = "knowledge_base_sharepoint"
+
+        with (
+            patch("codemie.triggers.bindings.cron.IndexInfo.get_stale_in_progress", return_value=[mock_index]),
+            patch("codemie.triggers.bindings.cron.IndexInfo.try_claim_for_resume", return_value=False),
+            patch("codemie.triggers.bindings.cron.IndexInfo.rotate_run_token") as rotate,
+            patch("codemie.triggers.bindings.cron.IndexInfo.find_by_id") as find_by_id,
+            patch.object(cron_watchdog._watchdog_executor, "submit") as submit,
+        ):
+            cron_watchdog._Cron__watch_stale_indexing()
+
+        rotate.assert_not_called()
+        find_by_id.assert_not_called()
+        submit.assert_not_called()
+        mock_index.set_error.assert_not_called()
+
     def test_fresh_index_vanished_removes_id(self, cron_watchdog):
         """When IndexInfo disappears after claim, id is removed."""
         mock_index = MagicMock()
@@ -422,6 +442,26 @@ class TestRunResume:
             cron_watchdog._Cron__run_resume(index_info)
 
         mock_resume.assert_called_once_with(index_info)
+
+    def test_stale_run_stops_quietly(self, cron_watchdog):
+        """A stale job (run token rotated by a newer job) is not logged as a failed resume."""
+        from codemie.rest_api.models.index import StaleRunException
+
+        index_info = MagicMock()
+        index_info.id = "idx-stale"
+        cron_watchdog._resuming_ids.add("idx-stale")
+
+        with (
+            patch(
+                "codemie.triggers.bindings.cron.resume_stale_datasource",
+                side_effect=StaleRunException("rotated"),
+            ),
+            patch("codemie.triggers.bindings.cron.logger") as mock_logger,
+        ):
+            cron_watchdog._Cron__run_resume(index_info)
+
+        assert not any("failed to resume" in str(c) for c in mock_logger.error.call_args_list)
+        assert "idx-stale" not in cron_watchdog._resuming_ids
 
 
 # ---------------------------------------------------------------------------
@@ -998,7 +1038,8 @@ def test_create_cron_trigger_without_day_of_week_fires_daily():
 def test_tracked_run_sync_success(mock_run_cls, mock_repo_cls):
     mock_repo = mock_repo_cls.return_value
     mock_run = MagicMock(id="run-1")
-    mock_repo.create.return_value = mock_run
+    mock_repo.create_run_guarded.return_value = None
+    mock_run_cls.return_value = mock_run
 
     actor = MagicMock(return_value=None)
     _tracked_run_sync(actor, scheduler_id="sched-1", resource_id="res-1", payload=MagicMock())
@@ -1008,7 +1049,7 @@ def test_tracked_run_sync_success(mock_run_cls, mock_repo_cls):
     assert ctor_kwargs["scheduler_id"] == "sched-1"
     assert ctor_kwargs["status"] == "running"
     assert ctor_kwargs["input_data"] == {"resourceId": "res-1"}
-    mock_repo.create.assert_called_once()
+    mock_repo.create_run_guarded.assert_called_once()
 
     mock_repo.update.assert_called_once()
     update_fields = mock_repo.update.call_args[0][1]
@@ -1022,7 +1063,8 @@ def test_tracked_run_sync_success(mock_run_cls, mock_repo_cls):
 def test_tracked_run_sync_failure(mock_run_cls, mock_repo_cls):
     mock_repo = mock_repo_cls.return_value
     mock_run = MagicMock(id="run-2")
-    mock_repo.create.return_value = mock_run
+    mock_repo.create_run_guarded.return_value = None
+    mock_run_cls.return_value = mock_run
 
     actor = MagicMock(side_effect=RuntimeError("boom"))
     with pytest.raises(RuntimeError, match="boom"):
@@ -1038,7 +1080,8 @@ def test_tracked_run_sync_failure(mock_run_cls, mock_repo_cls):
 @patch("codemie.rest_api.models.scheduler_run.SchedulerRun")
 def test_tracked_run_sync_skipped_outcome_recorded_as_skipped(mock_run_cls, mock_repo_cls):
     mock_repo = mock_repo_cls.return_value
-    mock_repo.create.return_value = MagicMock(id="run-3")
+    mock_repo.create_run_guarded.return_value = None
+    mock_run_cls.return_value = MagicMock(id="run-3")
 
     actor = MagicMock(return_value={"status": "skipped", "reason": "lock held"})
     _tracked_run_sync(actor, scheduler_id="sched-3", payload=MagicMock())
@@ -1055,7 +1098,8 @@ def test_tracked_run_sync_skipped_outcome_recorded_as_skipped(mock_run_cls, mock
 @patch("codemie.rest_api.models.scheduler_run.SchedulerRun")
 def test_tracked_run_sync_failed_outcome_recorded_as_failed(mock_run_cls, mock_repo_cls):
     mock_repo = mock_repo_cls.return_value
-    mock_repo.create.return_value = MagicMock(id="run-3b")
+    mock_repo.create_run_guarded.return_value = None
+    mock_run_cls.return_value = MagicMock(id="run-3b")
 
     actor = MagicMock(return_value={"status": "failed", "reason": "no credentials"})
     _tracked_run_sync(actor, scheduler_id="sched-3b", payload=MagicMock())
@@ -1142,7 +1186,8 @@ def test_extract_datasource_metrics_swallows_db_errors(mock_index_cls):
 def test_tracked_run_sync_persists_metrics(mock_run_cls, mock_repo_cls, mock_extract):
     mock_repo = mock_repo_cls.return_value
     mock_run = MagicMock(id="run-4")
-    mock_repo.create.return_value = mock_run
+    mock_repo.create_run_guarded.return_value = None
+    mock_run_cls.return_value = mock_run
 
     _tracked_run_sync(MagicMock(), scheduler_id="sched-4", payload=MagicMock())
 
@@ -1434,6 +1479,7 @@ def _run_tracked(actor_attr, standalone, availability, scheduler_id="sched-1"):
         else patch.dict({}),
     ):
         cfg.STANDALONE = standalone
+        repo_cls.return_value.create_run_guarded.return_value = None  # None = row inserted, run admitted
         asyncio.run(_tracked_run(spy, scheduler_id, task="t"))
     return called, repo_cls.return_value, avail, log
 
@@ -1442,6 +1488,7 @@ def _run_tracked(actor_attr, standalone, availability, scheduler_id="sched-1"):
 def test_assistant_job_skipped_without_row_when_core_off(actor_attr):
     called, repo, _, log = _run_tracked(actor_attr, True, CORE_OFF)
     assert not called
+    repo.create_run_guarded.assert_not_called()
     repo.create.assert_not_called()
     log.warning.assert_called_once()
     args = log.warning.call_args[0]
@@ -1452,17 +1499,41 @@ def test_assistant_job_skipped_without_row_when_core_off(actor_attr):
 def test_datasource_actor_runs_when_core_off():
     called, repo, _, _ = _run_tracked(None, True, CORE_OFF)
     assert called
-    repo.create.assert_called_once()
+    repo.create_run_guarded.assert_called_once()
 
 
 @pytest.mark.parametrize("actor_attr", ["invoke_assistant", "invoke_workflow"])
 def test_core_actor_runs_when_core_on(actor_attr):
     called, repo, _, _ = _run_tracked(actor_attr, True, CORE_ON)
     assert called
-    repo.create.assert_called_once()
+    repo.create_run_guarded.assert_called_once()
 
 
 def test_core_actor_runs_without_consulting_core_when_not_standalone():
     called, repo, avail, _ = _run_tracked("invoke_workflow", False, CORE_OFF)
     assert called
     avail.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cron_does_not_run_the_sharepoint_fetch_sweep(cron_instance):
+    """The app's startup owns the SharePoint fetch time limit, so it also runs with the trigger engine off."""
+    with (
+        patch('codemie.triggers.bindings.cron.AsyncIOScheduler') as mock_aps,
+        patch('codemie.triggers.bindings.cron.logger'),
+        patch('codemie.triggers.bindings.cron.config.STALE_INDEXING_WATCHDOG_ENABLED', True),
+    ):
+        await cron_instance.start_async()
+
+    jobs = [c.args[0] for c in mock_aps.return_value.add_job.call_args_list]
+    assert jobs == [cron_instance._Cron__watch_settings, cron_instance._Cron__watch_stale_indexing]
+
+
+def test_the_stale_indexing_watchdog_does_not_run_the_sharepoint_fetch_sweep(cron_watchdog):
+    with (
+        patch("codemie.triggers.bindings.cron.IndexInfo.get_stale_in_progress", return_value=[]),
+        patch("codemie.triggers.bindings.cron.IndexInfo.get_expired_sharepoint_fetching") as sweep,
+    ):
+        cron_watchdog._Cron__watch_stale_indexing()
+
+    sweep.assert_not_called()

@@ -14,15 +14,17 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Any, List, Optional
+from typing import Any, ClassVar, List, Optional
 
 from codemie.core.ability import Ability, Action, Owned
 from codemie.core.models import FileNamesCountValidatorMixin, RunAttributesValidatorMixin, TokensUsage, UserEntity
 from codemie.core.run_attributes import RUN_ATTRIBUTES_RESPONSE_DESC, WORKFLOW_RUN_ATTRIBUTES_REQUEST_DESC
+from codemie.core.unicode_utils import replace_lone_surrogates
 from codemie.rest_api.models.base import BaseModelWithSQLSupport, CommonBaseModel, PydanticListType, PydanticType
 from codemie.rest_api.models.conversation import GeneratedMessage
 from codemie.rest_api.security.user import User
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_serializer
+from sqlalchemy import Integer
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Column
 from sqlmodel import Field as SQLField
@@ -177,6 +179,10 @@ class WorkflowExecution(BaseModelWithSQLSupport, Owned, table=True):
     conversation_id: Optional[str] = SQLField(default=None, index=True)
     parent_execution_id: Optional[str] = SQLField(default=None, index=True)
     active_sub_execution_id: Optional[str] = SQLField(default=None, index=True)
+    config_hash: str | None = SQLField(default=None)
+    # Raised only by SQL expression in WorkflowExecutionStateFinding.add_finding; update() must not rewrite it
+    findings_total: int = SQLField(default=0, sa_column=Column(Integer, nullable=False, server_default=text("0")))
+    _MERGE_EXCLUDED_COLUMNS: ClassVar[tuple[str, ...]] = ("findings_total",)
     # Custom PostgreSQL indexes
     __table_args__ = (Index('ix_workflow_executions_created_by_user_id', text("(created_by->>'user_id')")),)
 
@@ -211,9 +217,21 @@ class WorkflowExecution(BaseModelWithSQLSupport, Owned, table=True):
         Deletion order: thoughts (grandchild) → transitions (child) → states (child).
         """
         from sqlalchemy import delete as sql_delete
+        from codemie.core.workflow_models.workflow_execution_findings import WorkflowExecutionStateFinding
 
         if not execution_ids:
             return
+
+        # A running workflow may still be writing findings. add_finding holds FOR KEY SHARE on the execution row,
+        # so this lock waits for an in-flight finding to commit, and a finding started after it sees no execution.
+        session.exec(select(cls.id).where(cls.execution_id.in_(execution_ids)).order_by(cls.id).with_for_update()).all()
+
+        # Findings are keyed by execution_id and have no children
+        session.exec(
+            sql_delete(WorkflowExecutionStateFinding).where(
+                WorkflowExecutionStateFinding.execution_id.in_(execution_ids)
+            )
+        )
 
         # Gather state IDs needed to cascade to thoughts (which key off execution_state_id)
         state_ids = session.exec(
@@ -277,9 +295,9 @@ class WorkflowExecution(BaseModelWithSQLSupport, Owned, table=True):
         # this form is more consistent with the sibling child-delete pattern.
         session.exec(sql_delete(cls).where(cls.execution_id.in_(execution_ids)))
 
-    def start_progress(self):
-        self.overall_status = WorkflowExecutionStatusEnum.IN_PROGRESS
-        self.save()
+    def is_active(self) -> bool:
+        """True while the execution has not started yet or is still running."""
+        return self.overall_status in (WorkflowExecutionStatusEnum.IN_PROGRESS, WorkflowExecutionStatusEnum.NOT_STARTED)
 
     def is_owned_by(self, user: User):
         return self.created_by.user_id == user.id
@@ -301,6 +319,23 @@ class WorkflowExecutionOutputChangeRequest(BaseModel):
     request: str
 
 
+class FindingResponse(BaseModel):
+    """A runtime contract finding as shown on the execution GET."""
+
+    id: str | None = None
+    execution_state_id: str
+    state_id: str
+    iteration_key: str
+    check: str
+    field: str
+    expected: str | None = None
+    actual: str | None = None
+    mode: str
+    message: str
+    provenance: dict[str, Any] | None = None
+    date: datetime | None = None
+
+
 class WorkflowExecutionResponse(BaseModel):
     id: Optional[str] = None
     prompt: Optional[str] = None
@@ -316,11 +351,23 @@ class WorkflowExecutionResponse(BaseModel):
     updated_by: Optional[UserEntity] = None
     date: Optional[datetime] = None
     update_date: Optional[datetime] = None
+    findings: list[FindingResponse] | None = None
+    findings_total: int | None = None
+    dropped_count: int | None = None
 
     @field_validator('file_names', mode='before')
     @classmethod
     def coerce_file_names(cls, v: Any) -> list[str]:
         return v or []
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_runtime_fields(self, handler):
+        # Runtime fields exist only while runtime checks are on; a None value means the key is left out
+        data = handler(self)
+        for key in ("findings", "findings_total", "dropped_count"):
+            if data.get(key) is None:
+                data.pop(key, None)
+        return data
 
 
 class CreateWorkflowExecutionRequest(FileNamesCountValidatorMixin, RunAttributesValidatorMixin, BaseModel):
@@ -349,10 +396,20 @@ class CreateWorkflowExecutionRequest(FileNamesCountValidatorMixin, RunAttributes
     )
     attributes: dict[str, str] | None = Field(default=None, description=WORKFLOW_RUN_ATTRIBUTES_REQUEST_DESC)
 
+    @field_validator('user_input')
+    @classmethod
+    def sanitize_user_input(cls, v: Optional[str]) -> Optional[str]:
+        return v if v is None else replace_lone_surrogates(v)
+
 
 class ResumeWorkflowExecutionRequest(FileNamesCountValidatorMixin, BaseModel):
     user_input: str | None = None
     file_names: list[str] | None = None
+
+    @field_validator('user_input')
+    @classmethod
+    def sanitize_user_input(cls, v: str | None) -> str | None:
+        return v if v is None else replace_lone_surrogates(v)
 
 
 class WorkflowExecutionStateThoughtShort(BaseModel):
@@ -413,6 +470,6 @@ class WorkflowConversationListItem(BaseModel):
     execution_count: int  # Number of executions in this conversation
     last_user_input: Optional[str] = None
     last_execution_id: Optional[str] = None
-    last_execution_status: Optional[WorkflowExecutionStatusEnum] = None
+    last_execution_status: WorkflowExecutionStatusEnum | None = None
     date: datetime  # Date of first execution
-    update_date: Optional[datetime] = None  # Date of last execution
+    update_date: datetime | None = None  # Date of last execution

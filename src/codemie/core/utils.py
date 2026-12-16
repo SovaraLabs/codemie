@@ -31,10 +31,12 @@ import pathspec
 import hashlib
 
 from codemie_tools.base.utils import get_encoding
+from codemie.core.constants import ChatRole
 from codemie_tools.base.file_object import FileObject
 
 from codemie.configs import logger, config
 from codemie.configs.llm_config import CostConfig
+from codemie.core.token_cost import uncached_input_tokens
 from codemie.service.llm_service.llm_service import llm_service
 from codemie.service.spend.routing import LLMCallClass, uses_litellm
 
@@ -75,13 +77,35 @@ def sanitize_string(input_string: str) -> str:
     return sanitized_string
 
 
+_NON_TEXT_BLOCK_TYPES = frozenset(
+    {"thinking", "reasoning", "redacted_thinking", "tool_use", "tool_call", "function_call"}
+)
+
+
+def _is_text_block_list(items: list) -> bool:
+    """True when every element is a dict or str and at least one is a dict."""
+    return all(isinstance(block, (dict, str)) for block in items) and any(isinstance(block, dict) for block in items)
+
+
+def _text_block_values(items: list) -> list[str]:
+    """Collect the text of str elements and of dict blocks whose type is not a non-text type."""
+    return [
+        block if isinstance(block, str) else (block.get('text') or '')
+        for block in items
+        if isinstance(block, str) or (isinstance(block, dict) and block.get('type') not in _NON_TEXT_BLOCK_TYPES)
+    ]
+
+
 def extract_text_from_llm_output(llm_output: Any, return_last: bool = False) -> str:
     """
     Extracts text from various input formats.
 
     This function handles different input types and converts them to a string format:
     - If input is a string, returns it as-is
-    - If input is a list of dictionaries, returns the 'text' value from the first dictionary
+    - If input is a list of content blocks (dictionaries), returns the concatenated 'text' of its text
+      blocks; thinking, reasoning and tool blocks are skipped, so a leading non-text block no
+      longer hides the answer (EPMCDME-17346). String elements count as text. With
+      return_last=True only the last text block is returned.
     - If input is an empty list, returns an empty string
     - For all other cases, converts the input to string
 
@@ -100,14 +124,15 @@ def extract_text_from_llm_output(llm_output: Any, return_last: bool = False) -> 
         >>> extract_text_from_llm_output([])
         ''
     """
-    needed_index = -1 if return_last else 0
-
     if isinstance(llm_output, str):
         return llm_output
 
     if isinstance(llm_output, list):
-        if len(llm_output) > 0 and isinstance(llm_output[needed_index], dict):
-            return llm_output[needed_index].get('text', '')
+        if _is_text_block_list(llm_output):
+            text_blocks = _text_block_values(llm_output)
+            if return_last:
+                return text_blocks[-1] if text_blocks else ''
+            return ''.join(text_blocks)
         if len(llm_output) == 0:
             return ''
 
@@ -181,14 +206,18 @@ def unpack_json_strings(obj):
         try:
             parsed = json.loads(obj)
             # Avoid parsing plain numbers/bools/null
-            if isinstance(parsed, (dict, list)):
+            if isinstance(parsed, dict | list):
                 return unpack_json_strings(parsed)
         except Exception:
             pass
     return obj
 
 
-def calculate_tokens(text: str, llm_model: str = llm_service.default_llm_model):
+def calculate_tokens(text: str, llm_model: str | None = None):
+    # Resolved lazily rather than as a default argument: default_llm_model reads the model catalog,
+    # which is database-backed, and a default argument would run that query at module-import time.
+    if llm_model is None:
+        llm_model = llm_service.default_llm_model
     encoding = get_encoding(llm_model)
     return len(encoding.encode(str(text), disallowed_special=()))
 
@@ -409,8 +438,8 @@ def calculate_token_cost(
     This function calculates the total cost of tokens used in an LLM operation, supporting
     both LangChain format (input_tokens = total) and Claude native format (separate tokens).
 
-    Cache creation cost is only calculated if cache_creation_input_token_cost is configured
-    in the model's CostConfig. If not configured, cache_creation_cost will be 0.
+    Cache creation tokens are priced at cache_creation_input_token_cost when the model's CostConfig
+    sets it, else at the input price, so cache writes are never free.
 
     Args:
         llm_model: LLM Model name
@@ -427,7 +456,7 @@ def calculate_token_cost(
         tuple[float, float, float]: (total_cost, cached_tokens_cost, cache_creation_cost)
             - total_cost: Total cost in USD (prompt + cache_creation + cache_read + output)
             - cached_tokens_cost: Cache read cost only in USD (0 if not configured)
-            - cache_creation_cost: Cache creation cost only in USD (0 if not configured)
+            - cache_creation_cost: Cache creation cost only in USD (at the input price if not configured)
 
     Example:
         >>> from codemie.configs.llm_config import CostConfig
@@ -438,20 +467,8 @@ def calculate_token_cost(
         >>> config_claude = CostConfig(input=0.000003, output=0.000015, cache_creation_input_token_cost=0.00000375)
         >>> total, cached, creation = calculate_token_cost("claude", config_claude, 7, 17, 18504, 37202)
     """
-    # Anthropic-native responses (/v1/messages) report ``input_tokens`` as the
-    # real prompt only, with ``cached_tokens`` and ``cache_creation_tokens``
-    # tracked as separate buckets. OpenAI-compatible responses (/chat/completions,
-    # /responses) instead report ``input_tokens`` as a superset that already
-    # includes both cache buckets, so charging the input rate on the raw value
-    # double-counts the cache-read tokens at the full prompt rate.
-    # Detect the superset case by comparing magnitudes: when ``input_tokens``
-    # is at least ``cached_tokens + cache_creation_tokens`` the extra is the
-    # real prompt (possibly zero when everything was served from cache);
-    # otherwise the value is already pure prompt.
-    if input_tokens >= cached_tokens + cache_creation_tokens:
-        prompt_tokens = input_tokens - cached_tokens - cache_creation_tokens
-    else:
-        prompt_tokens = input_tokens
+    # Charging the input rate on a superset input_tokens would double-count the cache buckets.
+    prompt_tokens = uncached_input_tokens(input_tokens, cached_tokens, cache_creation_tokens)
 
     # Calculate pure prompt tokens cost
     prompt_tokens_cost = prompt_tokens * cost_config.input
@@ -459,14 +476,12 @@ def calculate_token_cost(
     # Calculate output tokens cost
     output_cost = output_tokens * cost_config.output
 
-    # Calculate cache creation tokens (applicable only for Anthropic models)
-    cache_creation_cost = 0.0
-    if (
-        cache_creation_tokens > 0
-        and hasattr(cost_config, 'cache_creation_input_token_cost')
-        and cost_config.cache_creation_input_token_cost is not None
-    ):
-        cache_creation_cost = cache_creation_tokens * cost_config.cache_creation_input_token_cost
+    # Cache writes: the configured write price, else the input price (the tokens were taken out of
+    # prompt_tokens above, so without a price they would cost nothing).
+    cache_creation_rate = getattr(cost_config, 'cache_creation_input_token_cost', None)
+    if cache_creation_rate is None:
+        cache_creation_rate = cost_config.input
+    cache_creation_cost = cache_creation_tokens * cache_creation_rate if cache_creation_tokens > 0 else 0.0
 
     # Calculate cached tokens cost if available and cached tokens are present
     cached_tokens_cost = 0.0
@@ -484,7 +499,6 @@ def calculate_token_cost(
     # Calculate total cost
     total_cost = prompt_tokens_cost + output_cost + cached_tokens_cost + cache_creation_cost
 
-    cache_creation_rate = getattr(cost_config, 'cache_creation_input_token_cost', 0.0) or 0.0
     logger.debug(
         f"Token cost [{llm_model}]: "
         f"Prompt({prompt_tokens}*${cost_config.input:.6f}=${prompt_tokens_cost:.6f}) + "
@@ -591,9 +605,10 @@ def _collect_files_from_conversation(conversation_id: str, history_index: int | 
     # This ensures edited messages with removed files don't leave old file references accessible
     unique_messages = _get_unique_messages_from_history(history, history_index)
 
-    # Collect files only from the latest version of each message
+    # Collect files only from the latest version of each user message: an assistant message's
+    # `file_names` are files it published, not uploads to hand back to the model.
     for message in unique_messages.values():
-        if message.file_names:
+        if message.role == ChatRole.USER and message.file_names:
             _process_file_names_to_objects(message.file_names, unique_files_dict)
 
 

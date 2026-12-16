@@ -21,12 +21,37 @@ recomputes those families for that slice from raw rows (see rollups.py).
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import date, datetime, time, timedelta, timezone
 from enum import IntFlag
+from typing import Any
 
 from codemie.repository.cli_analytics.postgres.agent_call_attribution import AGENT_CALL_TOOLS
+from codemie.repository.cli_analytics.postgres.hook_row_sql import SUBAGENT_SESSION_PLATFORMS
 from codemie.repository.cli_analytics.postgres.otlp import DecodedBatch, HookRow, LogRow, MetricRow, SpanRow, UsageRow
 from codemie.repository.cli_analytics.vocabulary import ROLLUP_METRICS, SKILL_DISPATCH_EVENT, EventKind, SpanKind
+
+
+# The user rollup's per-day dirty mark (`user_rollup_day_state.touched`), for the sessions whose stored facts changed:
+# the refresher's recompute and the price meta sweep (rollups.py) both count a session through it.
+# One more recompute on the start day of each of the sessions (`$1`): the user rollup (`user_rollup`) rebuilds a day
+# whose `touched` differs from the `built_touched` its build recorded. A day without a state row gets one the rollup
+# job reads as never built (no rates version). In day order, so two transactions take the row locks the same way.
+TOUCH_USER_ROLLUP_DAYS = """
+INSERT INTO user_rollup_day_state (start_day, sessions, active, last_sum, cost_sum, ident_sum, class_sum,
+                                   rates_version, touched)
+SELECT x.day, 0, 0, 0, 0, 0, 0, '', 1
+FROM (SELECT DISTINCT (started_at AT TIME ZONE 'UTC')::date AS day
+      FROM session_dims WHERE session_id = ANY($1::text[]) AND started_at IS NOT NULL) x
+ORDER BY x.day
+ON CONFLICT (start_day) DO UPDATE SET touched = user_rollup_day_state.touched + 1"""
+
+
+async def touch_user_rollup_days(conn: Any, session_ids: Sequence[str]) -> None:
+    """Count a change on the start day of every session of `session_ids`, so the user rollup rebuilds the day. Not
+    bounded here: the caller wraps the call in `asyncio.timeout`, inside its savepoint."""
+    if session_ids:
+        await conn.execute(TOUCH_USER_ROLLUP_DAYS, sorted(set(session_ids)))
 
 
 class RollupFamily(IntFlag):
@@ -60,6 +85,7 @@ _SPAN_HOOK_TYPES = frozenset(
     }
 )
 _PROMPT_SUBMIT = "agent.prompt.submit"
+_SUBAGENT_START = "agent.subagent.start"
 _SUBAGENT_USAGE = "agent.subagent.usage"
 # An api_request without a request_id this close to midnight also marks the neighbouring day (bounds
 # inclusive): the window in which the recompute matches it with a transcript request by fingerprint.
@@ -197,8 +223,24 @@ def _mark_hook(keys: DirtyKeys, hook: HookRow) -> None:
         _mark_span_hook(keys, hook)
         if carries_lines(hook):
             _mark(keys, hook.day, hook.session_id, RollupFamily.METRIC_FACTS)
+        if _names_subagent_session(hook):
+            # session_dims.is_subagent of the named session is set by this event, which lies in another session.
+            _mark(keys, hook.day, hook.agent_id, RollupFamily.SESSION)
     elif hook.event_type == _SUBAGENT_USAGE:
         _mark(keys, hook.day, hook.session_id, RollupFamily.USAGE_FACTS)
+
+
+def _names_subagent_session(hook: HookRow) -> bool:
+    """The Python twin of `hook_row_sql.names_subagent_session`."""
+    if (
+        hook.event_type != _SUBAGENT_START
+        or not hook.session_id
+        or not hook.agent_id
+        or hook.agent_id == hook.session_id
+    ):
+        return False
+    attrs = json.loads(hook.attrs) if hook.attrs else None
+    return isinstance(attrs, dict) and attrs.get("platform") in SUBAGENT_SESSION_PLATFORMS
 
 
 def _mark_span(keys: DirtyKeys, span: SpanRow) -> None:
