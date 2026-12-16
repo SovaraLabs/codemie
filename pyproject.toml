@@ -16,8 +16,6 @@ include = ["llm-templates/**/*", "src/codemie/templates/email/**/*"]
 packages = [{ include = "codemie", from = "src" }, { include = "codemie_tools", from = "src" }, { include = "codemie_integrations", from = "src" }, { include = "codemie_acs", from = "src" }]
 
 [tool.poetry.dependencies]
-sovara = {version = ">=0.14.0,<0.15", optional = true}
-sovara-langchain = {version = ">=0.3.0,<0.4", optional = true}
 python = ">=3.12,<3.14" # upper limit is required because of youtube-transcript-api from markitdown
 azure-devops = "^7.1.0b4"
 azure-keyvault-keys = "^4.9.0"
@@ -59,6 +57,7 @@ pathspec = "^0.12.1"
 openhands_aci = "0.1.2"
 codemie-enterprise = {version = "2.3.50", source = "codemie-artifact-registry-gcp", optional = true}
 #codemie-enterprise = {path = "../codemie-enterprise", develop = true, optional = true}
+sovara-langchain = {version = ">=0.3.0,<0.4", optional = true}
 # Security (EPMCDME-17213): pin >=4.0.0 to fix CVE-2026-126190 (HIGH, transitive dependency of beautifulsoup4)
 soupsieve = ">=4.0.0"
 # Security (EPMCDME-13445): pin >=3.3.0 to fix CVE-2026-49851, CVE-2026-59922, CVE-2026-59925, CVE-2026-59928 (HIGH, transitive via nbconvert)
@@ -205,8 +204,8 @@ urllib3 = "^2.8.0"
 
 
 [tool.poetry.extras]
-enterprise = ["codemie-enterprise", "sovara", "sovara-langchain"]
-sovara = ["sovara", "sovara-langchain"]
+enterprise = ["codemie-enterprise", "sovara-langchain"]
+sovara = ["sovara-langchain"]
 pdf-svg = ["cairosvg"]
 headroom-sdk = ["headroom-ai"]
 headroom-sdk-ml = ["headroom-ai", "transformers", "onnxruntime", "huggingface-hub"]

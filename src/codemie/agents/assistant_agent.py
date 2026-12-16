@@ -56,6 +56,7 @@ from codemie.agents.utils import (
     render_text_description_and_args,
     get_run_config,
     mark_trace_cancelled_by_hedging,
+    member_project,
 )
 from codemie.chains.base import StreamedGenerationResult, GenerationResult
 from codemie.chains.pure_chat_chain import PureChatChain
@@ -609,7 +610,7 @@ class AIToolsAgent(WorkspaceAwareAgent):
             assistant_version=assistant_version,
             trace_context=self.trace_context,  # Pass trace context for workflow unification
             request_uuid=self.request_uuid,
-            project=self.assistant.project if self.assistant else None,
+            project=member_project(self.assistant.project if self.assistant else None, self.user),
         )
 
     @staticmethod

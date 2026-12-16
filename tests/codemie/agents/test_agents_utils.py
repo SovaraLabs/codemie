@@ -14,6 +14,8 @@
 
 from inspect import signature
 
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import patch, Mock, MagicMock
 from typing import Dict, Any, List, Generator
@@ -28,6 +30,7 @@ from codemie.agents.utils import (
     get_repo_files_by_search_phrase_path,
     get_repo_tree,
     get_run_config,
+    member_project,
     parse_tool_input,
     render_text_description_and_args,
     sanitize_datasource_name,
@@ -699,6 +702,28 @@ class TestLangfuseLiteLLMErrorOutputCallback:
         trace_io.assert_not_called()
         mock_warning.assert_called_once()
         assert "Failed to set Langfuse output" in mock_warning.call_args[0][0]
+
+
+class TestMemberProject:
+    """A run is filed under its assistant's project only for that project's members."""
+
+    @pytest.mark.parametrize(
+        ("project_names", "admin_project_names", "expected"),
+        [
+            (["Payments"], [], "payments"),
+            ([], ["payments"], "payments"),
+            (["other"], [], None),  # e.g. a marketplace assistant from another project
+            ([], [], None),
+        ],
+    )
+    def test_membership_decides_the_project(self, project_names, admin_project_names, expected):
+        user = SimpleNamespace(project_names=project_names, admin_project_names=admin_project_names)
+
+        assert member_project("payments", user) == expected
+
+    def test_no_project_without_an_assistant_project_or_user(self):
+        assert member_project(None, SimpleNamespace(project_names=["payments"])) is None
+        assert member_project("payments", None) is None
 
 
 class TestGetRunConfigLangfuseCallbacks:

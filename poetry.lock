@@ -13381,13 +13381,13 @@ cffi = {version = ">=1.11", markers = "platform_python_implementation == \"PyPy\
 cffi = ["cffi (>=1.11)"]
 
 [extras]
-enterprise = ["codemie-enterprise", "sovara", "sovara-langchain"]
+enterprise = ["codemie-enterprise", "sovara-langchain"]
 headroom-sdk = ["headroom-ai"]
 headroom-sdk-ml = ["headroom-ai", "huggingface-hub", "onnxruntime", "transformers"]
 pdf-svg = ["cairosvg"]
-sovara = ["sovara", "sovara-langchain"]
+sovara = ["sovara-langchain"]
 
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12,<3.14"
-content-hash = "1ebe99e1e9a512579cc93bb5eaf17e82eb375c6abfa42daf97b5446f9e96e15e"
+content-hash = "f9d04a1d491da4931fd20de1195b789a02420a2e93a1ee9fe1516963b2c016c7"

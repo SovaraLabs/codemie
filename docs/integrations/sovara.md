@@ -31,13 +31,18 @@ name. Create the Sovara project before its runs are recorded, for example from t
 same provisioning job that creates the CodeMie project. Runs in a CodeMie project
 without a matching Sovara project are not recorded.
 
+A conversation is recorded in its assistant's project only when the user is a member
+of that project, so other projects' members never see it. Conversations with an
+assistant from a project you are not a member of, such as a marketplace assistant,
+are not recorded.
+
 ## What is recorded
 
 | CodeMie | Sovara |
 | --- | --- |
 | Conversation | A trace; each message is a turn |
 | Workflow execution | A trace; each run or resume is a turn, and each agent node is a subtrace named after its assistant |
-| Assistant called by another assistant | A subtrace of the calling run |
+| Assistant called by another assistant | Steps of the calling assistant's turn, after the transfer call |
 | Model call, tool call | A step with its input, output, token usage and errors |
 
 To leave one request out, set `observability_traces_enabled` to `false` in the request

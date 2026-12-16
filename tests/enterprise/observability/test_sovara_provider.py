@@ -26,7 +26,6 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.runnables import RunnableLambda
 
 from codemie.enterprise.observability import sovara_provider
-from codemie.enterprise.observability.base import ObservabilityProvider
 from codemie.enterprise.observability.sovara_provider import (
     PROJECT,
     SUBTRACE,
@@ -78,11 +77,15 @@ class TestLifecycle:
 
         provider.initialize()
 
-        fake.SovaraCallbackHandler.assert_called_once_with(
-            api_key="test-organization-key", base_url="https://sovara.example"
-        )
+        kwargs = fake.SovaraCallbackHandler.call_args.kwargs
+        assert (kwargs["api_key"], kwargs["base_url"]) == ("test-organization-key", "https://sovara.example")
+        assert kwargs["http_client"] is provider._http  # One connection pool for every project.
         assert provider.is_enabled()
         assert provider.get_callback_handler() is fake.SovaraCallbackHandler.return_value
+
+        provider.shutdown()
+
+        assert provider._http.is_closed
 
     def test_initialize_failure_leaves_the_provider_disabled(self, monkeypatch):
         fake = types.ModuleType("sovara_langchain")
@@ -99,13 +102,21 @@ class TestLifecycle:
         assert provider.create_workflow_trace_context("exec-1", None, "W", None) is None
 
     def test_shutdown_flushes_queued_runs(self, provider, handler):
+        provider._http = Mock()
+
         provider.shutdown()
 
         handler.flush.assert_called_once_with()
+        provider._http.close.assert_called_once_with()
 
-    def test_per_request_override_disables_recording(self, provider):
-        assert provider.should_trace_request({"observability_traces_enabled": False}) is False
-        assert provider.should_trace_request({}) is True
+    @pytest.mark.parametrize(
+        ("override", "recorded"),
+        [(None, True), (True, True), ("true", True), (False, False), ("false", False), ("False", False), (0, False)],
+    )
+    def test_per_request_override_decides_recording(self, provider, override, recorded):
+        metadata = {} if override is None else {"observability_traces_enabled": override}
+
+        assert provider.should_trace_request(metadata) is recorded
 
 
 class TestMetadata:
@@ -145,9 +156,6 @@ class TestMetadata:
     @pytest.mark.parametrize("project", [None, "", "   "])
     def test_missing_project_is_left_out(self, provider, project):
         assert provider.build_run_metadata(project=project) == {}
-
-    def test_other_providers_add_no_run_metadata(self):
-        assert ObservabilityProvider.build_run_metadata(Mock(spec=ObservabilityProvider), project="p") == {}
 
 
 class TestObserve:

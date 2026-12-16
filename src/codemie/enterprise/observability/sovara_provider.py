@@ -21,11 +21,12 @@ background thread, so CodeMie never waits for Sovara and runs unrecorded when So
 - A conversation is a trace (``codemie:chat:<conversation_id>``); each message is a turn.
 - A workflow execution is a trace (``codemie:workflow:<execution_id>``); each run or resume is a turn,
   and each agent node is a subtrace named after its assistant.
-- An assistant called from another run is a subtrace of it.
+- An assistant that another assistant delegates to is recorded in the calling assistant's turn.
 
 Runs are filed under the Sovara project whose key is the CodeMie project name; projects are provisioned
-outside CodeMie. ``sovara-langchain`` is an optional package: the factory selects this provider only when
-it is installed, and it is imported here only then.
+outside CodeMie. A chat is filed under its assistant's project only when the user is a member of it.
+``sovara-langchain`` is an optional package: the factory selects this provider only when it is installed,
+and it is imported here only then.
 """
 
 # ruff: noqa: ARG002, PLR0913, PLR0917 - ObservabilityProvider fixes these signatures; Sovara ignores
@@ -44,6 +45,9 @@ from typing import Any
 from codemie.configs import config, logger
 
 from .base import ObservabilityProvider
+
+# Finished runs waiting to be sent while Sovara is slow; each holds every call's input in memory.
+_MAX_QUEUED_RUNS = 20
 
 # Run metadata keys read by sovara_langchain.SovaraCallbackHandler.
 PROJECT = "sovara_project"
@@ -79,14 +83,23 @@ class SovaraObservabilityProvider(ObservabilityProvider):
 
     def __init__(self) -> None:
         self._handler: Any | None = None
+        self._http: Any | None = None
         self._workflows: dict[str, SovaraWorkflowTrace] = {}
         self._lock = threading.Lock()
 
     def initialize(self) -> None:
         try:
+            import httpx  # noqa: PLC0415 - imported with the optional package
             from sovara_langchain import SovaraCallbackHandler  # noqa: PLC0415 - optional package
 
-            self._handler = SovaraCallbackHandler(api_key=config.SOVARA_API_KEY, base_url=config.SOVARA_SERVER_URL)
+            # One connection pool for every project's client; the handler otherwise opens one per project.
+            self._http = httpx.Client(timeout=30.0, limits=httpx.Limits(max_connections=20, keepalive_expiry=4.0))
+            self._handler = SovaraCallbackHandler(
+                api_key=config.SOVARA_API_KEY,
+                base_url=config.SOVARA_SERVER_URL,
+                http_client=self._http,
+                max_queued_runs=_MAX_QUEUED_RUNS,
+            )
             logger.info("Sovara observability provider initialized")
         except Exception as exc:
             logger.warning(f"Sovara observability provider disabled. error_type={type(exc).__name__}")
@@ -97,6 +110,7 @@ class SovaraObservabilityProvider(ObservabilityProvider):
         try:
             if not self._handler.flush():
                 logger.warning("Sovara flush on shutdown timed out; unsent runs were not recorded")
+            self._http.close()
         except Exception as exc:
             logger.warning(f"Sovara flush on shutdown failed. error_type={type(exc).__name__}")
 
@@ -110,7 +124,11 @@ class SovaraObservabilityProvider(ObservabilityProvider):
         if self._handler is None:
             return False
         override = (request_metadata or {}).get("observability_traces_enabled")
-        return True if override is None else bool(override)
+        if override is None:
+            return True
+        if isinstance(override, str):
+            return override.strip().lower() == "true"
+        return override is True
 
     def build_run_metadata(self, *, project: str | None = None, user_input: str | None = None) -> dict:
         return _present({PROJECT: (project or "").strip() or None, TURN_INPUT: user_input})
@@ -171,12 +189,11 @@ class SovaraObservabilityProvider(ObservabilityProvider):
         ``capture_input=False`` and ``capture_output=False`` leave out the arguments and the result.
         The call itself, its result and its exceptions are unchanged.
         """
-        provider = self
 
         def observe(name: str | None = None, *, capture_input: bool = True, capture_output: bool = True, **_: Any):
             def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
                 label = name or getattr(fn, "__name__", "observed")
-                step = _ObservedStep(provider, label, capture_input, capture_output)
+                step = _ObservedStep(self, label, capture_input, capture_output)
 
                 if inspect.iscoroutinefunction(fn):
 
