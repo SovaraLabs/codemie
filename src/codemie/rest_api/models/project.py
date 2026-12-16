@@ -191,6 +191,7 @@ class ProjectDetailResponse(_CliAnalyticsViewMixin):
     """Project detail response with member list (Story 16)"""
 
     name: str
+    project_instance_id: UUID
     display_name: Optional[str] = None
     description: Optional[str] = None
     project_type: str
@@ -331,6 +332,10 @@ class BulkAssignmentRequest(BaseModel):
         max_length=1000,
         description="List of users to assign/update (1-1000)",
     )
+    set_as_default: bool = Field(
+        default=False,
+        description="Also make this project the default project of every listed user (admin/maintainer only)",
+    )
 
 
 class ProjectUpdateResponse(BaseModel):
@@ -355,6 +360,7 @@ class BulkAssignmentResultItem(BaseModel):
     user_id: str
     action: Literal["assigned", "updated", "removed"]
     is_project_admin: Optional[bool] = None
+    is_default: bool = False
 
 
 class BulkAssignmentResponse(BaseModel):

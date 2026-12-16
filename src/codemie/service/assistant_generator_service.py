@@ -23,9 +23,10 @@ from langchain_core.prompts import PromptTemplate
 from langchain_core.runnables.config import RunnableConfig
 from pydantic import BaseModel, Field
 
+from codemie.service.default_tool_names import DEFAULT_CONTEXT_TOOL_NAMES
 from codemie.configs.logger import current_username, logger, logging_user_id
 from codemie.core.dependecies import get_llm_by_credentials, get_project_for_metric
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ServiceAccountBudgetError
 from codemie.rest_api.models.assistant import Assistant, QualityValidationResult
 from codemie.rest_api.models.assistant_generator import (
     AssistantContext,
@@ -130,7 +131,7 @@ class AssistantGeneratorService:
         cls,
         text: str,
         user: User,
-        llm_model: Optional[str] = llm_service.default_llm_model,
+        llm_model: Optional[str] = None,
         include_tools: bool = True,
         include_categories: bool = True,
         request_id: Optional[str] = None,
@@ -145,6 +146,11 @@ class AssistantGeneratorService:
             AssistantGeneratorResponse: Generated assistant details
         """
         with spend_origin(TrafficOrigin.ASSISTANT_GENERATOR):
+            # Resolved lazily rather than as a default argument: default_llm_model reads the model
+            # catalog, which is database-backed, and a default argument would run that query at
+            # module-import time.
+            if llm_model is None:
+                llm_model = llm_service.default_llm_model
             try:
                 base_template = (
                     ASSISTANT_GENERATOR_TEMPLATE if include_tools else ASSISTANT_GENERATOR_TEMPLATE_WITHOUT_TOOLS
@@ -183,6 +189,8 @@ class AssistantGeneratorService:
                     categories=categories,
                 )
 
+            except ServiceAccountBudgetError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to generate assistant details: {e}", exc_info=True)
                 send_log_metric(
@@ -211,7 +219,7 @@ class AssistantGeneratorService:
         text: str | None = None,
         existing_prompt: str | None = None,
         project: str | None = None,
-        llm_model: str = llm_service.default_llm_model,
+        llm_model: str | None = None,
         request_id: str | None = None,
     ) -> PromptGeneratorResponse:
         """
@@ -233,6 +241,11 @@ class AssistantGeneratorService:
             PromptGeneratorResponse: Generated/refined system prompt
         """
         with spend_origin(TrafficOrigin.PROMPT_GENERATOR):
+            # Resolved lazily rather than as a default argument: default_llm_model reads the model
+            # catalog, which is database-backed, and a default argument would run that query at
+            # module-import time.
+            if llm_model is None:
+                llm_model = llm_service.default_llm_model
             try:
                 # Build chain with prompt refine template
                 chain = PromptGeneratorChain.from_prompt_template(
@@ -276,6 +289,8 @@ class AssistantGeneratorService:
                     system_prompt=response.system_prompt,
                 )
 
+            except ServiceAccountBudgetError:
+                raise
             except Exception as e:
                 logger.error(f"Failed to generate/refine prompt: {e}", exc_info=True)
                 send_log_metric(
@@ -308,9 +323,14 @@ class AssistantGeneratorService:
         _include_tools: bool = False,
         include_context: bool = True,
         include_categories: bool = False,
-        llm_model: str = llm_service.default_llm_model,
+        llm_model: str | None = None,
     ) -> RefineGeneratorResponse:
         with spend_origin(TrafficOrigin.ASSISTANT_GENERATOR):
+            # Resolved lazily rather than as a default argument: default_llm_model reads the model
+            # catalog, which is database-backed, and a default argument would run that query at
+            # module-import time.
+            if llm_model is None:
+                llm_model = llm_service.default_llm_model
             try:
                 chain = PromptGeneratorChain.from_prompt_template(REFINE_PROMPT_TEMPLATE, request_id, llm_model)
 
@@ -409,7 +429,7 @@ class AssistantGeneratorService:
         assistant: Assistant,
         user: User,
         request_id: Optional[str] = None,
-        llm_model: str = llm_service.default_llm_model,
+        llm_model: str | None = None,
     ) -> QualityValidationResult:
         """
         Validate an assistant for marketplace publication using LangGraph workflow (v2).
@@ -433,6 +453,11 @@ class AssistantGeneratorService:
         # LangGraph copies the context into its parallel branches, so this one block covers every
         # validation node's model.
         with spend_origin(TrafficOrigin.MARKETPLACE_VALIDATION):
+            # Resolved lazily rather than as a default argument: default_llm_model reads the model
+            # catalog, which is database-backed, and a default argument would run that query at
+            # module-import time.
+            if llm_model is None:
+                llm_model = llm_service.default_llm_model
             try:
                 logger.info(f"Starting marketplace validation workflow for assistant: {assistant.name}")
 
@@ -872,7 +897,8 @@ class PromptGeneratorChain:
         result = []
 
         for toolkit in toolkits:
-            # Filter tools that have descriptions
+            # Filter tools that have descriptions. Default context tools are never offered:
+            # they are driven by attached datasources and disabled_context_tools, not by the generator.
             tools_with_description = [
                 {
                     "name": tool.get("name", ""),
@@ -880,7 +906,7 @@ class PromptGeneratorChain:
                     "description": tool.get("user_description", ""),
                 }
                 for tool in toolkit.get("tools", [])
-                if tool.get("user_description") is not None
+                if tool.get("user_description") is not None and tool.get("name") not in DEFAULT_CONTEXT_TOOL_NAMES
             ]
 
             # Only include toolkits that have tools with descriptions

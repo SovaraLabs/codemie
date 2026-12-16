@@ -62,8 +62,7 @@ class EncryptionFactory(BaseModel):
         try:
             if config.ENCRYPTION_TYPE:
                 return EncryptionType(config.ENCRYPTION_TYPE)
-            else:
-                return EncryptionType.PLAIN_TEXT
+            return EncryptionType.PLAIN_TEXT
         except Exception as e:
             logger.error(f"Failed to get encryption service type: {e}")
             return EncryptionType.PLAIN_TEXT

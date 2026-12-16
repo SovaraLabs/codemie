@@ -41,9 +41,11 @@ Detailed project guidance lives under `.ai-run/guides/`, which is the source of 
 | A2A | `.ai-run/guides/integration/a2a-integration.md` | A2A protocol version decision and wire-shape markers |
 | Google Docs | `.ai-run/guides/integration/google-docs-integration.md` | Google Docs integration |
 | MCP | `.ai-run/guides/integration/mcp-integration.md` | MCP configuration and tools |
+| Budget Attribution | `.ai-run/guides/integration/budget-attribution.md` | Which budget pays: target → default project → personal, web and CLI |
 | CLI Analytics Storage | `.ai-run/guides/integration/cli-analytics-storage.md` | PostgreSQL storage for OTel CLI analytics: settings, sizing, operations |
 | CLI Analytics Events | `.ai-run/guides/integration/cli-analytics-events.md` | Contract of the six plugin events: JSON, stored columns, identity and re-sends |
 | FAQ Git | `.ai-run/guides/integration/faq-git-integration.md` | Git FAQ (llm_routing_faq) datasource: parser, routing, contracts |
+| Headroom | `.ai-run/guides/integration/headroom-integration.md` | Per-assistant context compression: settings, precedence, strategies, deployment, API contract |
 | Code Quality | `.ai-run/guides/standards/code-quality.md` | Python and Ruff standards |
 | Git Workflow | `.ai-run/guides/standards/git-workflow.md` | Branch, commit, and review conventions |
 | Testing | `.ai-run/guides/testing/testing-patterns.md` | pytest policy and patterns |
@@ -69,6 +71,7 @@ Detailed project guidance lives under `.ai-run/guides/`, which is the source of 
 | Security | auth, permissions, validation, secrets | auth bug; sanitize input; secret handling | `.ai-run/guides/development/security-patterns.md` | `.ai-run/guides/development/configuration-patterns.md` |
 | Vulnerability Remediation | a scanner or CVE ticket names this repo | fix CVE-XXXX; bump vulnerable package; patch base image; rescan container | `.ai-run/guides/security/README.md` | `.ai-run/guides/quality-gates.md` |
 | Integrations | cloud, Jira, Confluence, X-ray, GDocs, MCP | add integration; fix provider call | `.ai-run/guides/integration/external-services.md` | `.ai-run/guides/integration/llm-providers.md` |
+| Budget Attribution | which project or personal budget pays for an LLM request | wrong project charged; budget fallback; trigger or workflow billing; LiteLLM customer id | `.ai-run/guides/integration/budget-attribution.md` | `.ai-run/guides/integration/llm-providers.md` |
 | Testing | only when user explicitly asks tests | write tests; run tests; fix failing test | `.ai-run/guides/testing/testing-patterns.md` | `.ai-run/guides/testing/testing-api-patterns.md` |
 | Git | only when user explicitly asks git ops | commit; push; create MR | `.ai-run/guides/standards/git-workflow.md` | `.ai-run/guides/quality-gates.md` |
 | Workflows | LangGraph workflows and execution | workflow node; transition; interrupt | `.ai-run/guides/workflows/langgraph-workflows.md` | `.ai-run/guides/architecture/service-layer-patterns.md` |

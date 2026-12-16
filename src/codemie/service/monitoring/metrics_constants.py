@@ -80,6 +80,7 @@ SPEND_LEDGER_CONNECTION_WAIT_METRIC = "codemie_spend_ledger_connection_wait_seco
 EVENT_LOOP_LAG_METRIC = "codemie_event_loop_lag_seconds"
 MODEL_AVAILABILITY_VALIDATIONS_TOTAL_METRIC = "codemie_model_availability_validations_total"
 MODEL_AVAILABILITY_FALLBACKS_TOTAL_METRIC = "codemie_model_availability_fallbacks_total"
+EMPTY_ANSWER_TOTAL_METRIC = "codemie_empty_answer_total"
 
 
 class ScriptCallKind:
@@ -104,6 +105,7 @@ class ScriptEstimateSide:
 
 
 class MetricsAttributes:
+    FALLBACK_SOURCE = "fallback_source"
     DIRECTION = "direction"
     SIDE = "side"
     ESTIMATOR = "estimator"
@@ -122,6 +124,10 @@ class MetricsAttributes:
     REPOSITORY = "repository"
     BRANCH = "branch"
     BUDGET_FALLBACK_FROM = "budget_fallback_from"
+    # Where a fallen-back request was charged: "default_project" or "personal" (EPMCDME-16625)
+    BUDGET_FALLBACK_KIND = "budget_fallback_kind"
+    # A funded check failed when the payer was decided, so a fallback may only mean funding was unreadable
+    BUDGET_FUNDING_UNKNOWN = "budget_funding_unknown"
     REPO_NAME = "repo_name"
     DATASOURCE_TYPE = "datasource_type"
     STATUS = "status"
@@ -180,3 +186,7 @@ class MetricsAttributes:
     SKILL_VISIBILITY = "skill_visibility"
     SKILL_CATEGORIES = "skill_categories"
     LLM_ERROR_CODE = "llm_error_code"
+    HOSTED_APP_ID = "hosted_app_id"
+    HOSTED_APP_PROJECT = "hosted_app_project"
+    HOSTED_APP_VERSION_ID = "hosted_app_version_id"
+    HOSTED_APP_PURPOSE = "hosted_app_purpose"

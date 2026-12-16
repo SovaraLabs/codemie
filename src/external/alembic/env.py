@@ -81,18 +81,25 @@ for p in patches:
 # target_metadata = mymodel.Base.metadata
 from codemie.rest_api.models.assistant import Assistant, AssistantConfiguration
 from codemie.rest_api.models.skill import Skill
+from codemie.rest_api.models.mcp_server_rows import AssistantMcpServer, SkillMcpServer, WorkflowMcpServer  # noqa: F401
 from codemie.rest_api.models.usage.skill_user_interaction import SkillUserInteraction
 from codemie.rest_api.models.category import Category
 from codemie.rest_api.models.user import UserData
 from codemie.rest_api.models.hosted_application import HOSTED_APP_MODELS
 from codemie.rest_api.models.hosted_application_cover import HostedApplicationCovers
-from codemie.rest_api.models.user_management import UserDB, UserProject, UserKnowledgeBase, EmailVerificationToken
+from codemie.rest_api.models.user_management import (
+    UserDB,
+    UserProject,
+    UserKnowledgeBase,
+    EmailVerificationToken,
+)
 from codemie.core.workflow_models.workflow_config import WorkflowConfig
 from codemie.rest_api.models.conversation_folder import ConversationFolder
 from codemie.rest_api.models.feedback import FeedbackEntry
 from codemie.rest_api.models.settings import Settings
 from codemie.rest_api.models.provider import Provider
 from codemie.core.models import Application, GitRepo
+from codemie.rest_api.models.user_model_override import UserModelOverride
 from codemie.rest_api.models.usage.assistant_user_interaction import AssistantUserInterationSQL
 from codemie.rest_api.models.usage.assistant_user_mapping import AssistantUserMappingSQL
 from codemie.rest_api.models.usage.assistant_prompt_variable_mapping import AssistantPromptVariableMappingSQL
@@ -104,6 +111,7 @@ from codemie.core.workflow_models.workflow_execution import (
     WorkflowExecution,
     WorkflowExecutionStateThought,
 )
+from codemie.core.workflow_models.workflow_execution_findings import WorkflowExecutionStateFinding  # noqa: F401
 from codemie.rest_api.models.background_tasks import BackgroundTasks
 from codemie.rest_api.models.background_job import BackgroundJob
 from codemie.rest_api.models.index import IndexInfo
@@ -120,6 +128,16 @@ from codemie.rest_api.a2a.types import Task
 from codemie.rest_api.models.deployment_version import DeploymentVersion
 from codemie.rest_api.models.scheduler_run import SchedulerRun  # noqa: F401
 from codemie.rest_api.models.repository_project_registration import RepositoryProjectRegistration  # noqa: F401
+from codemie.rest_api.models.integration_gateway_audit import IntegrationGatewayAudit  # noqa: F401
+from codemie.rest_api.models.conversation_decision import ConversationDecision  # noqa: F401
+from codemie.rest_api.models.codeminions import (  # noqa: F401
+    CodeMinionsBinding,
+    CodeMinionsChannelPosition,
+    CodeMinionsProject,
+    CodeMinionsSession,
+    CodeMinionsSessionEvent,
+    CodeMinionsSessionSnapshot,
+)
 
 target_metadata = SQLModel.metadata
 

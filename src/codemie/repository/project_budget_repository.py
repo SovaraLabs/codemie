@@ -29,6 +29,49 @@ from codemie.service.budget.budget_models import (
 )
 
 
+# Active project budget plus a live allocation for the user, per category: the single definition of "funded"
+# shared by the web and CLI attribution paths (EPMCDME-16625 D6).
+PROJECT_BUDGET_FUNDED_SQL = """
+    SELECT pba.budget_category,
+           pba.budget_id,
+           pmba.id                     AS allocation_id,
+           pmba.effective_budget_id    AS effective_budget_id,
+           pmba.shared_budget_id       AS shared_budget_id,
+           pmba.override_budget_id     AS override_budget_id,
+           b.provider_metadata         AS budget_meta,
+           pmba.pmba_provider_metadata AS member_meta
+    FROM   project_budget_assignments pba
+    JOIN   project_member_budget_assignments pmba
+             ON  pmba.project_name    = pba.project_name
+             AND pmba.budget_category = pba.budget_category
+             AND pmba.user_id         = :user_id
+             AND pmba.pmba_deleted_at IS NULL
+    JOIN   budgets b ON b.budget_id = pba.budget_id
+    WHERE  pba.project_name = :project_name
+      AND  pba.budget_category = ANY(:categories)
+      AND  pba.deleted_at IS NULL
+      AND  b.is_active = TRUE
+"""
+
+MEMBER_OF_BUDGETED_PROJECT_SQL = """
+    SELECT EXISTS (
+        SELECT 1
+        FROM   users u
+        JOIN   user_projects up ON up.user_id = u.id
+        JOIN   project_budget_assignments pba ON pba.project_name = up.project_name AND pba.deleted_at IS NULL
+        JOIN   budgets b ON b.budget_id = pba.budget_id
+        WHERE  u.id = :user_id AND u.user_type = :user_type AND b.is_active = TRUE
+    )
+"""
+
+PROJECT_ACTIVE_BUDGET_CATEGORIES_SQL = """
+    SELECT DISTINCT pba.budget_category
+    FROM   project_budget_assignments pba
+    JOIN   budgets b ON b.budget_id = pba.budget_id
+    WHERE  pba.project_name = :project_name AND pba.deleted_at IS NULL AND b.is_active = TRUE
+"""
+
+
 @dataclass
 class ProjectBudgetContext:
     """Flattened result of the project budget JOIN query used by BudgetResolutionService."""
@@ -88,8 +131,16 @@ class ParentMemberResetPairRow:
     member_budget_reset_at: str | None
 
 
+@dataclass(frozen=True)
+class MemberAllocationColumnUpdates:
+    """Optional columns written with a member's provider sync state; a None field leaves its column unchanged."""
+
+    budget_reset_at: str | None = None
+    effective_budget_id: str | None = None
+
+
 class ProjectBudgetAssignmentRepository:
-    """Async repository for project_budget_assignments."""
+    """Repository for project_budget_assignments."""
 
     async def insert(
         self,
@@ -465,29 +516,7 @@ class ProjectBudgetAssignmentRepository:
         if not categories:
             return {}
 
-        stmt = text(
-            """
-            SELECT pba.budget_category,
-                   pba.budget_id,
-                   pmba.id                     AS allocation_id,
-                   pmba.effective_budget_id    AS effective_budget_id,
-                   pmba.shared_budget_id       AS shared_budget_id,
-                   pmba.override_budget_id     AS override_budget_id,
-                   b.provider_metadata         AS budget_meta,
-                   pmba.pmba_provider_metadata AS member_meta
-            FROM   project_budget_assignments pba
-            JOIN   project_member_budget_assignments pmba
-                     ON  pmba.project_name    = pba.project_name
-                     AND pmba.budget_category = pba.budget_category
-                     AND pmba.user_id         = :user_id
-                     AND pmba.pmba_deleted_at IS NULL
-            JOIN   budgets b ON b.budget_id = pba.budget_id
-            WHERE  pba.project_name = :project_name
-              AND  pba.budget_category = ANY(:categories)
-              AND  pba.deleted_at IS NULL
-              AND  b.is_active = TRUE
-            """
-        )
+        stmt = text(PROJECT_BUDGET_FUNDED_SQL)
         result = await session.execute(
             stmt,
             {
@@ -509,6 +538,25 @@ class ProjectBudgetAssignmentRepository:
             )
             for row in result.mappings().all()
         }
+
+    async def is_member_of_budgeted_project(self, session: AsyncSession, user_id: str, user_type: str) -> bool:
+        """Whether a user of this type belongs to a project with an active budget, whatever its own allocation."""
+        params = {"user_id": user_id, "user_type": user_type}
+        result = await session.execute(text(MEMBER_OF_BUDGETED_PROJECT_SQL), params)
+        return bool(result.scalar())
+
+    def is_member_of_budgeted_project_sync(self, session: Session, user_id: str, user_type: str) -> bool:
+        params = {"user_id": user_id, "user_type": user_type}
+        return bool(session.execute(text(MEMBER_OF_BUDGETED_PROJECT_SQL), params).scalar())
+
+    async def get_active_budget_categories(self, session: AsyncSession, project_name: str) -> set[str]:
+        """Categories in which the project has an active, not deleted budget."""
+        result = await session.execute(text(PROJECT_ACTIVE_BUDGET_CATEGORIES_SQL), {"project_name": project_name})
+        return set(result.scalars().all())
+
+    def get_active_budget_categories_sync(self, session: Session, project_name: str) -> set[str]:
+        result = session.execute(text(PROJECT_ACTIVE_BUDGET_CATEGORIES_SQL), {"project_name": project_name})
+        return set(result.scalars().all())
 
     async def get_active_by_group_id(
         self,
@@ -606,12 +654,15 @@ class ProjectMemberBudgetAssignmentRepository:
         self,
         session: AsyncSession,
         budget_id: str,
+        populate_existing: bool = False,
     ) -> list[ProjectMemberBudgetAssignment]:
         """Return all active member allocations for the given project_budget_id."""
         stmt = select(ProjectMemberBudgetAssignment).where(
             ProjectMemberBudgetAssignment.project_budget_id == budget_id,
             ProjectMemberBudgetAssignment.deleted_at.is_(None),
         )
+        if populate_existing:
+            stmt = stmt.execution_options(populate_existing=True)
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
@@ -711,9 +762,9 @@ class ProjectMemberBudgetAssignmentRepository:
         allocation_id: str,
         provider_metadata: dict,
         sync_status: str,
-        budget_reset_at: str | None = None,
+        columns: MemberAllocationColumnUpdates | None = None,
     ) -> None:
-        """Update provider_metadata and sync_status for a single allocation."""
+        """Update provider_metadata and sync_status for a single allocation, plus any optional columns given."""
         stmt = select(ProjectMemberBudgetAssignment).where(
             ProjectMemberBudgetAssignment.id == allocation_id,
         )
@@ -722,8 +773,11 @@ class ProjectMemberBudgetAssignmentRepository:
         if row is not None:
             row.provider_metadata = provider_metadata
             row.sync_status = sync_status
-            if budget_reset_at is not None:
-                row.budget_reset_at = budget_reset_at
+            columns = columns or MemberAllocationColumnUpdates()
+            if columns.budget_reset_at is not None:
+                row.budget_reset_at = columns.budget_reset_at
+            if columns.effective_budget_id is not None:
+                row.effective_budget_id = columns.effective_budget_id
             session.add(row)
             await session.flush()
 

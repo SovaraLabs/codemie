@@ -38,8 +38,9 @@ from codemie.rest_api.routers.feedback import CONVERSATION_NOT_FOUND_MESSAGE, CO
 from codemie.rest_api.routers.utils import raise_access_denied, remove_nulls
 from codemie.utils.datetime_utils import get_timestamp_bounds
 from codemie.rest_api.security.authentication import authenticate
-from codemie.rest_api.routers.conversation._common import _with_stripped_history
+from codemie.rest_api.routers.conversation._common import _with_stripped_history, refuse_before_expansion
 from codemie.rest_api.security.user import User
+from codemie.service.assistant.mcp_secrets import mask_mcp_server_payloads
 from codemie.service.assistant.tool_output_visibility import strip_history_for_conversation
 from codemie.service.conversation import MessageExporter, ExportFormat
 from codemie.service.conversation_service import ConversationService
@@ -115,6 +116,7 @@ def export_conversation(
     per_page: Optional[int] = Query(None, ge=1, le=MAX_HISTORY_ITEMS_PER_PAGE),
     include_tool_outputs: bool = False,
 ):
+    refuse_before_expansion(conversation_id, user, Action.READ, lambda: raise_access_denied("view"))
     # Pagination: if params provided, use DB-level slicing
     if page is not None or per_page is not None:
         page_val: int = DEFAULT_PAGE if page is None else page
@@ -188,6 +190,8 @@ def _get_streaming_response(
             "very_last_msg_at": very_last_msg_at,
         }
         json_result = jsonable_encoder(result)
+        for exported_assistant in json_result["assistants"]:
+            exported_assistant["mcp_servers"] = mask_mcp_server_payloads(exported_assistant.get("mcp_servers"))
         json_result = remove_nulls(json_result)
         json_bytes = io.BytesIO(json.dumps(json_result).encode("utf-8"))
 
@@ -233,6 +237,7 @@ def update_conversation_message_output(
     from codemie.service.workflow_execution.workflow_update_output_service import WorkflowUpdateOutputService
     from codemie.service.workflow_service import WorkflowService
 
+    refuse_before_expansion(conversation_id, user, Action.READ, lambda: raise_access_denied("view"))
     conversation = Conversation.find_by_id(conversation_id)
 
     if not conversation:

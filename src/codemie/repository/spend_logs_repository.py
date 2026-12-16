@@ -48,19 +48,44 @@ floors and readiness do that, above it.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from decimal import Decimal
+from itertools import batched
 
-from sqlalchemy import ColumnElement, Result, and_, false, func, or_, select, true
+from sqlalchemy import (
+    ColumnElement,
+    DateTime,
+    Integer,
+    Result,
+    Text,
+    and_,
+    any_,
+    bindparam,
+    cast,
+    column,
+    false,
+    func,
+    null,
+    or_,
+    select,
+    table,
+    text,
+    true,
+    union_all,
+)
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from codemie.core.routing_ledger_costs import RequestLedgerTotals, RunLedgerTotals
 from codemie.service.spend.attribution import PROJECT_PREFIX
 from codemie.service.spend.coverage import SpendDimension, TimeRange
 from codemie.service.spend.spend_group import SpendGroup, spend_group_predicate
 from codemie.service.spend.traffic_class import (
     UNION_CLASSES,
     TrafficClass,
+    cli_complement,
     request_resolved,
     request_unresolved,
     traffic_class_predicate,
@@ -70,8 +95,10 @@ from codemie.service.spend.ledger import (
     HOLDER_BATCH_SIZE,
     AccessScope,
     BudgetHolder,
+    CliSpendRow,
     ComposedScope,
     DimensionScope,
+    LedgerUsage,
     PersonalHolder,
     PersonTotalHolder,
     ProjectGroupHolder,
@@ -90,6 +117,35 @@ from codemie.repository.spend_projection import (
     read_statement,
     within,
 )
+
+# The uploader's position table, read-only and only its `feed` row. These three mirror
+# codemie_enterprise.spend_uploader: runner.FEED_STREAM, sink.POSITION_TABLE and
+# config.DEFAULT_END_MARGIN (seconds). tests/codemie/repository/test_upload_state_constants.py pins them.
+UPLOAD_STATE_TABLE = "litellm_spend_upload_state"
+FEED_STREAM = "feed"
+UPLOADER_END_MARGIN_S = 180
+
+# A lightweight construct, not a model: the backend owns no SQLModel for this table, so metadata and
+# autogenerate stay unchanged. Same (default) schema as the ledger's `Row` table.
+_UPLOAD_STATE = table(
+    UPLOAD_STATE_TABLE,
+    column("stream", Text),
+    column("updated_at", DateTime(timezone=True)),
+    column("watermark", DateTime(timezone=True)),
+)
+
+
+async def read_copy_mark(session: AsyncSession) -> tuple[datetime, datetime] | None:
+    """`(updated_at, watermark)` of the uploader's `feed` row, or `None` when it has not written one.
+
+    Values are returned as the driver gives them; the caller normalises naive ones to UTC.
+    """
+    result = await session.execute(
+        select(_UPLOAD_STATE.c.updated_at, _UPLOAD_STATE.c.watermark).where(_UPLOAD_STATE.c.stream == FEED_STREAM)
+    )
+    row = result.one_or_none()
+    return None if row is None else (row[0], row[1])
+
 
 #: The provenance value that means "the fallback parser attributed this row". A consumer never
 #: branches on `attr_source` for meaning - the `attr_*` columns mean the same thing either way -
@@ -253,10 +309,8 @@ def predicate_for_holder(holder: BudgetHolder) -> ColumnElement[bool]:
     """Map a budget holder to the exact predicate that defines its spend.
 
     **Two pots exist today and these predicates keep them apart.** LiteLLM already holds a
-    person's spend in two different customers: a personal one, and a project one. A call made
-    with a project in context lands in the *project* pot only - it does not also consume the
-    caller's personal budget. A project pot also excludes rows that charged no customer - the
-    own-credentials bypass - because no project customer's counter holds them.
+    person's spend in two different customers: a personal one, and a project one. A project pot holds
+    only the rows a project customer paid for.
     """
     match holder:
         case PersonalHolder():
@@ -265,7 +319,7 @@ def predicate_for_holder(holder: BudgetHolder) -> ColumnElement[bool]:
             return and_(
                 _project_scoped_match(holder.project),
                 Row.attr_category == holder.category.value,
-                _charged_a_customer(),
+                _project_customer_paid(),
             )
         case ProjectMemberHolder():
             # Keyed on project AND user id. A pre-rollout principal row carries neither, which is
@@ -275,22 +329,27 @@ def predicate_for_holder(holder: BudgetHolder) -> ColumnElement[bool]:
                 _project_scoped_match(holder.project),
                 Row.attr_category == holder.category.value,
                 Row.attr_user_id == holder.user_id,
-                _charged_a_customer(),
+                _project_customer_paid(),
             )
         case ProjectGroupHolder():
             return and_(
                 Row.attr_form == _PROJECT_SCOPED,
                 Row.attr_project.in_(tuple(holder.projects)),
                 Row.attr_category == holder.category.value,
-                _charged_a_customer(),
+                _project_customer_paid(),
             )
         case PersonTotalHolder():
             return _person_total_predicate(holder)
     raise TypeError(f"no predicate is defined for holder {type(holder).__name__}")
 
 
-def _charged_a_customer() -> ColumnElement[bool]:
-    return Row.end_user.notin_(_NO_CUSTOMER)
+def _project_customer_paid() -> ColumnElement[bool]:
+    return Row.end_user.startswith(PROJECT_PREFIX, autoescape=True)
+
+
+def _own_customer_paid() -> ColumnElement[bool]:
+    """A customer that is not a project's was charged; a NULL `end_user` fails both comparisons."""
+    return and_(~_project_customer_paid(), Row.end_user.notin_(_NO_CUSTOMER))
 
 
 def _project_scoped_match(project: str) -> ColumnElement[bool]:
@@ -343,12 +402,9 @@ def _personal_predicate(holder: PersonalHolder) -> ColumnElement[bool]:
 
     LiteLLM charges whichever customer a request carries in `end_user`, and attribution does not
     decide that. A project with no live budget for the category routes the call to the person's
-    personal budget. Such a call now arrives `principal`, because the proxy names no project it did
-    not charge. Rows stored before that (since 2026-11-01) are still `project_scoped` with the
-    person's **own** customer - EPMCDME-15204 found every such row missing from the personal figure
-    while LiteLLM's counter held it - and they remain in this figure *and* in the project's attributed
-    one. That is why the explicit half keys on the customer, not on the form: any `end_user` that is
-    neither a project-member customer nor the `_NO_CUSTOMER` placeholder.
+    personal budget; its row is `project_scoped` with the person's **own** customer. That is why the
+    explicit half keys on the customer, not on the form: any `end_user` that is neither a project-member
+    customer nor the `_NO_CUSTOMER` placeholder.
 
     The bare `attr_user_id = :user_id AND attr_category = :category` is still the sharpest
     available mistake here: an explicit row carrying a project lands `attr_form='project_scoped'`
@@ -363,8 +419,7 @@ def _personal_predicate(holder: PersonalHolder) -> ColumnElement[bool]:
         Row.attr_source == _EXPLICIT,
         Row.attr_user_id == holder.user_id,
         Row.attr_category == holder.category.value,
-        ~Row.end_user.startswith(PROJECT_PREFIX, autoescape=True),
-        Row.end_user.notin_(_NO_CUSTOMER),
+        _own_customer_paid(),
     )
     fallback = _fallback_principal_match(holder.aliases)
     if fallback is None:
@@ -410,10 +465,11 @@ def access_predicate(scope: AccessScope) -> ColumnElement[bool] | None:
 
     **`None` means "narrow nothing", and it is the only unconstrained answer this function gives.**
     It is returned for an unrestricted scope alone, mirroring `SecureQueryBuilder`'s admin/auditor
-    path, which appends no filter at all. Every other input returns a real narrowing, and a
-    restricted scope with no projects of either kind returns a predicate that matches **nothing** -
-    the query builder's `minimum_should_match=0`. Conflating that with `None` is the one mistake here
-    that opens the whole table to a caller entitled to none of it.
+    path, which appends no filter at all. Every other input returns a real narrowing. Conflating one
+    with `None` is the one mistake here that opens the whole table to a caller entitled to none of it.
+
+    **The caller's own rows their own customer paid for stay visible in any project**, as the ES half
+    keeps their own `budget_fallback_kind = personal` documents.
 
     **The user term is `_person_total_predicate` with no alias set.** It composes from the predicate
     that already owns the bare `attr_user_id` match rather than writing a second one - this module's
@@ -434,14 +490,13 @@ def access_predicate(scope: AccessScope) -> ColumnElement[bool] | None:
     if scope.unrestricted:
         return None
 
+    person = _person_total_predicate(PersonTotalHolder(scope.user_id, None))
     if not scope.plain_projects and not scope.admin_projects:
-        # A caller entitled to no project is entitled to nothing, their own pot included - the query
-        # builder's `minimum_should_match=0`. `false()` says what it means at the call site.
-        return false()
+        return and_(person, _own_customer_paid())
 
     own = and_(
-        _person_total_predicate(PersonTotalHolder(scope.user_id, None)),
-        or_(_project_scoped_match_any(scope.plain_projects), Row.attr_form == _PRINCIPAL),
+        person,
+        or_(_project_scoped_match_any(scope.plain_projects), Row.attr_form == _PRINCIPAL, _own_customer_paid()),
     )
     if not scope.admin_projects:
         return own
@@ -468,7 +523,7 @@ def report_filter_predicate(report_filter: ReportFilter | None) -> ColumnElement
 
     **The twin of `access_predicate` in shape and its opposite in meaning, which is why the two are
     written separately and ANDed rather than merged.** A boundary says what the caller *may* see and
-    an empty one matches **nothing**; a filter says what the caller *asked for* and an empty one is
+    an empty one still **narrows**; a filter says what the caller *asked for* and an empty one is
     the whole window. One function returning "no narrowing" for both empty states would have to pick
     a meaning, and either choice is wrong on one of the two.
 
@@ -690,17 +745,231 @@ def _dimension_values_shape(
     return shape
 
 
+def _text_array(name: str, values: Sequence[str]):
+    return bindparam(name, tuple(values), type_=ARRAY(Text()))
+
+
+def _grouped_dimensions_statement(
+    period: TimeRange,
+    dimension: SpendDimension,
+    ids_by_value: Mapping[str, tuple[str, ...]],
+    access: AccessScope | None,
+    report_filter: ReportFilter | None,
+    *,
+    projection: bool,
+):
+    """Group populated dimensions by their column and match historical rows by indexed request ID."""
+    common = narrowed_by_access(narrowed_by_filter(true(), report_filter), access)
+    branches = []
+    if (column := _DIMENSION_VALUE_COLUMN.get(dimension)) is not None:
+        native = and_(
+            common,
+            _ledger_branch(DimensionScope(dimension)),
+            column == any_(_text_array("dimension_values", tuple(ids_by_value))),
+        )
+        shape = ReadShape(native, (Aggregate(label="spend"),), group_by=(column.key,))
+        branches.append(
+            read_statement(period, _id_free(shape))
+            if projection and dimension is not SpendDimension.EXECUTION
+            else raw_statement(period, shape)
+        )
+
+    request_ids, values = [], []
+    for value, ids in ids_by_value.items():
+        unique_ids = tuple(dict.fromkeys(ids))
+        request_ids.extend(unique_ids)
+        values.extend([value] * len(unique_ids))
+    if request_ids:
+        matches = (
+            func.unnest(_text_array("matched_requests", request_ids), _text_array("matched_values", values))
+            .table_valued("request_id", "value")
+            .render_derived("dimension_matches")
+        )
+        fallback = (
+            select(matches.c.value, func.sum(Row.spend).label("spend"))
+            .select_from(Row.__table__.join(matches, Row.codemie_request_id == matches.c.request_id))
+            .where(within(period), common)
+        )
+        if (precedence := _dimension_is_null(DimensionScope(dimension))) is not None:
+            fallback = fallback.where(precedence)
+        branches.append(fallback.group_by(matches.c.value))
+
+    if not branches:
+        return None
+    if len(branches) == 1:
+        return branches[0]
+    combined = union_all(*branches).subquery("dimension_spend")
+    value = combined.c[0]
+    return select(value, func.sum(combined.c.spend)).group_by(value)
+
+
+def _grouped_people_statement(
+    period: TimeRange,
+    holders: Sequence[PersonTotalHolder],
+    access: AccessScope | None,
+    report_filter: ReportFilter | None,
+    *,
+    projection: bool,
+):
+    """Scan eligible spend once, and merge user-ID and alias matches by holder in PostgreSQL."""
+    user_ids = tuple(holder.user_id for holder in holders)
+    aliases = [(index, alias) for index, holder in enumerate(holders) for alias in (holder.aliases or ())]
+    candidates = Row.attr_user_id == any_(_text_array("person_users", tuple(dict.fromkeys(user_ids))))
+    if aliases:
+        candidates = or_(
+            candidates,
+            and_(
+                Row.attr_source == _PARSED,
+                Row.attr_form == _PRINCIPAL,
+                Row.attr_principal == any_(_text_array("person_aliases", tuple(dict.fromkeys(a for _, a in aliases)))),
+            ),
+        )
+    where = narrowed_by_access(narrowed_by_filter(candidates, report_filter), access)
+    shape = ReadShape(
+        where,
+        (Aggregate(label="spend"),),
+        group_by=("attr_user_id", "attr_principal", "attr_source", "attr_form"),
+    )
+    grouped = (read_statement(period, _id_free(shape)) if projection else raw_statement(period, shape)).cte(
+        "people_spend"
+    )
+
+    people = (
+        func.unnest(_text_array("holder_users", user_ids))
+        .table_valued("user_id", with_ordinality="position")
+        .render_derived("people")
+    )
+    position = (people.c.position - 1).label("holder_index")
+    explicit = select(position, grouped.c.spend).join_from(people, grouped, people.c.user_id == grouped.c.attr_user_id)
+    if aliases:
+        alias_indices, alias_names = zip(*aliases, strict=True)
+        alias_matches = (
+            func.unnest(
+                bindparam("alias_holders", alias_indices, type_=ARRAY(Integer())),
+                _text_array("holder_aliases", alias_names),
+                _text_array("alias_users", tuple(user_ids[index] for index in alias_indices)),
+            )
+            .table_valued("holder_index", "principal", "user_id")
+            .render_derived("aliases")
+        )
+        fallback = (
+            select(alias_matches.c.holder_index, grouped.c.spend)
+            .join_from(alias_matches, grouped, alias_matches.c.principal == grouped.c.attr_principal)
+            .where(
+                grouped.c.attr_source == _PARSED,
+                grouped.c.attr_form == _PRINCIPAL,
+                # A row that already matched this holder by user ID counts once. An alias
+                # shared by different holders can still contribute to each of them.
+                grouped.c.attr_user_id.is_distinct_from(alias_matches.c.user_id),
+            )
+        )
+        combined = union_all(explicit, fallback).subquery("holder_spend")
+    else:
+        combined = explicit.subquery("holder_spend")
+    return select(combined.c.holder_index, func.sum(combined.c.spend)).group_by(combined.c.holder_index)
+
+
 class SpendLogsRepository:
     """Reads `litellm_spend_logs`. Sessions are injected; nothing here opens or commits one.
 
-    `projection` decides whether a read may be answered from the hourly projection. It defaults to off,
-    so a repository built without it - the module's singleton included - issues exactly the raw statements
-    the suites pin; the ledger's composition root builds the one it reads with from
-    `SPEND_LEDGER_PROJECTION_ENABLED`.
+    `projection` enables hourly reads. `postgres_grouped_reads` enables PostgreSQL's array-backed
+    grouping even for raw reads. The PostgreSQL ledger selects both at its composition root.
     """
 
-    def __init__(self, projection: bool = False) -> None:
+    _REQUEST_SPEND_FETCH_SIZE = 65_536
+
+    def __init__(self, projection: bool = False, *, postgres_grouped_reads: bool = False) -> None:
         self._projection = projection
+        self._postgres_grouped_reads = postgres_grouped_reads
+
+    async def cli_attribution_rows(
+        self,
+        session: AsyncSession,
+        period: TimeRange,
+        access: AccessScope | None,
+        *,
+        known_repositories: tuple[str, ...] = (),
+    ) -> tuple[CliSpendRow, ...]:
+        """CLI money from the same source as totals, retaining raw context when it is available.
+
+        Hourly imports can exist without their raw rows. The projection still supplies their money,
+        but cannot supply repository context. Such spend is returned with missing context rather than
+        dropped. Both reads share one statement/snapshot, so raw context cannot duplicate a projected dollar.
+        Branch and client are omitted for repositories already covered by the caller's evidence.
+        """
+        statement = await asyncio.to_thread(self._cli_attribution_statement, period, access, known_repositories)
+        result = await session.execute(statement)
+        return tuple(CliSpendRow(*row) for row in result)
+
+    def _cli_attribution_statement(
+        self, period: TimeRange, access: AccessScope | None, known_repositories: tuple[str, ...] = ()
+    ):
+        names = ("attr_user_id", "attr_principal", "attr_project", "attr_form")
+        keys = tuple(getattr(Row, name) for name in names)
+        repository = Row.codemie_repository
+        context = (repository, Row.codemie_branch, Row.codemie_client)
+        paid = _project_customer_paid()
+        money = (
+            func.sum(Row.spend).label("spend"),
+            func.coalesce(func.sum(Row.spend).filter(paid), 0).label("charged"),
+        )
+        source = Row.__table__
+        predicate = narrowed_by_access(traffic_class_predicate(TrafficClass.CLI), access)
+        filters = (within(period), predicate)
+        detailed = select(*keys, *context, *money).where(*filters).group_by(*keys, *context)
+        if known_repositories:
+            # Group covered repositories without branch and client keys. This lets Postgres aggregate the
+            # large covered set separately from the smaller set that still needs detailed context.
+            known = (
+                func.unnest(
+                    bindparam("known_repositories", tuple(dict.fromkeys(known_repositories)), type_=ARRAY(Text()))
+                )
+                .table_valued("repository")
+                .render_derived("known_cli_repositories")
+            )
+            match_repository = func.coalesce(repository, "") == known.c.repository
+            covered = (
+                select(*keys, repository, null().label("codemie_branch"), null().label("codemie_client"), *money)
+                .select_from(source.join(known, match_repository))
+                .where(*filters)
+                .group_by(*keys, repository)
+            )
+            uncovered = detailed.select_from(source.outerjoin(known, match_repository)).where(
+                known.c.repository.is_(None)
+            )
+            detailed = union_all(covered, uncovered)
+        if not self._projection:
+            return detailed
+
+        # Context is raw-only; identity and the authoritative total can use the hourly projection.
+        shape = ReadShape(
+            predicate, (Aggregate(label="spend"), Aggregate(selector=paid, label="charged")), group_by=names
+        )
+        totals = read_statement(period, lambda _resolved: shape).cte("cli_totals")
+        details = detailed.cte("cli_context")
+        # Grouping treats NULL identity fields as equal. Subtract detail from the authoritative totals without a
+        # join on four null-safe predicates. Only identities present in the authoritative read can emit a remainder.
+        reconciliation = union_all(
+            select(
+                *(totals.c[name] for name in names),
+                totals.c.spend,
+                totals.c.charged,
+                true().label("authoritative"),
+            ),
+            select(*(details.c[name] for name in names), -details.c.spend, -details.c.charged, false()),
+        ).subquery("cli_reconciliation")
+        identity = tuple(reconciliation.c[name] for name in names)
+        missing = func.sum(reconciliation.c.spend)
+        missing_charged = func.sum(reconciliation.c.charged)
+        remainder = (
+            select(*identity, null(), null(), null(), missing, missing_charged)
+            .group_by(*identity)
+            .having(
+                func.count().filter(reconciliation.c.authoritative) > 0,
+                or_(missing != 0, missing_charged != 0),
+            )
+        )
+        return union_all(select(details), remainder)
 
     async def sum_for_holder(
         self,
@@ -738,6 +1007,9 @@ class SpendLogsRepository:
         report_filter: ReportFilter | None = None,
     ) -> dict[BudgetHolder, Decimal]:
         """`SUM(spend)` per holder for a period, in one scan per chunk of the holders that could match.
+
+        PostgreSQL can group a batch of person totals by the ledger's identity fields in one
+        query. The other holders retain their own predicates for customer and category rules.
 
         **Why one query of N filtered aggregates, and not a `GROUP BY`.** A `GROUP BY` over the
         attribution columns would also be one query, but it would have to *re-express* each
@@ -777,6 +1049,10 @@ class SpendLogsRepository:
         path. A narrowing cannot undo it: the boundary and the filter only ever remove rows.
         """
         unique = list(dict.fromkeys(holders))
+        people = [holder for holder in unique if isinstance(holder, PersonTotalHolder)]
+        if self._postgres_grouped_reads and len(people) > 1 and len(people) == len(unique):
+            return await self._sum_person_totals(session, people, period, access, report_filter)
+
         totals: dict[BudgetHolder, Decimal] = {}
         if len(unique) > HOLDER_BATCH_SIZE and any(isinstance(holder, _PERSON_KEYED) for holder in unique):
             user_ids, principals = await self._identities_in(session, period)
@@ -798,6 +1074,22 @@ class SpendLogsRepository:
             for holder, total in zip(chunk, row, strict=True):
                 totals[holder] = Decimal(total)
 
+        return totals
+
+    async def _sum_person_totals(
+        self,
+        session: AsyncSession,
+        holders: Sequence[PersonTotalHolder],
+        period: TimeRange,
+        access: AccessScope | None,
+        report_filter: ReportFilter | None,
+    ) -> dict[BudgetHolder, Decimal]:
+        statement = await asyncio.to_thread(
+            _grouped_people_statement, period, holders, access, report_filter, projection=self._projection
+        )
+        result = await session.execute(statement)
+        totals: dict[BudgetHolder, Decimal] = dict.fromkeys(holders, Decimal(0))
+        totals.update((holders[index], Decimal(spend)) for index, spend in result)
         return totals
 
     async def sum_by_time_bucket(
@@ -991,8 +1283,8 @@ class SpendLogsRepository:
         *,
         run_id: str | None = None,
         request_id: str | None = None,
-    ) -> Decimal | None:
-        """What one CodeMie unit of work cost. **No time bound, deliberately.**
+    ) -> tuple[Decimal, LedgerUsage] | None:
+        """What one CodeMie unit of work cost, with its tokens. **No time bound, deliberately.**
 
         Two reasons, and the second is the sharper one. The bound exists elsewhere to stop an
         unbounded scan and an id is already a bounded selector - one call resolves to a handful of
@@ -1008,11 +1300,31 @@ class SpendLogsRepository:
         Returns `None` when no row matched, which is **not** zero: it means the cost is unsettled,
         and whether that is *pending* or *unavailable* is decided by ledger readiness above this
         layer. A failure row, by contrast, is a matched row carrying a real zero.
+
+        The token sums come from the same statement as the money, so the two describe the same set
+        of rows. The cache sums stay `None` when every matched row left the column NULL.
         """
         predicate = self._correlation_predicate(run_id=run_id, request_id=request_id)
         # Deliberately not coalesced: SUM over no rows is NULL, and NULL is the signal here.
-        result = await session.execute(select(func.sum(Row.spend)).where(predicate))
-        return result.scalar_one_or_none()
+        result = await session.execute(
+            select(
+                func.sum(Row.spend),
+                func.sum(Row.prompt_tokens),
+                func.sum(Row.completion_tokens),
+                func.sum(Row.cache_read_input_tokens),
+                func.sum(Row.cache_creation_input_tokens),
+            ).where(predicate)
+        )
+        spend, prompt, completion, cache_read, cache_creation = result.one()
+        if spend is None:
+            return None
+        usage = LedgerUsage(
+            input_tokens=int(prompt or 0),
+            output_tokens=int(completion or 0),
+            cache_read_input_tokens=None if cache_read is None else int(cache_read),
+            cache_creation_input_tokens=None if cache_creation is None else int(cache_creation),
+        )
+        return spend, usage
 
     async def sum_for_request_ids(self, session: AsyncSession, request_ids: Sequence[str]) -> dict[str, Decimal]:
         """`sum_for_correlation_id(request_id=...)` for many ids in one statement, and unbounded in time for its reason.
@@ -1026,6 +1338,159 @@ class SpendLogsRepository:
         )
         result = await session.execute(statement)
         return dict(result.tuples().all())
+
+    async def sums_with_usage_for_request_ids(
+        self, session: AsyncSession, request_ids: Sequence[str]
+    ) -> dict[str, tuple[Decimal, LedgerUsage]]:
+        """`sum_for_correlation_id(request_id=...)`'s five sums for many ids in one grouped statement.
+
+        An id with no row is absent from the result, which is the `None` of the single-id read.
+        """
+        statement = (
+            select(
+                Row.codemie_request_id,
+                func.sum(Row.spend),
+                func.sum(Row.prompt_tokens),
+                func.sum(Row.completion_tokens),
+                func.sum(Row.cache_read_input_tokens),
+                func.sum(Row.cache_creation_input_tokens),
+            )
+            .where(request_resolved(tuple(request_ids)))
+            .group_by(Row.codemie_request_id)
+        )
+        result = await session.execute(statement)
+        return {
+            request_id: (
+                spend,
+                LedgerUsage(
+                    input_tokens=int(prompt or 0),
+                    output_tokens=int(completion or 0),
+                    cache_read_input_tokens=None if cache_read is None else int(cache_read),
+                    cache_creation_input_tokens=None if cache_creation is None else int(cache_creation),
+                ),
+            )
+            for request_id, spend, prompt, completion, cache_read, cache_creation in result.tuples().all()
+        }
+
+    @staticmethod
+    def _unnest_ids(ids: Sequence[str]):
+        """One `text[]` parameter unnested to rows `r(id)`, so the statement does not grow with the ids."""
+        array = cast(bindparam("ids", list(ids), type_=ARRAY(Text)), ARRAY(Text))
+        return func.unnest(array).table_valued("id").render_derived(name="r")
+
+    @classmethod
+    def _sum_ledger_rows_by_request_id_statement(cls, request_ids: Sequence[str], period: TimeRange):
+        ids = cls._unnest_ids(request_ids)
+        return (
+            select(
+                Row.codemie_request_id.label("request_id"),
+                func.count(Row.codemie_run_id.distinct()).label("run_id_count"),
+                func.min(Row.codemie_run_id).label("run_id"),
+                func.sum(Row.spend).label("spend"),
+                func.count().label("rows"),
+            )
+            .select_from(ids.join(Row, Row.codemie_request_id == ids.c.id))
+            .where(within(period))
+            .group_by(Row.codemie_request_id)
+        )
+
+    @classmethod
+    def _sum_ledger_rows_by_run_id_statement(cls, run_ids: Sequence[str], period: TimeRange):
+        ids = cls._unnest_ids(run_ids)
+        return (
+            select(
+                Row.codemie_run_id.label("run_id"),
+                Row.model_group,
+                Row.status,
+                func.sum(Row.spend).label("spend"),
+                func.count().label("rows"),
+                func.sum(Row.prompt_tokens + Row.completion_tokens).label("tokens"),
+            )
+            .select_from(ids.join(Row, Row.codemie_run_id == ids.c.id))
+            .where(within(period))
+            .group_by(Row.codemie_run_id, Row.model_group, Row.status)
+        )
+
+    async def sum_ledger_rows_by_request_id(
+        self, session: AsyncSession, request_ids: Sequence[str], period: TimeRange, *, timeout: float
+    ) -> dict[str, RequestLedgerTotals]:
+        """Unlike the correlation-id lookup, `period` bounds `start_time` so the planner prunes partitions."""
+        if not request_ids:
+            return {}
+        await self._set_statement_timeout(session, timeout)
+        result = await session.execute(self._sum_ledger_rows_by_request_id_statement(request_ids, period))
+        return {
+            request_id: RequestLedgerTotals(int(run_id_count), run_id, float(spend or 0), int(rows))
+            for request_id, run_id_count, run_id, spend, rows in result.all()
+        }
+
+    async def sum_ledger_rows_by_run_id(
+        self, session: AsyncSession, run_ids: Sequence[str], period: TimeRange, *, timeout: float
+    ) -> dict[str, list[RunLedgerTotals]]:
+        """Unlike the correlation-id lookup, `period` bounds `start_time` so the planner prunes partitions."""
+        if not run_ids:
+            return {}
+        await self._set_statement_timeout(session, timeout)
+        result = await session.execute(self._sum_ledger_rows_by_run_id_statement(run_ids, period))
+        totals_by_run_id: dict[str, list[RunLedgerTotals]] = {}
+        for run_id, model_group, status, spend, rows, tokens in result.all():
+            totals = RunLedgerTotals(model_group, status, float(spend or 0), int(rows), int(tokens or 0))
+            totals_by_run_id.setdefault(run_id, []).append(totals)
+        return totals_by_run_id
+
+    @staticmethod
+    async def _set_statement_timeout(session: AsyncSession, timeout: float) -> None:
+        statement_timeout_ms = max(1, int(timeout * 1000))
+        await session.execute(
+            text("SELECT set_config('statement_timeout', :ms, true)"), {"ms": str(statement_timeout_ms)}
+        )
+
+    @staticmethod
+    def _sum_by_request_id_statement(period: TimeRange, *, cli: bool = True, access: AccessScope | None = None):
+        """`SUM(spend)` per `codemie_request_id` over the CLI card's rows, or the platform card's, retries summed.
+
+        Raw rows only: only they carry a request id. Rows without one group under NULL.
+        """
+        traffic = traffic_class_predicate(TrafficClass.CLI) if cli else cli_complement()
+        return (
+            select(Row.codemie_request_id, func.sum(Row.spend))
+            .where(within(period), narrowed_by_access(traffic, access))
+            .group_by(Row.codemie_request_id)
+        )
+
+    async def sum_by_request_id(
+        self, session: AsyncSession, period: TimeRange, *, cli: bool = True, access: AccessScope | None = None
+    ) -> dict[str | None, Decimal]:
+        result = await session.execute(self._sum_by_request_id_statement(period, cli=cli, access=access))
+        return {request_id: Decimal(total) for request_id, total in result.tuples().all()}
+
+    async def request_spend_batches(
+        self,
+        session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
+        period: TimeRange,
+        *,
+        cli: bool,
+        access: AccessScope | None,
+        batch_size: int,
+    ) -> AsyncGenerator[dict[str, Decimal], None]:
+        """Stream the grouped spend for one channel, in batches for classification.
+
+        The cursor holds one session until the iterator is exhausted or closed. Fetch larger chunks from
+        PostgreSQL and yield smaller batches to the classifier to keep both operations bounded.
+        """
+        fetch_size = max(batch_size, self._REQUEST_SPEND_FETCH_SIZE)
+        statement = self._sum_by_request_id_statement(period, cli=cli, access=access).where(
+            Row.codemie_request_id.is_not(None)
+        )
+        async with session_factory() as session:
+            connection = await session.connection()
+            result = await connection.stream(statement.execution_options(yield_per=fetch_size))
+            try:
+                async for rows in result.tuples().partitions(fetch_size):
+                    for batch in batched(rows, batch_size):
+                        yield {key: Decimal(total) for key, total in batch}
+            finally:
+                await result.close()
 
     async def count_requests(self, session: AsyncSession, period: TimeRange) -> int:
         """How many requests a period saw - **distinct calls, not rows**.
@@ -1103,6 +1568,9 @@ class SpendLogsRepository:
     ) -> dict[str, Decimal]:
         """`SUM(spend)` per dimension value, in one scan per chunk - `sum_for_holders` for a dimension.
 
+        PostgreSQL groups the native and request-ID branches separately in one statement. The
+        filtered aggregates below are the portable implementation.
+
         **Why one filtered aggregate per value and emphatically not a `GROUP BY`.** Exactly one of
         the five dimensions has a ledger column, so `GROUP BY <the dimension column>` is a statement
         that is correct for `workflow` and returns **nothing at all** for assistant, conversation and
@@ -1145,6 +1613,21 @@ class SpendLogsRepository:
         # column: its measured zero is the identical answer `sum_for_dimension_scope` returns for the
         # same scope without querying either, and seeding it here is what keeps the two in step.
         totals: dict[str, Decimal] = dict.fromkeys(ids_by_value, Decimal("0"))
+        if self._postgres_grouped_reads and ids_by_value:
+            statement = await asyncio.to_thread(
+                _grouped_dimensions_statement,
+                period,
+                dimension,
+                ids_by_value,
+                access,
+                report_filter,
+                projection=self._projection,
+            )
+            if statement is not None:
+                result = await session.execute(statement)
+                totals.update((value, Decimal(spend)) for value, spend in result)
+            return totals
+
         selectable = [
             (value, ids, in_scope)
             for value, ids in ids_by_value.items()
@@ -1265,7 +1748,7 @@ class SpendLogsRepository:
         distinct_executions, rows_without_an_id = result.one()
         return int(distinct_executions) + int(rows_without_an_id)
 
-    async def dimension_residue(
+    async def dimension_residue(  # noqa: PLR0913 - access and report filters narrow the residue independently
         self,
         session: AsyncSession,
         period: TimeRange,

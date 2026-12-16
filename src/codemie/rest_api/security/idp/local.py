@@ -19,7 +19,7 @@ from fastapi import Request, status
 from codemie.configs import config, logger
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.security.idp.base import BaseIdp
-from codemie.rest_api.security.user import User, USER_ID_HEADER, AUTHORIZATION_HEADER, resolve_membership_default
+from codemie.rest_api.security.user import User, USER_ID_HEADER, AUTHORIZATION_HEADER
 
 _LOCAL_MOCK_JWT_SECRET = "codemie-local-dev-only-not-for-production"
 
@@ -67,20 +67,18 @@ class LocalIdp(BaseIdp):
             details="User is not active",
         )
 
-    async def authenticate(self, request: Request, *, allow_stand_in: bool = True) -> User:
+    async def authenticate(self, request: Request) -> User:
         """Authenticate using user-id header
 
         Args:
             request: FastAPI request object with user-id header
-            allow_stand_in: False for signed internal callbacks with user management on, which
-                get a stand-in user only on ENV local and otherwise need an active user row
 
         Returns:
-            User object populated from DB when available, stub otherwise
+            User object populated from DB, or a plain header user on ENV local
 
         Raises:
-            ExtendedHTTPException: 401 when the header is missing, the user is deactivated, or
-                allow_stand_in is False and no active user could be loaded
+            ExtendedHTTPException: 401 when the header is missing, or on any ENV other than local
+                when no active user could be loaded
         """
         user_id = request.headers.get(USER_ID_HEADER)
         if not user_id:
@@ -99,46 +97,16 @@ class LocalIdp(BaseIdp):
             return User(id=user_id, username=user_id, name=user_id, auth_token=auth_token)
 
         from codemie.clients.postgres import get_async_session
-        from codemie.repository.user_kb_repository import user_kb_repository
-        from codemie.repository.user_project_repository import user_project_repository
-        from codemie.repository.user_repository import user_repository
+        from codemie.service.user.user_by_id_loader import aload_user_by_id
 
         try:
             async with get_async_session() as session:
-                db_user = await user_repository.aget_active_by_id(session, user_id)
-                if db_user is None:
-                    # A deactivated user has no access, also not through signed trigger callbacks
-                    if not allow_stand_in or await user_repository.aget_by_id(session, user_id) is not None:
-                        raise self._user_not_active()
-                    return User(id=user_id, username=user_id, name=user_id, auth_token=auth_token)
-
-                projects = await user_project_repository.aget_by_user_id(session, db_user.id)
-                kbs = await user_kb_repository.aget_by_user_id(session, db_user.id)
-
-            default_project = resolve_membership_default(projects, db_user.email)
-            return User(
-                id=db_user.id,
-                username=db_user.username,
-                name=db_user.name or "",
-                email=db_user.email,
-                picture=db_user.picture or "",
-                user_type=db_user.user_type,
-                roles=[],
-                project_names=[p.project_name for p in projects],
-                admin_project_names=[p.project_name for p in projects if p.is_project_admin],
-                default_project=default_project,
-                knowledge_bases=[kb.kb_name for kb in kbs],
-                is_admin=db_user.is_admin,
-                is_maintainer=db_user.is_maintainer,
-                is_auditor=db_user.is_auditor,
-                project_limit=db_user.project_limit,
-                auth_token=auth_token,
-            )
-        except ExtendedHTTPException:
-            raise
+                lookup = await aload_user_by_id(session, user_id)
         except Exception as e:
-            if not allow_stand_in:
-                logger.warning(f"LocalIdp: DB lookup failed for internal call, user_id='{user_id}': {e}")
-                raise self._user_not_active() from e
-            logger.warning(f"LocalIdp: DB lookup failed for user_id='{user_id}', falling back to stub user: {e}")
-            return User(id=user_id, username=user_id, name=user_id, auth_token=auth_token)
+            logger.warning(f"LocalIdp: DB lookup failed, user_id='{user_id}': {e}")
+            raise self._user_not_active() from e
+
+        if lookup.user is None:
+            raise self._user_not_active()
+        lookup.user.auth_token = auth_token
+        return lookup.user

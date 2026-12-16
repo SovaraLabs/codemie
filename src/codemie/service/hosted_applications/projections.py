@@ -30,12 +30,28 @@ def can_manage(app, user, grants=None) -> bool:
     return Action.WRITE in Ability(user, grants=grants).list(app)
 
 
-def app_projection(app, user, *, grants=None, publisher=None, artifact_kind=None, has_cover=False):
-    """The app as ``user`` (a ``platform_user`` copy) sees it; clients derive capabilities from ``user_abilities``."""
+def app_projection(  # noqa: PLR0913 - categories and usage join a signature that was already over the limit
+    app,
+    user,
+    *,
+    grants=None,
+    publisher=None,
+    artifact_kind=None,
+    has_cover=False,
+    category_names=None,
+    unique_users_count=None,
+    can_download_live=False,
+):
+    """The app as ``user`` (a ``platform_user`` copy) sees it; clients derive capabilities from ``user_abilities``.
+
+    ``category_names`` is the ``{id: name}`` map the caller already resolved (``categories_by_id``); it may cover
+    more ids than this app carries (a page-wide batch), and any of this app's own ids missing from it are skipped.
+    """
     abilities = Ability(user, grants=grants).list(app)
     manager = Action.WRITE in abilities
     created_by = app.created_by
     working_kind = app.artifact_kind if manager else None
+    names = category_names or {}
     result = {
         "id": str(app.id),
         "name": app.name,
@@ -51,7 +67,7 @@ def app_projection(app, user, *, grants=None, publisher=None, artifact_kind=None
             {"id": created_by.id, "username": created_by.username, "name": created_by.name} if created_by else None
         ),
         "user_abilities": [action.value for action in abilities],
-        "can_share": access.is_owned_by(created_by.id if created_by else None, user),
+        "can_share": access.is_sharing_manager(created_by.id if created_by else None, app.project, user),
         "can_moderate": bool(user.is_admin),
         "suspended": access.is_suspended(app),
         # The actions a suspension refuses right now, from the one backend list (``SUSPEND_GATED_ACTIONS``).
@@ -59,6 +75,9 @@ def app_projection(app, user, *, grants=None, publisher=None, artifact_kind=None
         "has_active_version": app.active_version_id is not None,
         # The manager uploaded a card cover; the image itself is served by the thumbnail endpoint.
         "has_cover": has_cover,
+        "categories": [{"id": i, "name": names[i]} for i in app.categories if i in names],
+        # Distinct users who opened the published app; None while it is not published.
+        "unique_users_count": unique_users_count,
     }
     if manager:
         result.update(
@@ -69,6 +88,8 @@ def app_projection(app, user, *, grants=None, publisher=None, artifact_kind=None
                 "revision": app.revision,
                 "etag": etag("app", app.id, app.revision),
                 "created_at": timestamp(app.created_at),
+                # The live version's original is stored and servable: the one answer for the Download menu action.
+                "can_download_live": can_download_live,
             }
         )
     return result

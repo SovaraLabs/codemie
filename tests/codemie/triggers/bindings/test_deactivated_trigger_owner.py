@@ -19,16 +19,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from codemie.triggers.bindings import utils
-from codemie.triggers.bindings.cron import _run_unless_owner_inactive, _tracked_run, _tracked_run_sync
+from codemie.triggers.bindings.cron import _tracked_run, _tracked_run_sync
 from codemie.triggers.bindings.webhook import WebhookService
 
 _REPO = "codemie.repository.user_repository.user_repository"
-
-
-@pytest.fixture(autouse=True)
-def _user_management_on():
-    with patch("codemie.triggers.bindings.utils.config.ENABLE_USER_MANAGEMENT", True):
-        yield
 
 
 @pytest.fixture
@@ -50,6 +44,10 @@ def _db_user(user_id="owner-1"):
     user.username = "owner"
     user.name = "Owner"
     user.email = "owner@example.com"
+    user.picture = ""
+    user.user_type = "regular"
+    user.is_admin = user.is_maintainer = user.is_auditor = False
+    user.project_limit = None
     return user
 
 
@@ -87,16 +85,6 @@ def test_resolve_trigger_user_keeps_stand_in_for_unknown_owner_on_local(user_loo
         assert utils.resolve_trigger_user("local-id").id == "local-id"
 
 
-def test_resolve_trigger_user_keeps_stand_in_with_user_management_off(user_lookup):
-    """That mode keeps no user rows, so automations must keep running for every owner."""
-    with (
-        patch("codemie.triggers.bindings.utils.config.ENV", "dev"),
-        patch("codemie.triggers.bindings.utils.config.ENABLE_USER_MANAGEMENT", False),
-    ):
-        assert utils.resolve_trigger_user("jwt-user").id == "jwt-user"
-        assert utils.is_trigger_owner_active("jwt-user") is True
-
-
 def test_resolve_trigger_user_refuses_deactivated_owner_on_local(user_lookup):
     user_lookup["any_user"] = _db_user()
 
@@ -121,10 +109,11 @@ def test_is_trigger_owner_active_outside_local(user_lookup, active, existing, ex
 def run_repo():
     with (
         patch("codemie.repository.scheduler_run_repository.SchedulerRunRepository") as mock_repo_cls,
-        patch("codemie.rest_api.models.scheduler_run.SchedulerRun"),
+        patch("codemie.rest_api.models.scheduler_run.SchedulerRun") as mock_run_cls,
     ):
         repo = mock_repo_cls.return_value
-        repo.create.return_value = MagicMock(id="run-1")
+        repo.create_run_guarded.return_value = None
+        mock_run_cls.return_value = MagicMock(id="run-1")
         yield repo
 
 
@@ -164,10 +153,10 @@ def test_scheduled_datasource_run_is_skipped_for_deactivated_owner(run_repo):
     payload = MagicMock()
     payload.user.id = "owner-1"
 
-    with patch("codemie.triggers.bindings.cron.is_trigger_owner_active", return_value=False) as check:
+    with patch("codemie.triggers.bindings.cron.resolve_trigger_user", return_value=None) as resolve:
         _tracked_run_sync(actor, scheduler_id="sched-2", resource_id="res-1", payload=payload)
 
-    check.assert_called_once_with("owner-1")
+    resolve.assert_called_once_with("owner-1")
     actor.assert_not_called()
     _assert_skipped(run_repo)
 
@@ -177,14 +166,38 @@ def test_scheduled_datasource_run_goes_ahead_for_active_owner(run_repo):
     payload = MagicMock()
     payload.user.id = "owner-1"
 
-    with (
-        patch("codemie.triggers.bindings.cron.is_trigger_owner_active", return_value=True),
-        patch("codemie.triggers.bindings.cron._extract_datasource_metrics", return_value=None),
-    ):
+    with patch("codemie.triggers.bindings.cron._extract_datasource_metrics", return_value=None):
         _tracked_run_sync(actor, scheduler_id="sched-2", resource_id="res-1", payload=payload)
 
     actor.assert_called_once()
     assert run_repo.update.call_args[0][1]["status"] == "completed"
+
+
+def test_scheduled_datasource_run_uses_the_owner_as_they_are_at_fire_time(run_repo):
+    """EPMCDME-16625 AR-4: a job keeps the owner it was scheduled with; the run uses the owner loaded now, so a
+    changed default project or membership applies. Payloads scheduled before this keep working: only the id is
+    read."""
+    from codemie.rest_api.security.user import User
+    from codemie.triggers.trigger_models import CodeReindexTask
+
+    frozen = User(id="owner-1", username="owner", project_names=["old-team"], default_project="old-team")
+    now = User(id="owner-1", username="owner", project_names=["new-team"], default_project="new-team")
+    payload = CodeReindexTask.model_construct(
+        project_name="proj", resource_id="job-1", resource_name="repo", user=frozen, index_info=None, repo_id="r-1"
+    )
+    actor = MagicMock(return_value=None)
+
+    with (
+        patch("codemie.triggers.bindings.cron.resolve_trigger_user", return_value=now) as resolve,
+        patch("codemie.triggers.bindings.cron._extract_datasource_metrics", return_value=None),
+    ):
+        _tracked_run_sync(actor, scheduler_id="sched-2", resource_id="job-1", payload=payload)
+
+    resolve.assert_called_once_with("owner-1")
+    ran_with = actor.call_args.kwargs["payload"]
+    assert ran_with.user is now
+    assert (ran_with.project_name, ran_with.repo_id) == ("proj", "r-1")
+    assert payload.user is frozen
 
 
 def test_datasource_webhook_skips_owner_deactivated_after_the_entry_check():
@@ -244,22 +257,6 @@ def test_webhook_of_deactivated_owner_is_acked_without_dispatch(resource_type):
     metric = monitoring.send_webhook_invocation_metric.call_args.kwargs
     assert metric["success"] is False
     assert metric["additional_attributes"] == {"error_cause": "owner_not_active"}
-
-
-@pytest.mark.parametrize("runs", [False, True], ids=["inactive", "active"])
-def test_scheduled_git_faq_run_checks_its_owner(runs):
-    actor = MagicMock()
-    payload = MagicMock()
-    payload.user.id = "owner-1"
-
-    with patch("codemie.triggers.bindings.cron.is_trigger_owner_active", return_value=runs) as check:
-        _run_unless_owner_inactive(actor, scheduler_id="sched-3", payload=payload)
-
-    check.assert_called_once_with("owner-1")
-    if runs:
-        actor.assert_called_once_with(payload=payload)
-    else:
-        actor.assert_not_called()
 
 
 def test_datasource_scheduler_of_inactive_owner_is_not_scheduled():

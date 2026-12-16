@@ -22,7 +22,7 @@ from bs4 import BeautifulSoup
 from fastapi import status, BackgroundTasks
 from fastapi.testclient import TestClient
 from httpx import AsyncClient, ASGITransport, Response
-from unittest.mock import patch, MagicMock
+from unittest.mock import PropertyMock, patch, MagicMock
 
 from codemie.core.workflow_models import (
     CreateWorkflowExecutionRequest,
@@ -32,8 +32,11 @@ from codemie.core.workflow_models import (
     WorkflowExecutionStatusEnum,
 )
 from codemie.core.workflow_models.workflow_config import WorkflowMode, WorkflowConfig
+from codemie.configs import config
+from codemie.core.exceptions import ServiceAccountPersonalChargeRejected
 from codemie.rest_api.main import app
 from codemie.rest_api.security.user import User
+from codemie.service.llm_service.llm_service import llm_service
 
 STATE_ID = "some_state_id"
 
@@ -55,6 +58,16 @@ WORKFLOW_EXECUTIONS_URL = f"/v1/workflows/{WORKFLOW_ID}/executions"
 EXPORT_WORKFLOW_EXECUTION_URL = f"{WORKFLOW_EXECUTIONS_URL}/{EXECUTION_ID}/export"
 RESUME_URL = f"/v1/workflows/{WORKFLOW_ID}/executions/{EXECUTION_ID}/resume"
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def mock_dev_header_user(monkeypatch):
+    monkeypatch.setattr(config, "ENV", "local")
+    with patch(
+        "codemie.service.user.authentication_service.authentication_service.authenticate_dev_header",
+        return_value=USER,
+    ):
+        yield
 
 
 @pytest.fixture
@@ -659,6 +672,48 @@ async def test_request_workflow_execution_output_changes_error(
     assert response.json()["error"]["message"] == "Workflow Output Change Request Error"
 
 
+@pytest.mark.parametrize(
+    ("llm_error", "expected"),
+    [
+        pytest.param(
+            ServiceAccountPersonalChargeRejected(
+                "Request blocked: default project 'demo' has no platform-models budget."
+            ),
+            (403, "Request blocked: default project 'demo' has no platform-models budget."),
+            id="budget_rejection",
+        ),
+        pytest.param(RuntimeError("model down"), (500, "Workflow Output Change Request Error"), id="unrelated_failure"),
+    ],
+)
+@patch("codemie.service.workflow_execution.workflow_output_change_request_service.get_llm_by_credentials")
+@patch("codemie.service.llm_service.utils.set_llm_context")
+@patch("codemie.rest_api.routers.workflow_executions.Ability")
+@patch("codemie.service.workflow_service.WorkflowService.get_workflow")
+@pytest.mark.asyncio
+async def test_request_workflow_execution_output_changes_keeps_a_budget_rejection_and_wraps_other_failures(
+    mock_get_wf,
+    mock_ability,
+    mock_set_llm_context,
+    mock_build_llm,
+    llm_error,
+    expected,
+    request_headers,
+):
+    mock_ability.return_value.can.return_value = True
+    mock_build_llm.side_effect = llm_error
+
+    with patch.object(type(llm_service), "default_llm_model", new_callable=PropertyMock, return_value="gpt-4.1"):
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+            response = await ac.put(
+                f"{WORKFLOW_EXECUTIONS_URL}/test_execution/output/request_changes",
+                json={"original_output": "New Output", "request": "Change the output"},
+                headers=request_headers,
+            )
+
+    assert (response.status_code, response.json()["error"]["message"]) == expected
+
+
 @patch("codemie.rest_api.models.conversation.Conversation.exists", return_value=True)
 @patch("codemie.rest_api.routers.workflow_executions.Ability")
 @patch("codemie.rest_api.security.authentication.authenticate")
@@ -1105,6 +1160,33 @@ async def test_resume_with_user_input_passes_input_to_executor(
     call_kwargs = mock_workflow_executor.create_executor.call_args.kwargs
     assert call_kwargs["user_input"] == "my resume message"
     assert call_kwargs["resume_execution"] is True
+
+
+@pytest.mark.usefixtures(
+    "mock_workflow_service",
+    "mock_request_summary_manager",
+    "mock_workflow_executor",
+    "mock_background_tasks",
+)
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("query", "expected"), [("", True), ("?disable_cache=false", False)])
+async def test_resume_passes_disable_cache_to_executor(
+    mock_authentication: MagicMock,
+    mock_ability: MagicMock,
+    mock_workflow_executor: MagicMock,
+    request_headers: dict,
+    query: str,
+    expected: bool,
+) -> None:
+    mock_ability.return_value.can.return_value = True
+    mock_authentication.return_value = USER
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.put(f"{RESUME_URL}{query}", headers=request_headers)
+
+    assert response.status_code == 200
+    assert mock_workflow_executor.create_executor.call_args.kwargs["disable_cache"] is expected
 
 
 @pytest.mark.usefixtures(

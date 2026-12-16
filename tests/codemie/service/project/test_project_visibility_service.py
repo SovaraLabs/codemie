@@ -16,10 +16,12 @@
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import pytest
 
 from codemie.core.exceptions import ExtendedHTTPException
+from codemie.repository.application_repository import CliAnalyticsFilter, ProjectListFilters, ProjectListPage
 from codemie.service.project.project_visibility_service import ProjectVisibilityService
 
 
@@ -53,6 +55,7 @@ class TestProjectVisibilityService:
         mock_session = MagicMock()
         project = SimpleNamespace(
             name="proj-a",
+            project_instance_id=UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c"),
             display_name=None,
             description="Project A",
             project_type="shared",
@@ -64,12 +67,17 @@ class TestProjectVisibilityService:
             chargeback_attribution="project",
         )
         cost_center = SimpleNamespace(name="Cost Center A")
+        filters = ProjectListFilters(
+            search="proj",
+            cli_analytics=CliAnalyticsFilter(enabled=False, global_view=False, project_names=frozenset({"proj-a"})),
+        )
+        paging = ProjectListPage(page=0, per_page=20, include_counters=True)
 
         with (
             patch(
                 "codemie.service.project.project_visibility_service.application_repository.list_visible_projects_paginated",
                 return_value=([project], 1),
-            ),
+            ) as repo_list,
             patch(
                 "codemie.service.project.project_visibility_service.application_repository.get_project_member_counts_bulk",
                 return_value={"proj-a": (2, 1)},
@@ -87,13 +95,12 @@ class TestProjectVisibilityService:
                 session=mock_session,
                 user_id="user-1",
                 is_admin=False,
-                search="proj",
-                page=0,
-                per_page=20,
-                include_counters=True,
-                cost_center_ids=None,
+                filters=filters,
+                paging=paging,
             )
 
+        assert repo_list.call_args.kwargs["filters"] is filters
+        assert repo_list.call_args.kwargs["paging"] is paging
         assert total_count == 1
         assert result == [
             {
@@ -166,6 +173,7 @@ class TestProjectVisibilityService:
         mock_session = MagicMock()
         project = SimpleNamespace(
             name="proj-a",
+            project_instance_id=UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c"),
             display_name=None,
             description="Project A",
             project_type="shared",
@@ -202,6 +210,7 @@ class TestProjectVisibilityService:
 
         assert result["user_count"] == 2
         assert result["admin_count"] == 1
+        assert result["project_instance_id"] == UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c")
         assert result["is_project_admin"] is True
         assert result["chargeback_enabled"] is False
         assert result["cli_analytics_enabled"] is True

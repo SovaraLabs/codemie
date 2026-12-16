@@ -81,11 +81,35 @@ properties:
       max_size: {type: integer, minimum: 1, maximum: 50, default: 5}
       refill_interval_seconds: {type: integer, minimum: 5, default: 30}
 
+  headroom:
+    $ref: "#/$defs/HeadroomOverride"
+
   max_nesting_level:
     type: integer
     minimum: 1
 
+  save_validation:
+    type: string
+    enum: [strict, warn]
+
+  runtime_validation:
+    type: string
+    enum: [strict, warn]
+
+  require_input_contracts: {type: boolean}
+
 $defs:
+
+  HeadroomOverride:
+    type: object
+    additionalProperties: false
+    properties:
+      enabled: {type: boolean}
+      compress_user_messages: {type: boolean}
+      compress_tool_outputs: {type: boolean}
+      strategy:
+        type: string
+        enum: [lossless, balanced, aggressive]
 
   Assistant:
     type: object
@@ -117,6 +141,8 @@ $defs:
         items:
           type: string
       exclude_extra_context_tools: {type: boolean, default: false}
+      headroom:
+        $ref: "#/$defs/HeadroomOverride"
 
     anyOf:
       - required: [assistant_id]
@@ -134,6 +160,7 @@ $defs:
       integration_alias: {type: string}
       trace: {type: boolean}
       input_key: {type: string}
+      pass_user_input: {type: boolean}
 
   CustomNode:
     type: object
@@ -173,6 +200,7 @@ $defs:
           state_id: {type: string}
           state_ids: {type: array, items: {type: string}}
           iter_key: {type: string}
+          on_empty: {type: string, enum: [fail, continue], default: continue}
           output_key: {type: string}
           keep_history:
             type: boolean
@@ -243,6 +271,13 @@ $defs:
           iter_key: [state_id]
 
       output_schema: {type: string}
+      input_schema: {type: string}
+      save_validation:
+        type: string
+        enum: [strict, warn]
+      runtime_validation:
+        type: string
+        enum: [strict, warn]
       retry_policy:
         type: object
         properties:

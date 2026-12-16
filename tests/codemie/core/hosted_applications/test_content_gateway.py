@@ -57,6 +57,7 @@ class Launch:
         self.version, self.attempt = version, attempt
         self.sessions = {VIEWER: "viewer", OTHER: "other"}
         self.tokens = []
+        self.target = "/"
 
     async def consume(self, ticket, host):
         raise HostedApplicationError("LAUNCH_EXPIRED", "Return to CodeMie", 401)
@@ -70,6 +71,7 @@ class Launch:
             "version": self.version,
             "attempt": self.attempt,
             "viewer_subject": self.sessions[token],
+            "target": self.target,
         }
 
 
@@ -130,11 +132,13 @@ async def build_site(tmp_path, files=None, adapter=filesystem_adapter):
     return storage, version, {"prefix": prefix}, entries
 
 
-def mount(gateway, version_id, root_path=""):
+def mount(gateway, version_id, root_path="", viewer=False):
     app = gateway.app()
 
     async def tree(scope, receive, send):
         scope.setdefault("state", {})["hosted_version_id"] = version_id
+        if viewer:
+            scope["state"]["hosted_viewer_host"] = True
         if root_path:
             # Mirror uvicorn --root-path: the prefix is prepended to path and raw_path.
             scope = {**scope, "root_path": root_path, "path": root_path + scope["path"]}
@@ -179,6 +183,24 @@ def test_root_path_is_stripped_on_a_segment_boundary():
     assert strip_root_path(b"/prefixed/index.html", "/prefix") == b"/prefixed/index.html"
     assert strip_root_path(b"/index.html", "") == b"/index.html"
     assert strip_root_path(b"/a%20b/x.js", "/a b") == b"/a%20b/x.js"
+
+
+ROOT_PATHS = ("", "/code-assistant-api", "/code-assistant-api/", "/")
+REQUEST_PATHS = ("/", "/index.js", "/assets/index-x.js", "/_platform/view")
+
+
+def test_root_path_ending_in_a_slash_leaves_exactly_one_leading_slash():
+    # uvicorn --root-path builds raw_path as root_path + raw_path, so a slash-ended root doubles the slash.
+    for root in ROOT_PATHS:
+        for path in REQUEST_PATHS:
+            assert strip_root_path(root.encode() + path.encode(), root) == path.encode(), (root, path)
+    # A raw path the server did not prefix stays unchanged, also for a slash-ended root.
+    assert strip_root_path(b"/index.js", "/code-assistant-api/") == b"/index.js"
+    assert strip_root_path(b"/index.js", "/") == b"/index.js"
+    assert strip_root_path(b"/code-assistant-apix//index.js", "/code-assistant-api/") == (
+        b"/code-assistant-apix//index.js"
+    )
+    assert strip_root_path("/é//x.js".encode(), "/é/") == "/é//x.js".encode()
 
 
 @pytest.mark.asyncio
@@ -284,7 +306,9 @@ async def test_interactive_navigation_representation_preserves_ranges_and_cache(
     async with client(mount(gateway, version["id"])) as http:
         plain = await http.get("/", headers={"cookie": nav["cookie"]})
         page = await http.get("/", headers=nav)
-        assert page.content.startswith(INDEX)
+        hook = page.content[: page.content.index(b"</script>") + len(b"</script>")]
+        # INDEX has no <head> or doctype, so the hook goes first.
+        assert hook.startswith(b"\n<script>") and page.content == hook + INDEX
         assert "codemie-hosted-location" in page.text
         assert launch.settings.version_origin(version["id"], viewer=True) in page.text
         assert len(page.content) == int(page.headers["content-length"])
@@ -295,13 +319,100 @@ async def test_interactive_navigation_representation_preserves_ranges_and_cache(
         ).status_code == 200
         head = await http.head("/", headers=nav)
         assert not head.content and head.headers["content-length"] == page.headers["content-length"]
-        for start, end in ((0, 3), (len(INDEX) - 3, len(INDEX) + 3), (len(INDEX), len(page.content) - 1)):
+        for start, end in ((0, 3), (len(hook) - 3, len(hook) + 3), (len(hook), len(page.content) - 1), (5, 5)):
             response = await http.get("/", headers=nav | {"range": f"bytes={start}-{end}"})
             assert response.status_code == 206
             assert response.content == page.content[start : end + 1]
             assert response.headers["content-range"] == f"bytes {start}-{end}/{len(page.content)}"
         launch.sessions.pop(VIEWER)
         assert (await http.get("/", headers=nav | {"if-none-match": page.headers["etag"]})).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("target", "replaced"),
+    [
+        ("/", 'location.replace("/")'),
+        ("/deck.html?presenter=1#/3", 'location.replace("/deck.html?presenter=1#/3")'),
+        # Launch validation never lets these through; the readiness page stays script-safe regardless.
+        (
+            "/x?</script><script>alert(1)//&",
+            'location.replace("/x?\\u003c/script\\u003e\\u003cscript\\u003ealert(1)//\\u0026")',
+        ),
+    ],
+)
+async def test_embedded_view_opens_the_launched_target(tmp_path, target, replaced):
+    storage, version, attempt, _ = await build_site(tmp_path)
+    launch = Launch(version, attempt)
+    launch.target = target
+    gateway = ContentGateway(launch, storage)
+    async with client(mount(gateway, version["id"])) as http:
+        ready = await http.get(
+            "/_platform/view",
+            headers={"cookie": gateway.embedded_cookie_name + "=" + VIEWER, "sec-fetch-dest": "iframe"},
+        )
+    assert ready.status_code == 200
+    assert replaced in ready.text
+    assert ready.text.count("location.replace(") == 1
+    assert ready.text.count("<script>") == ready.text.count("</script>") == 1
+    assert "codemie-hosted-ready" in ready.text
+
+
+def test_request_target_uses_the_shared_local_target(monkeypatch):
+    from codemie.hosted_apps_gateway import content as content_module
+
+    seen = []
+    monkeypatch.setattr(content_module, "local_target", lambda raw, query: seen.append((raw, query)) or "/x")
+    scope = {"type": "http", "raw_path": b"/app/x", "root_path": "/app", "query_string": b"q=1", "headers": []}
+    assert ContentGateway.request_target(SimpleRequest(scope)) == "/x"
+    assert seen == [(b"/x", b"q=1")]
+
+
+class SimpleRequest:
+    def __init__(self, scope, headers=None):
+        self.scope, self.headers = scope, headers or {}
+
+
+@pytest.mark.parametrize(
+    ("cookies", "embedded"),
+    [("embedded", True), ("session", False), ("both", True)],
+)
+def test_session_credential_says_whether_the_launch_was_embedded(tmp_path, cookies, embedded):
+    gateway = ContentGateway(Launch({"id": uuid4()}, {}), None)
+    values = {
+        "embedded": gateway.embedded_cookie_name + "=" + VIEWER,
+        "session": gateway.cookie_name + "=" + OTHER,
+        "both": gateway.embedded_cookie_name + "=" + VIEWER + "; " + gateway.cookie_name + "=" + OTHER,
+    }
+    token, flag = gateway.session_credential(SimpleRequest({}, {"cookie": values[cookies]}))
+    assert flag is embedded
+    assert token == (OTHER if cookies == "session" else VIEWER)
+
+
+def test_frame_message_names_the_page_to_open_target(tmp_path):
+    gateway = ContentGateway(Launch({"id": uuid4()}, {}), None)
+    assert 'location.replace("/deck.html")' in gateway.frame_message("codemie-hosted-ready", target="/deck.html")
+    assert "location.replace" not in gateway.frame_message("codemie-hosted-unavailable")
+
+
+@pytest.mark.asyncio
+async def test_only_embedded_navigations_get_the_window_broker(tmp_path):
+    storage, version, attempt, _ = await build_site(tmp_path)
+    launch = Launch(version, attempt)
+    gateway = ContentGateway(launch, storage)
+    nav = {"sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe", "accept": "text/html"}
+    viewer = launch.settings.version_origin(version["id"], viewer=True)
+    async with client(mount(gateway, version["id"])) as http:
+        embedded = await http.get("/", headers=nav | {"cookie": gateway.embedded_cookie_name + "=" + VIEWER})
+        standalone = await http.get("/", headers=nav | {"cookie": gateway.cookie_name + "=" + VIEWER})
+        asset = await http.get("/style.css", headers={"cookie": gateway.embedded_cookie_name + "=" + VIEWER})
+    for page in (embedded, standalone):
+        assert page.status_code == 200 and page.content.endswith(INDEX)
+        assert "codemie-hosted-location" in page.text and viewer in page.text
+    assert "codemie-hosted-open" in embedded.text and "window.open" in embedded.text
+    assert "codemie-hosted-open" not in standalone.text and "window.open" not in standalone.text
+    assert embedded.headers["etag"] != standalone.headers["etag"]
+    assert asset.content == b"body{color:#123}"
 
 
 @pytest.mark.asyncio
@@ -313,6 +424,57 @@ async def test_content_is_served_under_a_server_root_path(tmp_path):
         assert (await http.get("/", headers=cookie)).text == INDEX.decode()
         assert (await http.get("/style.css", headers=cookie)).status_code == 200
         assert (await http.get("/missing.css", headers=cookie)).status_code == 404
+
+
+ROOT_PATH_SITE = {
+    "index.html": INDEX,
+    "index.js": b"console.log('root')",
+    "assets/index-x.js": b"console.log('asset')",
+}
+
+
+@pytest.mark.asyncio
+async def test_content_host_serves_every_path_under_any_server_root_path(tmp_path):
+    storage, version, attempt, _ = await build_site(tmp_path, ROOT_PATH_SITE)
+    gateway = ContentGateway(Launch(version, attempt), storage)
+    cookie = {"cookie": gateway.cookie_name + "=" + VIEWER}
+    for root in ROOT_PATHS:
+        async with client(mount(gateway, version["id"], root_path=root)) as http:
+            for path in REQUEST_PATHS:
+                response = await http.get(path, headers=cookie)
+                assert response.status_code == 200, (root, path)
+                expected = ROOT_PATH_SITE.get(path[1:] or "index.html")
+                if expected is not None:
+                    assert response.content == expected, (root, path)
+                else:
+                    assert "Opening application" in response.text, (root, path)
+
+
+@pytest.mark.asyncio
+async def test_viewer_host_wraps_every_path_under_any_server_root_path(tmp_path):
+    storage, version, attempt, _ = await build_site(tmp_path, ROOT_PATH_SITE)
+    gateway = ContentGateway(Launch(version, attempt), storage)
+    content_origin = f"http://v-{version['id'].hex}.apps.localhost:8081"
+    for root in ROOT_PATHS:
+        async with client(mount(gateway, version["id"], root_path=root, viewer=True)) as http:
+            for path in REQUEST_PATHS[:-1]:
+                response = await http.get(path)
+                assert response.status_code == 200, (root, path)
+                assert f'data-src="{content_origin}{path}"' in response.text, (root, path)
+            # Platform paths are never wrapped on the viewer host, whatever the root path.
+            assert (await http.get("/_platform/view")).status_code == 404, root
+
+
+@pytest.mark.asyncio
+async def test_missing_content_is_reported_as_plain_text(tmp_path):
+    storage, version, attempt, _ = await build_site(tmp_path)
+    gateway = ContentGateway(Launch(version, attempt), storage)
+    cookie = {"cookie": gateway.cookie_name + "=" + VIEWER}
+    async with client(mount(gateway, version["id"])) as http:
+        for method in ("GET", "HEAD"):
+            response = await http.request(method, "/assets/missing.js", headers=cookie)
+            assert response.status_code == 404
+            assert response.headers["content-type"] == "text/plain; charset=utf-8"
 
 
 @pytest.mark.asyncio
@@ -473,3 +635,22 @@ async def test_every_adapter_serves_the_same_statuses_headers_and_bytes(tmp_path
         past = await http.get("/large.png", headers=session | {"range": f"bytes={len(LARGE)}-"})
         assert past.status_code == 416 and past.headers["cache-control"] == "private, no-store"
         assert (await http.get("/", headers=session)).content == INDEX
+
+
+@pytest.mark.asyncio
+async def test_the_hook_runs_before_the_first_page_script(tmp_path):
+    deck = (
+        b'<!DOCTYPE html>\n<html lang="en">\n<HEAD>\n<meta charset="utf-8">\n<title>Deck</title>\n'
+        b'<script src="controls.js"></script>\n</HEAD>\n<body><script>boot()</script></body></html>'
+    )
+    storage, version, attempt, _ = await build_site(tmp_path, {"index.html": deck})
+    gateway = ContentGateway(Launch(version, attempt), storage)
+    nav = {"sec-fetch-mode": "navigate", "sec-fetch-dest": "iframe", "accept": "text/html"}
+    async with client(mount(gateway, version["id"])) as http:
+        page = await http.get("/", headers=nav | {"cookie": gateway.embedded_cookie_name + "=" + VIEWER})
+    body = page.content
+    hook = body.index(b"\n<script>(() => {")
+    assert hook == deck.index(b"<title>") - 1 and body.index(b"codemie-hosted-open") < body.index(b"controls.js")
+    assert hook < body.index(b'<script src="controls.js">') < body.index(b"boot()")
+    assert body.replace(body[hook : body.index(b"</script>", hook) + len(b"</script>")], b"") == deck
+    assert int(page.headers["content-length"]) == len(body)

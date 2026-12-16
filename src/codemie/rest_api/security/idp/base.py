@@ -21,6 +21,8 @@ from codemie.rest_api.security.user import User
 class BaseIdp(ABC):
     """Base class for identity providers"""
 
+    validates_token: bool = False
+
     @abstractmethod
     async def authenticate(self, request: Request) -> User:
         """Authenticate user and return User object

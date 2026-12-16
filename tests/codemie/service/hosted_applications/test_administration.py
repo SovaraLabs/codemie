@@ -37,6 +37,7 @@ from codemie.core.hosted_applications.protocol import etag
 from codemie.rest_api.models.hosted_application import (
     HostedApplicationJobs as Job,
     HostedApplicationOperations as Operation,
+    HostedApplicationUserInteractions as Interactions,
     HostedApplicationVersions as Version,
     HostedApplicationStorageAttempts as Attempt,
     HostedApplicationUserState as State,
@@ -84,7 +85,7 @@ async def engine():
         )
 
     metadata = sa.MetaData()
-    for table in (State, App, Version, Attempt, Credential, Operation, Job, Permission):
+    for table in (State, App, Version, Attempt, Credential, Operation, Interactions, Job, Permission):
         bare_copy(table.__table__, metadata)
     async with engine.begin() as connection:
         for table in (UserDB.__table__, UserProject.__table__):
@@ -575,7 +576,6 @@ def request_user(monkeypatch, persona, *, env):
     from codemie.rest_api.security.user import User
 
     monkeypatch.setattr(config, "ENV", env)
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", True)
     user_id, memberships, _ = PERSONAS[persona]
     user = User(id=user_id, username=user_id, project_names=list(memberships))
     now = utcnow()

@@ -52,7 +52,7 @@ from codemie.repository.cli_analytics.ports import (
     TelemetryStorageUnavailableError,
 )
 from codemie.repository.user_project_repository import user_project_repository
-from codemie.rest_api.security.user import User, resolve_default_project
+from codemie.rest_api.security.user import User
 from codemie.rest_api.security.user_type_validator import is_personal_project_excluded
 from codemie.service.project.personal_project_service import personal_project_service
 from codemie.service.project.repository_registration_service import RepositoryRegistrationRepository
@@ -107,12 +107,12 @@ class _ProjectIngestGate:
             return REASON_CONTEXT_CONFLICT
         try:
             async with get_async_session() as session:
-                application = await application_repository.aget_active_by_name_case_insensitive(session, project)
+                application = await application_repository.aget_active_project_for_read(session, project)
                 if application is None or application.deleted_at is not None:
                     return REASON_CONTEXT_REQUIRED
                 if not self._user.has_access_to_application(application.name):
                     return REASON_CONTEXT_REQUIRED
-                if config.ENABLE_USER_MANAGEMENT and not self._user.is_admin_or_maintainer:
+                if not self._user.is_admin_or_maintainer:
                     # Auth caches project lists for 30s. Check current membership so removal
                     # takes effect on every worker as soon as the change is committed.
                     membership = await user_project_repository.aget_by_user_and_project(
@@ -151,6 +151,7 @@ REASON_PROJECT_UNAVAILABLE = "project_unavailable"
 REASON_ANALYTICS_NOT_ENABLED = "project_analytics_not_enabled"
 REASON_CONSENT_PERSONAL_PROJECT = "consent_personal_project"
 REASON_DESTINATION_UNSUPPORTED = "destination_unsupported"
+REASON_PERSONAL_STORAGE_DENIED = "personal_storage_denied"
 PERSONAL = Application.ProjectType.PERSONAL
 # Routing outcomes since this process started (spec 5, 9): `route_note:<note>` for every stored route note and
 # `default_project_unavailable:discard|retry`. Read by tests and diagnostics, like the ingestor's SESSION_DISCARDS.
@@ -255,7 +256,7 @@ async def _owned_personal_project(user: User) -> Application:
 async def _lookup_personal(user: User) -> Application | None:
     try:
         async with get_async_session() as session:
-            application = await application_repository.aget_active_by_name_case_insensitive(session, user.email)
+            application = await application_repository.aget_active_project_for_read(session, user.email)
     except Exception as exc:
         logger.warning("cli_analytics: personal project lookup failed: %s", type(exc).__name__)
         raise TelemetryStorageUnavailableError(REASON_PERSONAL_UNAVAILABLE) from exc
@@ -283,7 +284,7 @@ async def _shared_route(
                 if application is not None:
                     return application, ORIGIN_REGISTERED, ""
                 note = note or NOTE_REGISTERED_INACCESSIBLE
-            default = resolve_default_project(user.project_names, user.default_project, user.email)
+            default = user.effective_default_project()
             if default is None:
                 return None, ORIGIN_DEFAULT, note
             application = await _routable(session, user, default)
@@ -314,7 +315,7 @@ async def _routable(session, user: User, name: str) -> Application | None:
 async def _usable(session, user: User, name: str) -> Application | None:
     """The live project when the user may send for it (the legacy gate's checks); another user's personal
     project is never usable, whatever the user's role."""
-    application = await application_repository.aget_active_by_name_case_insensitive(session, name)
+    application = await application_repository.aget_active_project_for_read(session, name)
     if application is None or application.deleted_at is not None:
         return None
     if application.project_type == PERSONAL and not _owns(user, application):
@@ -322,8 +323,7 @@ async def _usable(session, user: User, name: str) -> Application | None:
     if not user.has_access_to_application(application.name):
         return None
     if (
-        config.ENABLE_USER_MANAGEMENT
-        and not user.is_admin_or_maintainer
+        not user.is_admin_or_maintainer
         and await user_project_repository.aget_by_user_and_project(session, user.id, application.name) is None
     ):
         return None  # live membership, as in the legacy gate
@@ -428,7 +428,21 @@ class EvidenceGate:
         values = {value.lower() for value in explicit}
         if (self._header or "").strip():
             values.add((self._header or "").lower())
-        return REASON_CONTEXT_CONFLICT if len(values) > 1 else None  # the legacy rule, against the header
+        if len(values) > 1:
+            return REASON_CONTEXT_CONFLICT  # the legacy rule, against the header
+        return REASON_PERSONAL_STORAGE_DENIED if self._denied() else None
+
+    def _denied(self) -> bool:
+        """Contract 1 without work consent: Personal, or Unknown whose funding is confirmed as subscription, is never
+        stored. A final discard (200 body both CLI parsers treat as terminal), decided before any write or lookup.
+        `funding` is the client's claim (api_based / unknown / missing never deny; routed+subscription is already
+        'unknown'): Unknown stays stored unless the client itself says subscription."""
+        version, consent = self._contract
+        if not version or consent:
+            return False
+        return self._subscription_type == "personal" or (
+            self._subscription_type == "unknown" and self._funding == "subscription"
+        )
 
     async def resolve_session(
         self, bound: SessionBinding | None, legacy_project: str | None, hook_repo_remote: str | None

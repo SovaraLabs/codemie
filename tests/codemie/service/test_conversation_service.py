@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextvars
+from contextlib import ExitStack
 
 import pytest
 from unittest.mock import MagicMock, patch
@@ -21,9 +22,10 @@ from fastapi import BackgroundTasks
 
 from datetime import datetime
 
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ModelNotSelectableError
 from codemie.core.models import AssistantChatRequest, UpdateConversationRequest, UpdateAiMessageRequest, TokensUsage
 from codemie.rest_api.models.assistant import Assistant
+from codemie.rest_api.models.base import ConversationStatus
 from codemie.service.chat_naming_service import ChatNamingService
 from codemie.service.conversation_service import ConversationService, UpsertChatHistoryParams
 from codemie.service.llm_service.llm_service import LLMService
@@ -205,6 +207,72 @@ def test_update_conversation_folder_creates_when_missing(
     ConversationService.update_conversation_folder(user=mock_user, folder="Old", new_folder="New")
 
     mock_create_folder.assert_called_once_with("New", mock_user.id)
+
+
+@patch("codemie.service.conversation_service.llm_service.assert_model_selectable")
+@patch("codemie.service.conversation_service.Conversation.update")
+def test_conversation_service_update_raises_when_model_not_selectable(
+    mock_update, mock_assert_model_selectable, mock_update_request, mock_conversation
+):
+    mock_update.return_value = True
+    mock_assert_model_selectable.side_effect = ModelNotSelectableError("m1", "model is deprecated")
+    original_llm_model = mock_conversation.llm_model
+
+    with pytest.raises(ModelNotSelectableError):
+        ConversationService.update_conversation(
+            mock_conversation,
+            request=mock_update_request,
+        )
+
+    mock_assert_model_selectable.assert_called_once_with(
+        mock_update_request.llm_model, previous_model_name=original_llm_model
+    )
+    assert mock_conversation.llm_model == original_llm_model
+    mock_update.assert_not_called()
+
+
+@patch("codemie.service.conversation_service.llm_service.assert_model_selectable")
+@patch("codemie.service.conversation_service.Conversation.update")
+def test_conversation_service_update_raises_when_image_generation_model_not_selectable(
+    mock_update, mock_assert_model_selectable, mock_conversation
+):
+    """CR-011: image_generation_model must be guarded the same way llm_model is."""
+    mock_update.return_value = True
+    mock_assert_model_selectable.side_effect = ModelNotSelectableError("bad-image-model", "model is deprecated")
+    original_image_generation_model = mock_conversation.image_generation_model
+
+    request = UpdateConversationRequest(image_generation_model="bad-image-model")
+
+    with pytest.raises(ModelNotSelectableError):
+        ConversationService.update_conversation(
+            mock_conversation,
+            request=request,
+        )
+
+    mock_assert_model_selectable.assert_called_once_with(
+        "bad-image-model", previous_model_name=original_image_generation_model
+    )
+    assert mock_conversation.image_generation_model == original_image_generation_model
+    mock_update.assert_not_called()
+
+
+@patch("codemie.service.conversation_service.llm_service.assert_model_selectable")
+@patch("codemie.service.conversation_service.Conversation.update")
+def test_conversation_service_update_without_llm_model_skips_guard(
+    mock_update, mock_assert_model_selectable, mock_conversation
+):
+    mock_update.return_value = True
+
+    request = UpdateConversationRequest(name="New Name")
+
+    conversation = ConversationService.update_conversation(
+        mock_conversation,
+        request=request,
+    )
+
+    mock_assert_model_selectable.assert_not_called()
+    assert conversation.conversation_name == "New Name"
+    mock_update.assert_called()
 
 
 @patch("codemie.service.conversation_service.Conversation.update")
@@ -830,6 +898,74 @@ def test_upsert_chat_history_persists_an_in_progress_turn_as_pending_until_it_co
         False,
         False,
     )
+
+
+@patch(
+    "codemie.service.monitoring.conversation_monitoring_service.ConversationMonitoringService.send_conversation_metric"
+)
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.calculate_metrics")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.update")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.save")
+@patch("codemie.rest_api.models.conversation.Conversation.update")
+@patch("codemie.rest_api.models.conversation.Conversation.find_by_id")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.get_by_conversation_id")
+@patch("codemie.rest_api.models.conversation.Conversation.update_chat_history")
+def test_upsert_chat_history_reports_resolved_model_not_stale_request_model(
+    mock_update_chat_history,
+    mock_metrics_get,
+    mock_conv_find,
+    mock_conv_update,
+    mock_metrics_save,
+    mock_metrics_update,
+    mock_calculate_metrics,
+    mock_send_conversation_metric,
+):
+    """build_agent resolves the model (project/user-override fallback) without changing the assistant
+    or the caller's request, and passes it as params.llm_model. The usage metric must report that
+    resolved model, not request.llm_model (the stale, possibly no-longer-allowed originally asked model)."""
+    mock_assistant = MagicMock()
+    mock_assistant.id = "assistant-id"
+    mock_assistant.project = "test-project"
+    mock_assistant.llm_model_type = "gpt-4.1-mini"  # resolved fallback, set by build_agent
+
+    mock_admin_user = MagicMock()
+    mock_admin_user.id = "user-id"
+    mock_admin_user.name = "user-name"
+
+    conversation = Conversation(id="test-id", conversation_id="test-id", history=[])
+    conversation_metrics = ConversationMetrics(conversation_id="test-id")
+
+    mock_conv_find.return_value = conversation
+    mock_metrics_get.return_value = conversation_metrics
+    mock_conv_update.return_value = True
+    mock_metrics_update.return_value = True
+
+    # The client's original request still carries the stale, now-disallowed model - this is
+    # the caller's own request object, untouched by build_agent's internal deep copy.
+    request = AssistantChatRequest(
+        conversation_id="test-id",
+        text="What's the weather like?",
+        history=[],
+        llm_model="o4-mini-2025-04-16",
+    )
+
+    ConversationService.upsert_chat_history(
+        UpsertChatHistoryParams(
+            assistant_response="It's sunny today!",
+            thoughts=[],
+            time_elapsed=0,
+            tokens_usage=TokensUsage(output_tokens=0, input_tokens=0, money_spent=0.0),
+            status=None,
+            user=mock_admin_user,
+            assistant=mock_assistant,
+            request=request,
+            llm_model="gpt-4.1-mini",
+        )
+    )
+
+    mock_send_conversation_metric.assert_called_once()
+    reported_llm_model = mock_send_conversation_metric.call_args.args[5]
+    assert reported_llm_model == "gpt-4.1-mini"
 
 
 @patch("codemie.rest_api.models.assistant.Assistant.get_by_ids")
@@ -1763,6 +1899,35 @@ def test_upsert_chat_history_emits_one_routing_metric_per_llm_run(
     assert call_kwargs_list[1]["llm_run_id"] == "run-2"
 
 
+@patch("codemie.service.conversation_service.HeadroomMonitoringService.send_compaction_metric")
+@patch("codemie.service.conversation_service.RoutingMonitoringService.send_routing_metric")
+@pytest.mark.parametrize("per_run", [True, False])
+def test_routing_and_headroom_metrics_name_the_reported_project(
+    mock_send_routing_metric, mock_send_headroom_metric, per_run, mock_assistant, mock_admin_user
+):
+    from codemie.core.dependecies import litellm_context
+    from codemie.core.routing_info import RoutingInfo
+    from codemie.rest_api.models.settings import LiteLLMContext
+
+    routing = RoutingInfo(routed_model="haiku", tier="simple")
+    turn = {
+        "user": mock_admin_user,
+        "assistant": mock_assistant,
+        "conversation": MagicMock(),
+        "tokens_usage": TokensUsage(output_tokens=1, input_tokens=1, money_spent=0.01, routing=routing),
+        "request_id": "req-1",
+    }
+    token = litellm_context.set(LiteLLMContext(credentials=None, current_project="team-d"))
+    try:
+        ConversationService._emit_routing_metrics(llm_runs=[MagicMock(routing=routing)] if per_run else None, **turn)
+        ConversationService._emit_headroom_metric(**turn)
+    finally:
+        litellm_context.reset(token)
+
+    assert mock_send_routing_metric.call_args.kwargs["project"] == "team-d"
+    assert mock_send_headroom_metric.call_args.kwargs["project"] == "team-d"
+
+
 @patch("codemie.service.monitoring.routing_monitoring_service.RoutingMonitoringService.send_routing_metric")
 @patch(
     "codemie.service.monitoring.conversation_monitoring_service.ConversationMonitoringService.send_conversation_metric"
@@ -1815,3 +1980,393 @@ def test_upsert_chat_history_falls_back_to_merged_routing_when_llm_runs_empty(
     call_kwargs = mock_send_routing_metric.call_args.kwargs
     assert call_kwargs["routing"] is routing
     assert call_kwargs.get("llm_run_id") is None
+
+
+def _generated_files_params(request_id, conversation_id="conv-1"):
+    return MagicMock(request_id=request_id, request=MagicMock(conversation_id=conversation_id), user=MagicMock(id="u1"))
+
+
+def test_turn_generated_file_names_asks_the_workspace_for_the_turns_files():
+    workspace = MagicMock()
+    workspace.turn_artifact_tokens.return_value = ["tok"]
+
+    assert ConversationService._turn_generated_file_names(workspace, _generated_files_params("req-1")) == ["tok"]
+    workspace.turn_artifact_tokens.assert_called_once_with("conv-1", "u1", "req-1")
+
+
+def test_turn_generated_file_names_is_empty_without_a_request_id():
+    workspace = MagicMock()
+
+    assert ConversationService._turn_generated_file_names(workspace, _generated_files_params(None)) == []
+    workspace.turn_artifact_tokens.assert_not_called()
+
+
+def test_a_failed_file_lookup_does_not_lose_the_turn():
+    workspace = MagicMock()
+    workspace.turn_artifact_tokens.side_effect = RuntimeError("db down")
+
+    assert ConversationService._turn_generated_file_names(workspace, _generated_files_params("req-1")) == []
+
+
+def test_the_conversation_files_endpoint_lists_uploads_not_published_files():
+    from codemie.core.constants import ChatRole
+    from codemie.rest_api.routers.conversation.retrieval import get_conversation_files
+
+    conversation = Conversation(
+        id="c",
+        conversation_id="c",
+        user_id="u1",
+        history=[
+            GeneratedMessage(role=ChatRole.USER, message="q", file_names=["upload"]),
+            GeneratedMessage(role=ChatRole.ASSISTANT, message="a", file_names=["artifact"]),
+        ],
+    )
+    with (
+        patch("codemie.rest_api.models.conversation.Conversation.find_owner_ref", return_value=conversation),
+        patch("codemie.rest_api.models.conversation.Conversation.get_by_id", return_value=conversation),
+        patch("codemie.rest_api.routers.conversation._common.Ability") as common_ability,
+        patch("codemie.rest_api.routers.conversation.retrieval.Ability") as ability,
+    ):
+        common_ability.return_value.can.return_value = True
+        ability.return_value.can.return_value = True
+
+        assert set(get_conversation_files("c", MagicMock())) == {"upload"}
+
+
+def _save_turn(conversation, request, response, *, status=ConversationStatus.SUCCESS, in_progress=False):
+    """Run a real upsert_chat_history for `request` over `conversation`, with persistence mocked out."""
+    assistant = MagicMock()
+    assistant.id = "assistant-id"
+    assistant.project = "test-project"
+    assistant.llm_model_type = "test-model"
+    user = MagicMock()
+    user.id = "user-id"
+    user.name = "user-name"
+
+    with ExitStack() as stack:
+        for target in (
+            "codemie.service.monitoring.conversation_monitoring_service."
+            "ConversationMonitoringService.send_conversation_metric",
+            "codemie.rest_api.models.conversation.ConversationMetrics.calculate_metrics",
+            "codemie.rest_api.models.conversation.ConversationMetrics.save",
+            "codemie.rest_api.models.conversation.ConversationMetrics.update",
+            "codemie.rest_api.models.conversation.Conversation.update",
+            "codemie.service.conversation_service.AgentWorkspaceService.sync_uploaded_files",
+        ):
+            stack.enter_context(patch(target))
+        stack.enter_context(
+            patch("codemie.rest_api.models.conversation.Conversation.find_by_id", return_value=conversation)
+        )
+        stack.enter_context(
+            patch(
+                "codemie.rest_api.models.conversation.ConversationMetrics.get_by_conversation_id",
+                return_value=ConversationMetrics(conversation_id="test-id"),
+            )
+        )
+        ConversationService.upsert_chat_history(
+            UpsertChatHistoryParams(
+                assistant_response=response,
+                thoughts=[],
+                time_elapsed=0,
+                tokens_usage=TokensUsage(output_tokens=0, input_tokens=0, money_spent=0.0),
+                user=user,
+                assistant=assistant,
+                request=request,
+                status=status,
+                in_progress=in_progress,
+            )
+        )
+
+
+def _retry_request(text="Retry", history_index=None):
+    return AssistantChatRequest(conversation_id="test-id", text=text, history=[], history_index=history_index)
+
+
+def _upsert_at_history_index(history, history_index):
+    """Run a real upsert_chat_history at `history_index` over `history`; return the saved conversation."""
+    from codemie.configs import config as app_config
+
+    conversation = Conversation(id="test-id", conversation_id="test-id", history=history)
+    _save_turn(conversation, _retry_request(history_index=history_index), "Now an answer")
+    assert app_config.AGENT_MSG_EMPTY_ANSWER  # the constant the stored failures are matched by
+    return conversation
+
+
+def _pair_count(conversation, history_index):
+    return [m.role for m in conversation.history if m.history_index == history_index]
+
+
+def test_retry_at_empty_answer_failure_index_replaces_the_failed_pair():
+    from codemie.configs import config as app_config
+
+    history = [
+        GeneratedMessage(history_index=0, message="Hello", role="User"),
+        GeneratedMessage(history_index=0, message="Hi", role="Assistant", status="success"),
+        GeneratedMessage(history_index=1, message="Question", role="User"),
+        GeneratedMessage(history_index=1, message=app_config.AGENT_MSG_EMPTY_ANSWER, role="Assistant", status="error"),
+    ]
+
+    conversation = _upsert_at_history_index(history, 1)
+
+    assert _pair_count(conversation, 1) == ["User", "Assistant"]
+    assert conversation.history[-1].message == "Now an answer"
+
+
+def test_retry_at_a_successful_turn_index_still_appends():
+    history = [
+        GeneratedMessage(history_index=0, message="Hello", role="User"),
+        GeneratedMessage(history_index=0, message="Hi", role="Assistant", status="success"),
+    ]
+
+    conversation = _upsert_at_history_index(history, 0)
+
+    assert _pair_count(conversation, 0) == ["User", "Assistant", "User", "Assistant"]
+
+
+def test_retry_at_other_error_turn_index_still_appends():
+    history = [
+        GeneratedMessage(history_index=0, message="Hello", role="User"),
+        GeneratedMessage(history_index=0, message="The agent request timed out.", role="Assistant", status="error"),
+    ]
+
+    conversation = _upsert_at_history_index(history, 0)
+
+    assert _pair_count(conversation, 0) == ["User", "Assistant", "User", "Assistant"]
+
+
+def _failed_turn_history():
+    from codemie.configs import config as app_config
+
+    return [
+        GeneratedMessage(history_index=0, message="Hello", role="User"),
+        GeneratedMessage(history_index=0, message="Hi", role="Assistant", status="success"),
+        GeneratedMessage(history_index=1, message="Question", role="User"),
+        GeneratedMessage(history_index=1, message=app_config.AGENT_MSG_EMPTY_ANSWER, role="Assistant", status="error"),
+    ]
+
+
+def test_retry_without_history_index_appends_and_keeps_the_failed_pair_stored():
+    """Contract for the UI: replacing the failed turn needs its history_index; without it the pair stays stored."""
+    conversation = _upsert_at_history_index(_failed_turn_history(), None)
+
+    assert _pair_count(conversation, 1) == ["User", "Assistant"]
+    assert conversation.history[3].status == "error"
+    assert _pair_count(conversation, 2) == ["User", "Assistant"]
+    assert conversation.history[-1].message == "Now an answer"
+
+
+def test_failed_turn_stays_out_of_model_history_after_a_retry_without_history_index():
+    conversation = _upsert_at_history_index(_failed_turn_history(), None)
+
+    assert [m.message for m in conversation.to_chat_history()] == ["Hello", "Hi", "Retry", "Now an answer"]
+
+
+def test_failure_is_recognised_by_the_current_error_text_only():
+    """Pins a known limit: no error code is stored, so a stored failure is matched on status plus text."""
+    conversation = Conversation(id="test-id", conversation_id="test-id", history=_failed_turn_history())
+    assert conversation.empty_answer_failure_indexes() == {1}
+
+    with patch("codemie.core.empty_answer.config.AGENT_MSG_EMPTY_ANSWER", "A reworded empty-answer message."):
+        assert conversation.empty_answer_failure_indexes() == set()
+        assert len(conversation.to_chat_history()) == 4
+
+
+def test_retry_saves_placeholder_then_final_on_the_same_request_without_duplicating_the_pair():
+    """The streaming handler saves an in-progress turn first and the finished turn after, on one request object."""
+    conversation = Conversation(id="test-id", conversation_id="test-id", history=_failed_turn_history())
+    request = _retry_request(text="Question", history_index=1)
+
+    _save_turn(conversation, request, "", in_progress=True)
+    assert _pair_count(conversation, 1) == ["User", "Assistant"]
+
+    _save_turn(conversation, request, "Now an answer")
+
+    assert _pair_count(conversation, 1) == ["User", "Assistant"]
+    assert [m.message for m in conversation.history if m.history_index == 1] == ["Question", "Now an answer"]
+    assert conversation.history[-1].status == "success"
+
+
+def test_failed_turn_lifecycle_save_reload_retry_and_second_failure():
+    """Save a failed turn, replay history, retry it twice (fail again, then succeed); one pair stays at the index."""
+    from codemie.configs import config as app_config
+
+    failure_text = app_config.AGENT_MSG_EMPTY_ANSWER
+    conversation = Conversation(id="test-id", conversation_id="test-id", history=_failed_turn_history()[:2])
+
+    _save_turn(conversation, _retry_request(text="Question"), failure_text, status=ConversationStatus.ERROR)
+    saved = conversation.history[-1]
+    assert (saved.history_index, saved.role, saved.status) == (1, "Assistant", "error")
+    assert [m.message for m in conversation.to_chat_history()] == ["Hello", "Hi"]
+
+    _save_turn(
+        conversation,
+        _retry_request(text="Question", history_index=1),
+        failure_text,
+        status=ConversationStatus.ERROR,
+    )
+    assert _pair_count(conversation, 1) == ["User", "Assistant"]
+    assert [m.message for m in conversation.to_chat_history()] == ["Hello", "Hi"]
+
+    _save_turn(conversation, _retry_request(text="Question", history_index=1), "Now an answer")
+
+    assert _pair_count(conversation, 1) == ["User", "Assistant"]
+    assert [m.message for m in conversation.history if m.history_index == 1] == ["Question", "Now an answer"]
+    assert [m.message for m in conversation.to_chat_history()] == ["Hello", "Hi", "Question", "Now an answer"]
+
+
+@patch("codemie.service.monitoring.headroom_monitoring_service.HeadroomMonitoringService.send_compaction_metric")
+@patch(
+    "codemie.service.monitoring.conversation_monitoring_service.ConversationMonitoringService.send_conversation_metric"
+)
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.calculate_metrics")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.save")
+@patch("codemie.rest_api.models.conversation.Conversation.save")
+@patch("codemie.rest_api.models.conversation.Conversation.find_by_id")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.get_by_conversation_id")
+@patch("codemie.service.conversation_service.AgentWorkspaceService.sync_uploaded_files")
+@pytest.mark.parametrize("with_savings", [True, False])
+def test_upsert_chat_history_forwards_headroom_savings_to_the_metric(
+    mock_sync_uploaded_files,
+    mock_metrics_get,
+    mock_conv_find,
+    mock_conv_save,
+    mock_metrics_save,
+    mock_calculate_metrics,
+    _mock_send_conversation_metric,
+    mock_send_headroom_metric,
+    with_savings,
+    mock_request,
+    mock_assistant,
+    mock_admin_user,
+):
+    """The completed turn hands tokens_usage.headroom to the monitoring service (which ignores empty savings)."""
+    from codemie.core.headroom_savings import HeadroomSavings
+
+    mock_conv_find.return_value = None
+    mock_metrics_get.side_effect = KeyError("not found")
+    mock_conv_save.return_value = True
+    savings = (
+        HeadroomSavings(tokens_original=100, tokens_compacted=40, tokens_saved=60, mode="sdk", strategy="balanced")
+        if with_savings
+        else None
+    )
+
+    ConversationService.upsert_chat_history(
+        UpsertChatHistoryParams(
+            assistant_response='response',
+            thoughts=[],
+            time_elapsed=0,
+            tokens_usage=TokensUsage(output_tokens=10, input_tokens=5, money_spent=0.01, headroom=savings),
+            user=mock_admin_user,
+            assistant=mock_assistant,
+            request=mock_request,
+            request_id="req-1",
+        )
+    )
+
+    mock_send_headroom_metric.assert_called_once()
+    kwargs = mock_send_headroom_metric.call_args.kwargs
+    assert kwargs["savings"] == savings
+    assert kwargs["user"] is mock_admin_user
+    assert kwargs["request_id"] == "req-1"
+
+
+@patch("codemie.service.monitoring.headroom_monitoring_service.HeadroomMonitoringService.send_compaction_metric")
+@patch(
+    "codemie.service.monitoring.conversation_monitoring_service.ConversationMonitoringService.send_conversation_metric"
+)
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.calculate_metrics")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.save")
+@patch("codemie.rest_api.models.conversation.Conversation.save")
+@patch("codemie.rest_api.models.conversation.Conversation.update_chat_history")
+@patch("codemie.rest_api.models.conversation.Conversation.find_by_id")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.get_by_conversation_id")
+@patch("codemie.service.conversation_service.AgentWorkspaceService.sync_uploaded_files")
+@pytest.mark.parametrize("with_savings", [True, False])
+def test_upsert_chat_history_persists_headroom_savings_on_the_assistant_turn(
+    mock_sync_uploaded_files,
+    mock_metrics_get,
+    mock_conv_find,
+    mock_update_chat_history,
+    mock_conv_save,
+    mock_metrics_save,
+    mock_calculate_metrics,
+    _mock_send_conversation_metric,
+    _mock_send_headroom_metric,
+    with_savings,
+    mock_request,
+    mock_assistant,
+    mock_admin_user,
+):
+    """TokensUsage.headroom reaches the ChatTurnData handed to the conversation, which persists it per message."""
+    from codemie.core.headroom_savings import HeadroomSavings
+
+    mock_conv_find.return_value = None
+    mock_metrics_get.side_effect = KeyError("not found")
+    mock_conv_save.return_value = True
+    savings = (
+        HeadroomSavings(tokens_original=100, tokens_compacted=40, tokens_saved=60, mode="sdk", strategy="balanced")
+        if with_savings
+        else None
+    )
+
+    ConversationService.upsert_chat_history(
+        UpsertChatHistoryParams(
+            assistant_response='response',
+            thoughts=[],
+            time_elapsed=0,
+            tokens_usage=TokensUsage(output_tokens=10, input_tokens=5, money_spent=0.01, headroom=savings),
+            user=mock_admin_user,
+            assistant=mock_assistant,
+            request=mock_request,
+            request_id="req-1",
+        )
+    )
+
+    mock_update_chat_history.assert_called_once()
+    turn = mock_update_chat_history.call_args.args[0]
+    assert turn.headroom == savings
+
+
+@patch(
+    "codemie.service.monitoring.conversation_monitoring_service.ConversationMonitoringService.send_conversation_metric"
+)
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.calculate_metrics")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.update")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.save")
+@patch("codemie.rest_api.models.conversation.Conversation.update")
+@patch("codemie.rest_api.models.conversation.Conversation.find_by_id")
+@patch("codemie.rest_api.models.conversation.ConversationMetrics.get_by_conversation_id")
+@patch("codemie.rest_api.models.conversation.Conversation.update_chat_history")
+def test_upsert_chat_history_hands_the_cache_counts_to_the_turn(
+    mock_update_chat_history,
+    mock_metrics_get,
+    mock_conv_find,
+    mock_conv_update,
+    mock_metrics_save,
+    mock_metrics_update,
+    mock_calculate_metrics,
+    _mock_metrics,
+    mock_assistant,
+    mock_admin_user,
+):
+    mock_conv_find.return_value = Conversation(id="test-id", conversation_id="test-id", history=[])
+    mock_metrics_get.return_value = ConversationMetrics(conversation_id="test-id")
+    mock_conv_update.return_value = True
+    mock_metrics_update.return_value = True
+
+    ConversationService.upsert_chat_history(
+        assistant_response="ok",
+        user=mock_admin_user,
+        thoughts=[],
+        time_elapsed=0,
+        tokens_usage=TokensUsage(
+            input_tokens=5141, output_tokens=6, cached_tokens=5131, cache_creation_tokens=8, money_spent=0.0
+        ),
+        assistant=mock_assistant,
+        request=AssistantChatRequest(conversation_id="test-id", text="Say ok again.", history=[]),
+    )
+
+    turn = mock_update_chat_history.call_args.args[0]
+    assert turn.cache_read_input_tokens == 5131
+    assert turn.cache_creation_input_tokens == 8

@@ -15,13 +15,16 @@
 import boto3
 import contextvars
 import json
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from botocore.config import Config
 from langchain_core.vectorstores import VectorStoreRetriever
 from langchain_elasticsearch import ElasticsearchStore
 from langchain_openai import AzureChatOpenAI
 from langchain_openai import AzureOpenAIEmbeddings
 from openai.lib.azure import AzureOpenAI
-from typing import Optional, Any
+from typing import Optional, Any, TypeVar
 
 from codemie.agents.callbacks.tokens_callback import TokensCalculationCallback
 from codemie.clients.elasticsearch import ElasticSearchClient
@@ -36,13 +39,16 @@ from codemie.core.constants import (
     HEADER_CODEMIE_TAGGING_PROJECT,
 )
 from codemie.core.models import ElasticSearchKwargs, GitRepo, SVNRepo, CodeFields, Application
-from codemie.service.llm.model_availability_service import ProjectModelPolicy
+from codemie.core.prompt_caching import enable_prompt_caching, should_cache_prompts
+from codemie.service.llm.model_availability_service import ModelAvailabilityService, ProjectModelPolicy
 from codemie.rest_api.models.settings import DialCredentials, LiteLLMContext
 from codemie.service.llm_service.llm_service import llm_service, LLMService
 
+T = TypeVar("T")
+
 
 def get_embeddings_model(
-    embedding_model: str = llm_service.default_embedding_model,
+    embedding_model: str | None = None,
     request_id: Optional[str] = None,
 ) -> Any:
     """Return an embeddings model instance for the given embedding model name.
@@ -53,6 +59,10 @@ def get_embeddings_model(
     - If provider is AWS Bedrock, return BedrockEmbeddings.
     - Otherwise, default to AzureOpenAIEmbeddings.
     """
+    # Resolved lazily rather than as a default argument: default_embedding_model reads the embedding
+    # catalog, which is database-backed, and a default argument would run that query at import time.
+    if embedding_model is None:
+        embedding_model = llm_service.default_embedding_model
     from codemie.enterprise.litellm import get_litellm_embedding_model
 
     llm_model_details = llm_service.get_model_details(embedding_model)
@@ -108,8 +118,9 @@ def get_embeddings_model(
         )
 
 
-def get_elasticsearch(index_name, embeddings_model: str = llm_service.default_embedding_model) -> ElasticsearchStore:
+def get_elasticsearch(index_name, embeddings_model: str | None = None) -> ElasticsearchStore:
     elastic_client = ElasticSearchClient.get_client()
+    # get_embeddings_model resolves None to the default itself, so no import-time query is needed here.
     embeddings = get_embeddings_model(embeddings_model)
 
     return ElasticsearchStore(
@@ -140,23 +151,111 @@ def set_litellm_context(context: LiteLLMContext | None):
         litellm_context.set(context)
 
 
-def get_current_project(fallback: str | None = None) -> str:
-    """Get the billing-aware project from the current LiteLLM context.
+@contextmanager
+def scoped_llm_context() -> Iterator[None]:
+    """Undo LLM attribution and credentials set inside the block once it exits.
 
-    Returns the project resolved by set_llm_context (handles global-assistant
-    billing attribution, e.g. user.email instead of assistant.project).
+    A nested asset (sub-assistant prebuild, workflow node) sets its own context; without this the caller's
+    later model builds and metrics would be charged by the nested asset's attribution (EPMCDME-16625).
+    """
+    # A copy, because model construction updates the context in place (_record_direct_budget_attribution).
+    parent = litellm_context.get(None)
+    litellm_token = litellm_context.set(parent.model_copy() if parent is not None else None)
+    dial_token = dial_credentials.set(dial_credentials.get(None))
+    try:
+        yield
+    finally:
+        dial_credentials.reset(dial_token)
+        litellm_context.reset(litellm_token)
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltPayer:
+    """The payer one model's construction recorded, restored when that model is the one called (EPMCDME-16625).
+
+    A routed chat builds every candidate up front and each build records its own payer. Analytics must name the
+    payer of the candidate that actually runs, not of the one built last.
+    """
+
+    request: tuple
+    current_project: str | None
+    budget_fallback_from: str | None
+    budget_fallback_kind: str | None
+    budget_funding_unknown: bool
+
+
+def _request_of(context: LiteLLMContext) -> tuple:
+    return context.principal_email, context.routing_project, tuple(context.budget_candidates or ())
+
+
+def build_with_payer(build: Callable[[], T]) -> tuple[T, BuiltPayer | None]:
+    """Build one model in its own copy of the context and return the payer that build recorded, if any.
+
+    The copy starts with no recorded outcome, so a build that records none (own credentials) is not credited with
+    an earlier build's payer. The caller's context is left as it was.
+    """
+    parent = litellm_context.get(None)
+    scoped = parent.model_copy(update={"budget_outcome_built": False}) if parent is not None else None
+    token = litellm_context.set(scoped)
+    try:
+        model = build()
+        context = litellm_context.get(None)
+        if context is None or not context.budget_outcome_built:
+            return model, None
+        return model, BuiltPayer(
+            request=_request_of(context),
+            current_project=context.current_project,
+            budget_fallback_from=context.budget_fallback_from,
+            budget_fallback_kind=context.budget_fallback_kind,
+            budget_funding_unknown=context.budget_funding_unknown,
+        )
+    finally:
+        litellm_context.reset(token)
+
+
+def restore_built_payer(payer: BuiltPayer | None) -> None:
+    """Make the current context name *payer* when it describes the same request; otherwise leave it as it is."""
+    context = litellm_context.get(None)
+    if payer is None or context is None or _request_of(context) != payer.request:
+        return
+    context.current_project = payer.current_project
+    context.budget_fallback_from = payer.budget_fallback_from
+    context.budget_fallback_kind = payer.budget_fallback_kind
+    context.budget_funding_unknown = payer.budget_funding_unknown
+    context.budget_outcome_built = True
+
+
+def get_current_project(fallback: str | None = None) -> str:
+    """Get the project metrics report from the current LiteLLM context (`LiteLLMContext.reported_project`).
+
     Falls back to *fallback* when no context has been set yet.
     """
     ctx = litellm_context.get(None)
-    if ctx and ctx.current_project:
-        return ctx.current_project
-    return fallback or ""
+    return (ctx.reported_project if ctx else None) or fallback or ""
+
+
+def get_billing_project() -> str:
+    """The project charged for the request, or the personal project when the personal budget pays."""
+    ctx = litellm_context.get(None)
+    return (ctx.current_project if ctx else None) or ""
 
 
 def get_budget_fallback_from() -> str | None:
     """Project whose budget was expected but that fell back to personal/default for this request."""
     ctx = litellm_context.get(None)
     return ctx.budget_fallback_from if ctx else None
+
+
+def get_budget_fallback_kind() -> str | None:
+    """Where a fallen-back request was charged: 'default_project' or 'personal' (EPMCDME-16625)."""
+    ctx = litellm_context.get(None)
+    return ctx.budget_fallback_kind if ctx else None
+
+
+def get_budget_funding_unknown() -> bool:
+    """Whether a funded check failed when this request's payer was decided (EPMCDME-16625 final review AR-2)."""
+    ctx = litellm_context.get(None)
+    return bool(ctx and ctx.budget_funding_unknown)
 
 
 def get_project_for_metric() -> str:
@@ -220,53 +319,87 @@ def _should_wrap_llm_client(llm_model_details: LLMModel, llm: Any) -> bool:
 
 
 def _resolve_username(username: str | None) -> str | None:
-    if not username or username in ("-", "unknown"):
-        from codemie.rest_api.security.user_context import get_current_user
+    """LiteLLM personal customer id for this request: the username, as budget provisioning and the CLI use.
 
-        current_user = get_current_user()
+    A caller that still logs the current user's email is mapped to their username, so both mean the same personal
+    budget (EPMCDME-16625 D9). Other identities are kept as given.
+    """
+    from codemie.rest_api.security.user_context import get_current_user
+
+    current_user = get_current_user()
+    if not username or username in ("-", "unknown"):
         if current_user:
             return current_user.username or current_user.email or None
+        return username
 
+    email = getattr(current_user, "email", None) if current_user else None
+    current_username = getattr(current_user, "username", None) if current_user else None
+    if current_username and email and username.casefold() == email.casefold():
+        return current_username
     return username
 
 
 def enforce_allowed_model(
     requested_model: str,
     project: Application | None = None,
+    user_id: str | None = None,
 ) -> str:
-    """Enforce project-level model constraints. Return the model to use.
+    """Enforce model constraints for the project and, when known, the user. Return the model to use.
 
-    If project has allowed_models configured, enforce the constraint:
+    The user's model override comes first: once the user has one for this project it is their whole
+    model set, so a model it grants is kept even when the project whitelist excludes it.
+
+    Otherwise, if project has allowed_models configured, enforce the constraint:
      - Return the model if not blank and in the whitelist
      - Return the project default otherwise
      - Hardened: fallback to first allowed model if default is missing
 
     Backward compatible: if project is None or has no whitelist, return requestedModel unchanged.
     """
+    if project is not None and user_id:
+        override_model = ModelAvailabilityService.resolve_user_override_model(requested_model, user_id, project.id)
+        if override_model:
+            return override_model
     policy = ProjectModelPolicy.for_project(project)
     return policy.choose([requested_model], context="enforce_allowed_model") or ""
 
 
-def get_llm_by_credentials(
-    llm_model: str = llm_service.default_llm_model,
+def _resolve_chat_model_details(
+    llm_model: str | None,
+    project: Application | None,
+    fallback_to_default: bool,
+) -> tuple[str, LLMModel]:
+    """Resolve the lazy default and keep the model name aligned with any fallback."""
+    # Resolve at call time: the database-backed catalog must not be read during module import.
+    if llm_model is None:
+        llm_model = llm_service.default_llm_model
+    llm_model_details = llm_service.get_model_details(
+        llm_model, project=project, fallback_to_default=fallback_to_default
+    )
+    if llm_model not in (llm_model_details.base_name, llm_model_details.deployment_name):
+        llm_model = llm_model_details.base_name
+    return llm_model, llm_model_details
+
+
+def get_llm_by_credentials(  # noqa: PLR0913 - effort joins a signature that was already over the limit
+    llm_model: str | None = None,
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     streaming: bool = True,
     request_id: Optional[str] = None,
     project: Optional[Application] = None,
     fallback_to_default: bool = False,
+    effort: str | None = None,
 ):
-    # Enforce project-level model restrictions before any provider calls
-    llm_model = enforce_allowed_model(llm_model, project)
+    user_id = logging_user_id.get(None)
+    # Enforce project-level and user-level model restrictions before any provider calls
+    llm_model = enforce_allowed_model(llm_model, project, user_id)
     from codemie.enterprise.litellm import get_litellm_chat_model
 
-    llm_model_details = llm_service.get_model_details(
-        llm_model, project=project, fallback_to_default=fallback_to_default
-    )
+    llm_model, llm_model_details = _resolve_chat_model_details(llm_model, project, fallback_to_default)
 
     context = litellm_context.get(None)
     username = _resolve_username(current_username.get())
-    user_id = logging_user_id.get(None)
 
     # `request_id` reaches a header for the first time here. It was previously consumed only to
     # build the token callback below, so no per-request value ever left this function - which is
@@ -280,13 +413,14 @@ def get_llm_by_credentials(
         top_p=top_p,
         streaming=streaming,
         request_id=request_id,
+        effort=effort,
     )
 
     if litellm_llm:
         llm = litellm_llm
         is_using_litellm = True
     else:
-        llm = get_llm_by_credentials_raw(llm_model_details.base_name, temperature, top_p, streaming)
+        llm = get_llm_by_credentials_raw(llm_model_details.base_name, temperature, top_p, streaming, effort=effort)
         is_using_litellm = False
 
     if _should_wrap_llm_client(llm_model_details, llm):
@@ -295,44 +429,11 @@ def get_llm_by_credentials(
     if request_id:
         llm.callbacks = [TokensCalculationCallback(request_id=request_id, llm_model=llm_model)]
 
-    is_claude = llm_service.is_claude_models(llm_model_details.base_name)
-    is_open_ai = llm_model_details.provider == LLMProvider.AZURE_OPENAI
-    is_bedrock = llm_model_details.provider == LLMProvider.AWS_BEDROCK
-
-    # Claude 3.5 models on Bedrock don't support prompt caching with tools
-    is_unsupported_bedrock_model = is_bedrock and "claude-3-5-sonnet" in llm_model_details.base_name
-
-    # Vertex AI Claude doesn't support Anthropic beta headers (anthropic_beta)
-    # Google wraps the Claude API and doesn't support prompt caching headers
-    # Can be enabled via VERTEX_AI_ENABLE_PROMPT_CACHE config if needed
-    is_vertex_claude = llm_model_details.provider == LLMProvider.VERTEX_AI_ANTHROPIC
-    vertex_ai_cache_enabled = config.VERTEX_AI_ANTHROPIC_ENABLE_PROMPT_CACHE if is_vertex_claude else True
-
-    # Check if caching is disabled via context variable
-    cache_disabled = get_disable_prompt_cache()
-
-    # Enable prompt caching for Claude models (except unsupported cases)
-    enable_caching = (
-        is_claude
-        and not is_unsupported_bedrock_model
-        and vertex_ai_cache_enabled
-        and (not is_open_ai or is_using_litellm)
-        and not cache_disabled
-    )
-
-    if enable_caching:
-        from langchain_anthropic_smart_cache import SmartCacheCallbackHandler
-
-        cache_handler = SmartCacheCallbackHandler()
-        if llm.callbacks:
-            llm.callbacks.append(cache_handler)
-        else:
-            llm.callbacks = [cache_handler]
+    if should_cache_prompts(
+        llm_model_details, uses_litellm=is_using_litellm, disabled_for_request=get_disable_prompt_cache()
+    ):
+        enable_prompt_caching(llm, uses_litellm=is_using_litellm)
         logger.debug(f"Prompt caching enabled for model={llm_model}")
-    elif cache_disabled:
-        logger.debug(f"Prompt caching explicitly disabled for model={llm_model}")
-    elif is_vertex_claude:
-        logger.debug(f"Prompt caching not supported for Vertex AI Claude models: {llm_model}")
     return llm
 
 
@@ -377,7 +478,7 @@ def filter_params(base_args, optional_args, llm_model_details):
 
 def _build_codemie_tagging_headers() -> dict[str, str]:
     headers: dict[str, str] = {HEADER_CODEMIE_VERSION: config.APP_VERSION}
-    project = get_current_project()
+    project = get_billing_project()
     if project:
         headers[HEADER_CODEMIE_TAGGING_PROJECT] = project
     return headers
@@ -390,13 +491,32 @@ def format_headers_for_openai_api(default_headers: dict) -> None:
             default_headers[key] = json.dumps(default_headers[key])
 
 
+def _reasoning_effort_kwargs(effort: str | None, llm_model_details: LLMModel) -> dict[str, str]:
+    """Every effort model takes a clamped reasoning_effort; Claude and Gemini are capped for DIAL's adapters."""
+    from codemie.configs.llm_effort import openai_reasoning_effort_kwargs
+
+    return openai_reasoning_effort_kwargs(
+        effort,
+        llm_model_details.features.effort,
+        cap_at_dial_adapter_levels=bool(
+            llm_service.is_claude_models(llm_model_details.base_name)
+            or llm_service.is_gemini_models(llm_model_details.base_name)
+        ),
+    )
+
+
 def get_llm_by_credentials_raw(
-    llm_model: str = llm_service.default_llm_model,
+    llm_model: str | None = None,
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     streaming: bool = True,
+    effort: str | None = None,
 ):
     """Get LLM instance based on current context credentials"""
+    # Resolved lazily rather than as a default argument: default_llm_model reads the model catalog,
+    # which is database-backed, and a default argument would run that query at module-import time.
+    if llm_model is None:
+        llm_model = llm_service.default_llm_model
     creds = dial_credentials.get(None)
     llm_model_details = llm_service.get_model_details(llm_model)
     logger.debug(f"Init llm. Model Details={llm_model_details}")
@@ -414,6 +534,7 @@ def get_llm_by_credentials_raw(
                 temperature=temperature,
                 top_p=top_p,
                 streaming=streaming,
+                effort=effort,
             )
             if llm:
                 return llm
@@ -439,6 +560,8 @@ def get_llm_by_credentials_raw(
         'max_tokens': llm_model_details.max_output_tokens or DEFAULT_MAX_OUTPUT_TOKENS_4K,
     }
 
+    base_args.update(_reasoning_effort_kwargs(effort, llm_model_details))
+
     # Add custom headers if any exist
     if merged_headers:
         format_headers_for_openai_api(merged_headers)
@@ -452,11 +575,14 @@ def _temperature_allowed(temperature: Optional[float], llm_model_details: LLMMod
     return temperature is not None and llm_model_details.features.temperature is not False
 
 
+# Gemini effort maps to a thinking_budget on ChatVertexAI. The Vertex-hosted Claude branch is unchanged:
+# no such model exists in the catalog, so effort is never forwarded to ChatAnthropicVertex.
 def get_vertex_llm(
     llm_model_details: LLMModel,
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     streaming: bool = True,
+    effort: str | None = None,
 ):
     # Merge static config headers with dynamic headers
     merged_headers = _build_codemie_tagging_headers()
@@ -486,7 +612,9 @@ def get_vertex_llm(
     patch_langchain_google_vertexai_schema()
     if llm_service.is_gemini_models(llm_model_details.base_name):
         from langchain_google_vertexai import ChatVertexAI
+        from codemie.configs.llm_effort import gemini_thinking_kwargs
 
+        base_args.update(gemini_thinking_kwargs(effort, llm_model_details.features.effort))
         return ChatVertexAI(**base_args)
     elif llm_service.is_claude_models(llm_model_details.base_name):
         from langchain_google_vertexai.model_garden import ChatAnthropicVertex
@@ -500,13 +628,17 @@ def get_bedrock_llm(
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     streaming: bool = True,
+    effort: str | None = None,
 ):
-    from langchain_aws import ChatBedrockConverse
+    from codemie.configs.llm_effort import bedrock_request_fields_with_effort
+    from codemie.core.prompt_caching_bedrock import PromptCachingChatBedrockConverse
 
     # Merge static config headers with dynamic headers
     merged_headers = {}
     if llm_model_details.configuration and llm_model_details.configuration.client_headers:
         merged_headers.update(llm_model_details.configuration.client_headers)
+
+    merged_headers = bedrock_request_fields_with_effort(merged_headers, effort, llm_model_details.features.effort)
 
     disabled_streaming = not streaming or not llm_model_details.features.streaming
     kwargs: dict[str, Any] = {
@@ -520,7 +652,7 @@ def get_bedrock_llm(
         kwargs['temperature'] = temperature
     if top_p is not None and llm_model_details.features.top_p is not False:
         kwargs['top_p'] = top_p
-    return ChatBedrockConverse(**kwargs)
+    return PromptCachingChatBedrockConverse(**kwargs)
 
 
 def get_anthropic_llm(
@@ -528,8 +660,10 @@ def get_anthropic_llm(
     temperature: Optional[float] = None,
     top_p: Optional[float] = None,
     streaming: bool = True,
+    effort: str | None = None,
 ):
     from langchain_anthropic import ChatAnthropic
+    from codemie.configs.llm_effort import anthropic_effort_kwargs
 
     # Merge static config headers with dynamic headers
     merged_headers = _build_codemie_tagging_headers()
@@ -547,12 +681,14 @@ def get_anthropic_llm(
     }
     if _temperature_allowed(temperature, llm_model_details):
         kwargs['temperature'] = temperature
+    kwargs.update(anthropic_effort_kwargs(effort, llm_model_details.features.effort))
     return ChatAnthropic(**kwargs)
 
 
 def get_elasticsearch_retriever(
-    index_name: str, top_k: int = 10, embeddings_model: str = llm_service.default_embedding_model
+    index_name: str, top_k: int = 10, embeddings_model: str | None = None
 ) -> VectorStoreRetriever:
+    # get_elasticsearch resolves None to the default itself, so no import-time query is needed here.
     elastic_search = get_elasticsearch(index_name, embeddings_model)
     search_kwargs = ElasticSearchKwargs(k=top_k).model_dump()
 

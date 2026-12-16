@@ -32,6 +32,7 @@ from codemie.service.spend.run_context import current_run_id
 from codemie.service.spend.spend_logs_metadata import spend_logs_metadata_header
 
 from codemie.core.constants import LITELLM_CUSTOMER_ID_HEADER
+from codemie.rest_api.security.user import same_project_name
 from .project_member_runtime_sync import ensure_project_member_runtime_ready_sync
 from .runtime_budget_selection import RuntimeBudgetMode, select_runtime_budget_mode
 
@@ -280,16 +281,64 @@ class LiteLLMChatOpenAI(AzureChatOpenAI):
         if gen_chunk is None:
             return None
         token_usage = chunk.get("usage") if isinstance(chunk, dict) else None
-        if token_usage and (cost := token_usage.get("cost")) is not None:
-            from langchain_core.outputs import ChatGenerationChunk
+        # Main's usage_metadata cache_creation feeds spend and message counts; the generation_info
+        # stash below feeds the Langfuse LiteLLM path, which reads only that and never usage_metadata.
+        self._with_cache_creation(gen_chunk.message, token_usage)
+        if not token_usage:
+            return gen_chunk
+        cost = token_usage.get("cost")
+        cache_write = self._stream_cache_write_tokens(token_usage)
+        if cost is None and cache_write is None:
+            return gen_chunk
+        from langchain_core.outputs import ChatGenerationChunk
 
-            info = dict(gen_chunk.generation_info or {})
+        info = dict(gen_chunk.generation_info or {})
+        if cost is not None:
             info["litellm_cost"] = cost
-            return ChatGenerationChunk(message=gen_chunk.message, generation_info=info)
-        return gen_chunk
+        if cache_write is not None:
+            info["litellm_cache_write_tokens"] = cache_write
+        return ChatGenerationChunk(message=gen_chunk.message, generation_info=info)
+
+    @staticmethod
+    def _stream_cache_write_tokens(token_usage: dict) -> int | None:
+        """Cache-write token count of a final streaming usage chunk; langchain_openai drops it."""
+        write = token_usage.get("cache_creation_input_tokens")
+        if write is None:
+            details = token_usage.get("prompt_tokens_details")
+            write = details.get("cache_write_tokens") if isinstance(details, dict) else None
+        return write if isinstance(write, int) and not isinstance(write, bool) else None
+
+    def _create_chat_result(self, response: Any, generation_info: dict | None = None):
+        result = super()._create_chat_result(response, generation_info)
+        response_dict = response if isinstance(response, dict) else response.model_dump()
+        for generation in result.generations:
+            self._with_cache_creation(generation.message, response_dict.get("usage"))
+        return result
+
+    @staticmethod
+    def _cache_write_tokens(token_usage: dict | None) -> int | None:
+        """Cache-write token count LiteLLM reports, which langchain-openai drops before 1.3.5.
+
+        Read from the key langchain-openai 1.3.5+ maps itself; drop this mapping after upgrading.
+        """
+        details = (token_usage or {}).get("prompt_tokens_details")
+        write = details.get("cache_write_tokens") if isinstance(details, dict) else None
+        return write if isinstance(write, int) and not isinstance(write, bool) else None
+
+    @classmethod
+    def _with_cache_creation(cls, message: Any, token_usage: dict | None) -> None:
+        usage_metadata = getattr(message, "usage_metadata", None)
+        write = cls._cache_write_tokens(token_usage)
+        if not usage_metadata or write is None:
+            return
+        input_details = dict(usage_metadata.get("input_token_details") or {})
+        if "cache_creation" in input_details:
+            return
+        input_details["cache_creation"] = write
+        message.usage_metadata = {**usage_metadata, "input_token_details": input_details}
 
 
-def create_litellm_chat_model(
+def create_litellm_chat_model(  # noqa: PLR0913 - effort joins a signature that was already over the limit
     llm_model_details: "LLMModel",
     litellm_context: Optional["LiteLLMContext"],
     username: Optional[str],
@@ -298,6 +347,7 @@ def create_litellm_chat_model(
     top_p: Optional[float] = None,
     streaming: bool = True,
     request_id: Optional[str] = None,
+    effort: str | None = None,
 ) -> AzureChatOpenAI:
     """
     Create LiteLLM chat model instance (enterprise business logic).
@@ -343,6 +393,7 @@ def create_litellm_chat_model(
         temperature=temperature,
         top_p=top_p,
         streaming=streaming,
+        effort=effort,
     )
 
     resolved_category = _configure_direct_runtime_overrides(
@@ -406,13 +457,14 @@ def _resolve_max_output_tokens(llm_model_details: "LLMModel") -> Optional[int]:
     return value if is_positive_token_limit(value) else None
 
 
-def _build_chat_model_base_args(
+def _build_chat_model_base_args(  # noqa: PLR0913 - effort joins a signature that was already over the limit
     *,
     llm_model_details: "LLMModel",
     creds: Optional["LiteLLMCredentials"],
     temperature: Optional[float],
     top_p: Optional[float],
     streaming: bool,
+    effort: str | None = None,
 ) -> dict[str, Any]:
     from codemie.configs import config
 
@@ -427,6 +479,7 @@ def _build_chat_model_base_args(
         'max_retries': config.AZURE_OPENAI_MAX_RETRIES,
         'top_p': top_p,
         'include_response_headers': config.LLM_PROXY_TRACK_USAGE,
+        'reasoning_effort': effort,
     }
 
     if temperature is not None:
@@ -617,11 +670,40 @@ def _apply_platform_budget(
     _mirror_budget_assignment(user_id=user_id, customer=customer, category=CoreBudgetCategory.PLATFORM)
 
 
+def _runtime_project(context: Optional["LiteLLMContext"]) -> str | None:
+    """Project the runtime resolves budgets for when no attribution walk was recorded on the context.
+
+    A charge already moved to the default project is resolved there (EPMCDME-16625). A personal fallback
+    re-tries the original project so a routed/premium model can still use a funded category there.
+    """
+    from codemie.service.budget.attribution_resolver import FallbackKind
+
+    if not context:
+        return None
+    if context.budget_fallback_kind == FallbackKind.DEFAULT_PROJECT:
+        return context.current_project
+    return context.budget_fallback_from or context.current_project
+
+
+def _runtime_candidates(context: Optional["LiteLLMContext"]) -> list[str | None]:
+    """Projects model construction tries, in order, before the personal budget.
+
+    The attribution walk (target, then default) is walked again here with the model actually built: the funded
+    check probed one model's category, and a model in another category must still reach the default project
+    rather than drop straight to the personal budget (EPMCDME-16625 D5, AR-1).
+    """
+    if context and context.budget_candidates is not None:
+        # An empty walk (no target, no default) goes straight to the personal budget, as on the CLI: the personal
+        # project is never probed as a project budget.
+        return list(context.budget_candidates)
+    return [_runtime_project(context)]
+
+
 def _project_in_context(
     litellm_context: Optional["LiteLLMContext"],
     username: Optional[str],
 ) -> str | None:
-    """The project this call is being made inside, or None.
+    """The project this call's row names, or None: the one that paid, else the one a member named.
 
     **`current_project` is not always a project.** For a non-member accessing a global assistant it
     holds the user's own email, and in the user's personal project it is that project's name, which
@@ -633,11 +715,12 @@ def _project_in_context(
     scope only where the username is the email. `principal_email` is the email itself; both are
     checked, so the comparison holds whichever identity provider made the user.
     """
-    if not litellm_context or not litellm_context.current_project:
+    if not litellm_context:
         return None
-    if litellm_context.current_project in {username, litellm_context.principal_email} - {None}:
+    project = litellm_context.spend_project
+    if not project or project in {username, litellm_context.principal_email} - {None}:
         return None
-    return litellm_context.current_project
+    return project
 
 
 def _spend_attribution_values(
@@ -707,19 +790,70 @@ def _classify_direct_traffic(
 def _record_direct_budget_attribution(
     context: Optional["LiteLLMContext"], project: str | None, *, project_budget_used: bool
 ) -> None:
-    """Update analytics from the runtime outcome without losing the original routing project."""
+    """Update analytics from the runtime outcome without losing the original routing project.
+
+    The outcome is named by the resolver's charge_outcome, as on the CLI. The context is marked as carrying a
+    built outcome, so a later re-decision that cannot read funding does not replace it (final review AR-2).
+    """
+    from codemie.service.budget.attribution_resolver import FallbackKind, charge_outcome
+
     if not context or not project:
         return
-    personal_project = context.personal_project
-    if project_budget_used or not personal_project or project == personal_project:
-        context.current_project = project
-        context.budget_fallback_from = None
-        return
-    context.current_project = personal_project
-    context.budget_fallback_from = project
-    logger.info(
-        f"budget_event=budget_attribution_fallback component=litellm_llm_factory "
-        f"fallback_from_project={project!r} charged_scope='personal'"
+    personal = context.personal_project
+    steps = list(context.budget_candidates) if context.budget_candidates else [context.budget_fallback_from or project]
+    paying = project if (project_budget_used or not personal) and not same_project_name(project, personal) else None
+    outcome = charge_outcome([step for step in steps if not same_project_name(step, personal)], paying)
+    # The charged project keeps the member project's own casing when it is the personal project (EPMCDME-16566).
+    context.current_project = paying or (project if same_project_name(project, personal) else personal)
+    context.budget_fallback_from = outcome.fallback_from
+    context.budget_fallback_kind = outcome.fallback_kind.value if outcome.fallback_kind else None
+    context.budget_outcome_built = True
+    if paying is None and outcome.fallback_kind is FallbackKind.PERSONAL:
+        logger.info(
+            f"budget_event=budget_attribution_fallback component=litellm_llm_factory "
+            f"fallback_from_project={outcome.fallback_from!r} runtime_project={project!r} charged_scope='personal'"
+        )
+
+
+def _is_personal_project(project: str | None, context: LiteLLMContext | None, username: str | None) -> bool:
+    return same_project_name(project, username) or bool(
+        context and same_project_name(project, context.personal_project)
+    )
+
+
+def _guard_service_account_personal_charge(
+    *,
+    llm_model_details: LLMModel,
+    litellm_context: LiteLLMContext | None,
+    candidates: list[str | None],
+    username: str | None,
+    user_id: str | None,
+) -> None:
+    from codemie.service.budget.budget_service import budget_service
+    from codemie.service.budget.service_account_budget_guard import guard_personal_charge_sync
+
+    def resolve_category(categories: set[CoreBudgetCategory]) -> CoreBudgetCategory:
+        return _resolve_direct_budget_category(
+            username=username or "",
+            llm_model=llm_model_details.base_name,
+            availability=DirectBudgetAvailability(
+                user_budget_ids=budget_service.get_all_category_budget_ids_for_request_sync(user_id),
+                project_scopes=categories,
+            ),
+        )
+
+    project = candidates[0] if candidates else None
+    personal_project = None
+    if project is None or _is_personal_project(project, litellm_context, username):
+        personal_project = project or (litellm_context.current_project if litellm_context else None)
+        project = None
+    guard_personal_charge_sync(
+        user_id=user_id,
+        project=project,
+        project_named=bool(litellm_context and litellm_context.named_project),
+        personal_project=personal_project,
+        resolve_category=resolve_category,
+        component="litellm_llm_factory",
     )
 
 
@@ -765,63 +899,71 @@ def _configure_direct_runtime_overrides(
         # selection, because no budget is selected here.
         return _classify_direct_traffic(llm_model_details, username)
 
-    # Context creation can already flag a fallback for analytics. Resolve the original
-    # project for this model so that annotation never changes category precedence, and a
-    # routed/premium model can still use its funded project category.
-    project = (litellm_context.budget_fallback_from or litellm_context.current_project) if litellm_context else None
-    runtime_context = litellm_context
-    if litellm_context and litellm_context.budget_fallback_from:
-        runtime_context = litellm_context.model_copy(update={"current_project": project})
-    (
-        project_runtime_headers,
-        project_runtime_api_key,
-        project_runtime_base_url,
-        has_project_budget_scopes,
-        project_runtime_category,
-    ) = _resolve_direct_project_budget_runtime(
+    # Walk the attribution steps again for the model actually built: the first project whose budget covers this
+    # model's category pays, and only after every step is the personal/global budget used (AR-1).
+    candidates = _runtime_candidates(litellm_context)
+    has_real_project_context = False
+    for project in candidates:
+        runtime_context = litellm_context
+        if litellm_context and project != litellm_context.current_project:
+            runtime_context = litellm_context.model_copy(update={"current_project": project})
+        (
+            project_runtime_headers,
+            project_runtime_api_key,
+            project_runtime_base_url,
+            has_project_budget_scopes,
+            project_runtime_category,
+        ) = _resolve_direct_project_budget_runtime(
+            llm_model_details=llm_model_details,
+            litellm_context=runtime_context,
+            user_id=user_id,
+            username=username,
+        )
+
+        if _has_project_runtime_overrides(
+            project_runtime_headers,
+            project_runtime_api_key,
+            project_runtime_base_url,
+        ):
+            _record_direct_budget_attribution(litellm_context, project, project_budget_used=True)
+            _apply_project_runtime_overrides(
+                merged_headers=merged_headers,
+                request_params=request_params,
+                runtime_headers=project_runtime_headers,
+                runtime_api_key=project_runtime_api_key,
+                runtime_base_url=project_runtime_base_url,
+            )
+            logger.info(
+                f"budget_event=runtime_provider_overrides_applied component=litellm_llm_factory "
+                f"user_id={user_id!r} username={username!r} model={llm_model_details.base_name!r} "
+                f"api_key_present={project_runtime_api_key is not None} "
+                f"api_key_fingerprint={_anonymized_key_fingerprint(project_runtime_api_key)!r} "
+                f"base_url_present={project_runtime_base_url is not None} "
+                f"headers_applied={bool(project_runtime_headers)} "
+                f"provider_header_names={sorted(project_runtime_headers.keys())!r} "
+                f"litellm_customer_key={project_runtime_headers.get(LITELLM_CUSTOMER_ID_HEADER)!r}"
+            )
+            return project_runtime_category
+
+        # A personal project (the email) is not a real project context, and a project with no budget scopes
+        # for this user falls through to the personal/default budget like an own (no-project) assistant.
+        has_real_project_context = has_real_project_context or bool(
+            runtime_context
+            and runtime_context.current_project
+            and not _is_personal_project(runtime_context.current_project, runtime_context, username)
+            and has_project_budget_scopes
+        )
+
+    _guard_service_account_personal_charge(
         llm_model_details=llm_model_details,
-        litellm_context=runtime_context,
-        user_id=user_id,
+        litellm_context=litellm_context,
+        candidates=candidates,
         username=username,
+        user_id=user_id,
     )
 
-    if _has_project_runtime_overrides(
-        project_runtime_headers,
-        project_runtime_api_key,
-        project_runtime_base_url,
-    ):
-        _record_direct_budget_attribution(litellm_context, project, project_budget_used=True)
-        _apply_project_runtime_overrides(
-            merged_headers=merged_headers,
-            request_params=request_params,
-            runtime_headers=project_runtime_headers,
-            runtime_api_key=project_runtime_api_key,
-            runtime_base_url=project_runtime_base_url,
-        )
-        logger.info(
-            f"budget_event=runtime_provider_overrides_applied component=litellm_llm_factory "
-            f"user_id={user_id!r} username={username!r} model={llm_model_details.base_name!r} "
-            f"api_key_present={project_runtime_api_key is not None} "
-            f"api_key_fingerprint={_anonymized_key_fingerprint(project_runtime_api_key)!r} "
-            f"base_url_present={project_runtime_base_url is not None} "
-            f"headers_applied={bool(project_runtime_headers)} "
-            f"provider_header_names={sorted(project_runtime_headers.keys())!r} "
-            f"litellm_customer_key={project_runtime_headers.get(LITELLM_CUSTOMER_ID_HEADER)!r}"
-        )
-        return project_runtime_category
-
-    # current_project equals personal_project (or username when personal_project is unset) when a personal
-    # user accesses a global assistant (_resolve_effective_project returns the email-named personal project
-    # for non-members). That is not a real project context — treat it the same as current_project=None for
-    # budget routing.
-    # A project with no budget scopes (has_project_budget_scopes=False) also falls through
-    # to personal/default budget — same behaviour as an own (no-project) assistant.
-    has_real_project_context = bool(
-        runtime_context
-        and runtime_context.current_project
-        and runtime_context.current_project != (runtime_context.personal_project or username)
-        and has_project_budget_scopes
-    )
+    context_project = litellm_context.current_project if litellm_context else None
+    project = candidates[0] if candidates else context_project
     if _try_apply_premium_budget(
         llm_model_details=llm_model_details,
         username=username,
@@ -866,97 +1008,11 @@ class DirectBudgetAvailability:
     project_scopes: set["CoreBudgetCategory"] = field(default_factory=set)
 
 
-def _get_cached_direct_project_budget_scopes(project_name: str, user_id: str) -> set["CoreBudgetCategory"] | None:
-    from codemie.service.budget.budget_enums import BudgetCategory as CoreBudgetCategory
-    from codemie.service.budget.budget_resolution_service import _resolution_cache
-
-    categories = (CoreBudgetCategory.PLATFORM, CoreBudgetCategory.CLI, CoreBudgetCategory.PREMIUM_MODELS)
-    if not all((project_name, category.value, user_id) in _resolution_cache for category in categories):
-        return None
-
-    scopes = {
-        category for category in categories if _resolution_cache[(project_name, category.value, user_id)] is not None
-    }
-    logger.debug(
-        f"budget_event=project_budget_availability_cache_hit component=litellm_llm_factory "
-        f"user_id={user_id!r} project_name={project_name!r} project_scopes={sorted(scope.value for scope in scopes)!r}"
-    )
-    return scopes
-
-
 def _probe_direct_project_budget_scopes(project_name: str, user_id: str) -> set["CoreBudgetCategory"]:
-    from sqlalchemy import text
-    from sqlmodel import Session
+    """Delegates to the shared funded probe so web and CLI use one definition (EPMCDME-16625)."""
+    from codemie.service.budget.budget_resolution_service import probe_project_budget_scopes_sync
 
-    from codemie.clients.postgres import PostgresClient
-    from codemie.service.budget.budget_enums import BudgetCategory as CoreBudgetCategory
-    from codemie.service.budget.budget_resolution_service import BudgetScope, ResolvedBudgetContext, _resolution_cache
-
-    cached_scopes = _get_cached_direct_project_budget_scopes(project_name, user_id)
-    if cached_scopes is not None:
-        return cached_scopes
-
-    categories = [
-        CoreBudgetCategory.PLATFORM.value,
-        CoreBudgetCategory.CLI.value,
-        CoreBudgetCategory.PREMIUM_MODELS.value,
-    ]
-    with Session(PostgresClient.get_engine()) as session:
-        result = session.execute(
-            text(
-                """
-                SELECT pba.budget_category,
-                       pba.budget_id,
-                       pmba.id                     AS allocation_id,
-                       pmba.effective_budget_id    AS effective_budget_id,
-                       pmba.shared_budget_id       AS shared_budget_id,
-                       pmba.override_budget_id     AS override_budget_id,
-                       b.provider_metadata         AS budget_meta,
-                       pmba.pmba_provider_metadata AS member_meta
-                FROM   project_budget_assignments pba
-                JOIN   project_member_budget_assignments pmba
-                         ON  pmba.project_name    = pba.project_name
-                         AND pmba.budget_category = pba.budget_category
-                         AND pmba.user_id         = :user_id
-                         AND pmba.pmba_deleted_at IS NULL
-                JOIN   budgets b ON b.budget_id = pba.budget_id
-                WHERE  pba.project_name = :project_name
-                  AND  pba.budget_category = ANY(:categories)
-                  AND  pba.deleted_at IS NULL
-                  AND  b.is_active = TRUE
-                """
-            ),
-            {"project_name": project_name, "user_id": user_id, "categories": categories},
-        )
-        rows = {row["budget_category"]: row for row in result.mappings().all()}
-
-    scopes: set[CoreBudgetCategory] = set()
-    for category in (CoreBudgetCategory.PLATFORM, CoreBudgetCategory.CLI, CoreBudgetCategory.PREMIUM_MODELS):
-        cache_key = (project_name, category.value, user_id)
-        row = rows.get(category.value)
-        if row is None:
-            _resolution_cache[cache_key] = None
-            continue
-
-        scopes.add(category)
-        _resolution_cache[cache_key] = ResolvedBudgetContext(
-            scope=BudgetScope.PROJECT,
-            project_name=project_name,
-            budget_category=category,
-            budget_id=row["budget_id"],
-            effective_budget_id=row.get("effective_budget_id"),
-            shared_budget_id=row.get("shared_budget_id"),
-            override_budget_id=row.get("override_budget_id"),
-            member_allocation_id=row["allocation_id"],
-            provider_metadata=row["budget_meta"] or {},
-            member_provider_metadata=row["member_meta"] or {},
-        )
-
-    logger.info(
-        f"budget_event=project_budget_availability_probed component=litellm_llm_factory "
-        f"user_id={user_id!r} project_name={project_name!r} project_scopes={sorted(scope.value for scope in scopes)!r}"
-    )
-    return scopes
+    return probe_project_budget_scopes_sync(project_name, user_id)
 
 
 def _resolve_direct_budget_availability(project_name: str, user_id: str) -> DirectBudgetAvailability:
@@ -1215,15 +1271,17 @@ def generate_litellm_headers_from_context(
     # Determine tag value based on context
     tag_value = config.LITE_LLM_TAGS_HEADER_VALUE  # default
 
-    if litellm_context and litellm_context.current_project:
+    # Tags follow the project the request runs for, not the budget that pays for it (EPMCDME-16625).
+    tag_project = litellm_context and (litellm_context.routing_project or litellm_context.current_project)
+    if tag_project:
         # Parse allowed projects from config
         allowed_projects = [
             project.strip() for project in config.LITE_LLM_PROJECTS_TO_TAGS_LIST.split(",") if project.strip()
         ]
 
         # Use project name if it's in allowed list
-        if allowed_projects and litellm_context.current_project in allowed_projects:
-            tag_value = litellm_context.current_project
+        if allowed_projects and tag_project in allowed_projects:
+            tag_value = tag_project
 
     # Always add the header (either project name or default)
     headers["x-litellm-tags"] = tag_value
@@ -1316,6 +1374,15 @@ def _filter_litellm_params(
     if llm_model_details.features.top_p is False:
         filtered['top_p'] = None
 
+    # Clamp the requested effort level down to the model's own declared ceiling — never pass
+    # a too-high value through raw (Anthropic's own validation raises unconditionally for
+    # that, with no drop_params escape hatch) and never raise when the model has no effort
+    # support at all.
+    from codemie.configs.llm_effort import openai_reasoning_effort_kwargs
+
+    requested_effort = filtered.pop('reasoning_effort', None)
+    filtered.update(openai_reasoning_effort_kwargs(requested_effort, llm_model_details.features.effort))
+
     return filtered
 
 
@@ -1337,7 +1404,7 @@ def _log_output_limit(llm_model_details: "LLMModel", filtered_args: dict[str, An
     )
 
 
-def get_litellm_chat_model(
+def get_litellm_chat_model(  # noqa: PLR0913 - effort joins a signature that was already over the limit
     llm_model_details: "LLMModel",
     litellm_context: Optional["LiteLLMContext"],
     username: Optional[str],
@@ -1346,6 +1413,7 @@ def get_litellm_chat_model(
     top_p: Optional[float] = None,
     streaming: bool = True,
     request_id: Optional[str] = None,
+    effort: str | None = None,
 ) -> Optional["AzureChatOpenAI"]:
     """
     Get LiteLLM chat model if enterprise is enabled AND proxy mode is lite_llm.
@@ -1392,6 +1460,7 @@ def get_litellm_chat_model(
             top_p=top_p,
             streaming=streaming,
             request_id=request_id,
+            effort=effort,
         )
     except Exception:
         logger.exception("Failed to create LiteLLM chat model while LiteLLM proxy is enabled")

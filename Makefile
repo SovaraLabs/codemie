@@ -21,6 +21,18 @@ install-enterprise:
 install-oss:
 	poetry install --sync
 
+# Regenerates the Substrate gRPC stubs from the vendored proto (Substrate v1.0.0). Run after changing ateapi.proto
+# or the grpcio-tools pin; tests/codemie/service/codeminions/sandbox/substrate/test_stub_regeneration.py fails when the stubs are stale.
+substrate-stubs:
+	poetry run python -m grpc_tools.protoc -I src \
+	    --python_out=src --pyi_out=src --grpc_python_out=src \
+	    src/codemie/service/codeminions/sandbox/substrate/ateapi/v1/ateapi.proto
+
+# Vendors the CodeMinions runtime contract from a runtime checkout (CONTRACT_SRC = its contract/ folder) and rewrites PIN.
+# tests/codemie/clients/codeminions_contract/test_contract_pin.py fails when the vendored files drift from PIN.
+codeminions-contract:
+	poetry run python scripts/codeminions_contract_sync.py $(CONTRACT_SRC) src/codemie/clients/codeminions_contract
+
 install-hooks:
 	poetry run pre-commit install --hook-type pre-commit --hook-type commit-msg --hook-type pre-push
 
@@ -29,6 +41,39 @@ build:
 
 test:
 	poetry run pytest tests/
+
+# Runs the PostgreSQL-only tests (migrations, repository SQL), which skip themselves without HOSTED_TEST_DATABASE_URL.
+# Fails instead of skipping when it is unset. PG_TESTS narrows the run (default: all of tests/); -n 0 avoids the
+# parallel table-creation race on a fresh database.
+PG_TESTS ?= tests/
+test-pg:
+	@test -n "$$HOSTED_TEST_DATABASE_URL" || { echo "test-pg: set HOSTED_TEST_DATABASE_URL to an isolated PostgreSQL database"; exit 1; }
+	poetry run pytest -n 0 $(PG_TESTS)
+
+COMPOSE ?= $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo docker-compose)
+ACS_COMPOSE = $(COMPOSE) --profile test
+ACS_PG ?= auto
+
+test-acs:
+	@url="$$ACS_TEST_PG_URL"; \
+	if [ -z "$$url" ] && [ "$(ACS_PG)" != "container" ]; then \
+	  url="$$(poetry run python tests/codemie_acs/dev_server.py)"; \
+	fi; \
+	if [ -z "$$url" ]; then \
+	  if [ "$(COMPOSE)" = "docker-compose" ]; then \
+	    compose_version="$$(docker-compose version --short 2>/dev/null | sed 's/^v//')"; \
+	    if [ -z "$$compose_version" ] || [ "$$(printf '%s\n2.1.0\n' "$$compose_version" | sort -V | head -n1)" != "2.1.0" ]; then \
+	      echo "make test-acs needs the docker compose plugin or docker-compose 2.1+ (found: $${compose_version:-none}); install one or set ACS_TEST_PG_URL" >&2; \
+	      exit 1; \
+	    fi; \
+	  fi; \
+	  $(ACS_COMPOSE) up -d --wait postgres-test >/dev/null || exit 1; \
+	  url="postgresql://postgres:postgres@$$($(ACS_COMPOSE) port postgres-test 5432)/postgres"; \
+	fi; \
+	ACS_TEST_PG_URL="$$url" poetry run pytest -c pytest-acs.ini --cov --cov-report=xml:coverage-acs.xml
+
+test-acs-db-stop:
+	@$(ACS_COMPOSE) stop postgres-test
 
 # Fails when the Alembic migration history has more than one head (also against what origin/main brings in).
 check-alembic:
@@ -43,7 +88,11 @@ check-deps:
 ruff-changed:
 	poetry run python scripts/check_ruff_changed.py --base origin/main
 
-ruff:
+# Fails when an import breaks a boundary declared in .importlinter (the codemie_integrations core, CodeMinion / assistant).
+lint-imports:
+	poetry run lint-imports --config .importlinter
+
+ruff: lint-imports
 	poetry run ruff format
 	poetry run ruff check --fix
 	poetry run ruff check

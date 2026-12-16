@@ -22,7 +22,7 @@ from codemie.clients.elasticsearch import ElasticSearchClient
 from codemie.core.ability import Ability
 from codemie.datasource.loader.base_datasource_loader import BaseDatasourceLoader
 from codemie.datasource.loader.git_loader import GitBatchLoader
-from codemie.rest_api.models.index import IndexInfo, IndexListItem, SortKey, SortOrder
+from codemie.rest_api.models.index import RESPONSE_WITHHELD_FIELDS, IndexInfo, IndexListItem, SortKey, SortOrder
 from codemie.rest_api.models.provider import Provider, ProviderAiceDatasource
 from codemie.rest_api.security.user import User
 from codemie.service.constants import FullDatasourceTypes
@@ -119,6 +119,9 @@ class IndexStatusService:
         sections_failed = datasource.processing_info.get(BaseDatasourceLoader.SECTIONS_FAILED_KEY, 0)
         if sections_failed:
             content += f"#### Failed Sections Count: {sections_failed}\n"
+        denied_sections = datasource.processing_info.get(BaseDatasourceLoader.DENIED_SECTIONS_KEY)
+        if denied_sections:
+            content += f"#### Skipped Without Access: {', '.join(denied_sections)}\n"
 
         if datasource.is_code_index():
             content += f"#### Total Size (KB): {datasource.processing_info[GitBatchLoader.TOTAL_SIZE_KB_KEY]}\n"
@@ -320,13 +323,12 @@ class IndexStatusService:
         return datasource_id
 
     @classmethod
-    def enrich_index_with_schedule(cls, index: IndexInfo, user: User) -> Dict[str, Any]:
+    def enrich_index_with_schedule(cls, index: IndexInfo) -> Dict[str, Any]:
         """
         Enrich index information with cron expression from scheduler settings.
 
         Args:
             index: IndexInfo object to enrich
-            user: User object for fetching scheduler settings
 
         Returns:
             Dict containing index data with cron_expression field added
@@ -334,7 +336,7 @@ class IndexStatusService:
         from codemie.service.settings.scheduler_settings_service import SchedulerSettingsService
 
         try:
-            scheduler_map = SchedulerSettingsService.get_scheduler_settings_for_datasources(user.id, [str(index.id)])
+            scheduler_map = SchedulerSettingsService.get_scheduler_settings_for_datasources([str(index.id)])
             schedule_entry = scheduler_map.get(str(index.id))
         except Exception as e:
             logger.error(f"Failed to fetch scheduler settings for index {index.id}: {e}", exc_info=True)
@@ -344,7 +346,7 @@ class IndexStatusService:
         timezone = (schedule_entry["timezone"] if schedule_entry else None) or config.TIMEZONE
 
         # Convert to dict and add schedule fields
-        index_dict = index.model_dump()
+        index_dict = index.model_dump(exclude=RESPONSE_WITHHELD_FIELDS)
         index_dict["cron_expression"] = cron_expression
         index_dict["timezone"] = timezone
 

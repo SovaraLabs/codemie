@@ -17,11 +17,13 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID
 
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
+from codemie.rest_api.routers.projects._list_query import ProjectListQuery
 from codemie.configs import config
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.models.project import (
@@ -40,6 +42,7 @@ from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 
 KEY = "cli_analytics_enabled"
+PROJECT_INSTANCE_ID = UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c")
 
 # label -> (user kwargs, may see the value of project "proj")
 ROLES = {
@@ -56,7 +59,7 @@ WRITERS = {"admin", "maintainer"}
 
 def make_user(label: str) -> User:
     kwargs, _ = ROLES[label]
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id=f"user-{label}", email=f"{label}@example.com", **kwargs)
 
 
@@ -78,15 +81,13 @@ def project_row(**extra) -> SimpleNamespace:
 
 
 @pytest.fixture(autouse=True)
-def _user_management_on():
+def _stub_settings_and_cost_center():
     with (
-        patch("codemie.rest_api.routers.projects._common.config") as cfg,
         patch("codemie.rest_api.routers.projects.crud.SettingsService") as crud_settings,
         patch("codemie.rest_api.routers.projects.management.SettingsService") as mgmt_settings,
         patch("codemie.rest_api.routers.projects.crud._resolve_cost_center_name", return_value=None),
         patch("codemie.rest_api.routers.projects.management._resolve_cost_center_name", return_value=None),
     ):
-        cfg.ENABLE_USER_MANAGEMENT = True
         crud_settings.get_enforce_member_spend_limits.return_value = False
         mgmt_settings.get_enforce_member_spend_limits.return_value = False
         yield
@@ -144,16 +145,19 @@ async def test_list_exposes_value_only_to_viewers(label):
     }
     with patch("codemie.rest_api.routers.projects.crud._list_projects_sync", return_value=([row], 1)):
         result = await list_projects(
-            search=None,
-            page=0,
-            per_page=20,
-            include_counters=False,
-            include_spending=False,
-            include_budgets=False,
-            has_assigned_budgets=False,
-            budget_category=None,
-            sort_by=None,
-            sort_order="asc",
+            query=ProjectListQuery(
+                search=None,
+                page=0,
+                per_page=20,
+                include_counters=False,
+                include_spending=False,
+                include_budgets=False,
+                has_assigned_budgets=False,
+                cli_analytics_enabled=None,
+                budget_category=None,
+                sort_by=None,
+                sort_order="asc",
+            ),
             user=user,
         )
 
@@ -167,6 +171,7 @@ async def test_detail_exposes_value_only_to_viewers(label):
     can_view = ROLES[label][1]
     detail = {
         "name": "proj",
+        "project_instance_id": PROJECT_INSTANCE_ID,
         "description": "d",
         "project_type": "shared",
         "created_by": "owner",
@@ -190,7 +195,14 @@ async def test_detail_exposes_value_only_to_viewers(label):
 def test_defaults_never_leak_the_field():
     """A response built without the value (Pydantic default) carries no key at all."""
     created = ProjectCreateResponse(name="p", project_type="shared", created_by="u", created_at=datetime.now(UTC))
-    detail = ProjectDetailResponse(name="p", project_type="shared", user_count=0, admin_count=0, members=[])
+    detail = ProjectDetailResponse(
+        name="p",
+        project_instance_id=PROJECT_INSTANCE_ID,
+        project_type="shared",
+        user_count=0,
+        admin_count=0,
+        members=[],
+    )
     item = ProjectListItem(name="p", project_type="shared", user_count=0, admin_count=0)
 
     assert all(KEY not in dumped(m) for m in (created, detail, item))
@@ -316,7 +328,11 @@ def _get_legacy_application(label: str):
     with (
         patch(
             f"{code_repositories}.Application.get_by_id",
-            return_value=Application(name="proj", cli_analytics_enabled=True),
+            return_value=Application(
+                name="proj",
+                project_instance_id=PROJECT_INSTANCE_ID,
+                cli_analytics_enabled=True,
+            ),
         ),
         patch(f"{code_repositories}.CodeIndexInfo.get_all", return_value=[]),
         patch(f"{code_repositories}.CodeIndexInfo.filter_by_names_or_user", return_value=[]),
@@ -359,6 +375,7 @@ def real_create_service():
         patch("codemie.service.project.project_service.ProjectService.ensure_chat_model_allowed"),
     ):
         get_session.return_value.__enter__.return_value = MagicMock()
+        llm.assert_model_selectable = MagicMock()
         llm.get_allowed_chat_models.return_value = [MagicMock(deployment_name="gpt-x")]
         app_repo.get_by_name_case_insensitive.return_value = None
         app_repo.create.return_value = Application(
@@ -368,7 +385,7 @@ def real_create_service():
 
 
 def _ordinary_user() -> User:
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id="user-creator", email="creator@example.com", project_names=["demo"])
 
 
@@ -386,3 +403,39 @@ def test_create_with_field_by_ordinary_user_is_403_before_any_mutation(real_crea
     assert exc.value.code == 403
     real_create_service.create.assert_not_called()
     assert user.admin_project_names == []
+
+
+async def _call_list(user, **overrides):
+    query = ProjectListQuery(include_counters=False, **overrides)
+    with patch("codemie.rest_api.routers.projects.crud._list_projects_sync", return_value=([], 0)) as sync:
+        await list_projects(query=query, user=user)
+    return sync.call_args.kwargs
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("value", [True, False])
+async def test_list_forwards_the_filter_value_verbatim(value):
+    kwargs = await _call_list(make_user("admin"), cli_analytics_enabled=value)
+
+    assert kwargs["filters"].cli_analytics.enabled is value
+
+
+@pytest.mark.anyio
+async def test_list_without_the_param_passes_no_filter():
+    kwargs = await _call_list(make_user("admin"), cli_analytics_enabled=None)
+
+    assert kwargs["filters"].cli_analytics is None
+
+
+@pytest.mark.anyio
+async def test_list_passes_view_scope_not_folded_into_is_admin():
+    admin = await _call_list(make_user("admin"), cli_analytics_enabled=True)
+    auditor = await _call_list(make_user("auditor"), cli_analytics_enabled=True)
+    project_admin = await _call_list(make_user("project_admin"), cli_analytics_enabled=True)
+
+    assert admin["filters"].cli_analytics.global_view is True
+    assert auditor["filters"].cli_analytics.global_view is False
+    assert auditor["filters"].cli_analytics.project_names == frozenset()
+    assert auditor["is_admin"] is True
+    assert project_admin["filters"].cli_analytics.global_view is False
+    assert project_admin["filters"].cli_analytics.project_names == frozenset({"proj"})

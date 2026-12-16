@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, status, Query
 
 from codemie.configs import logger
 from codemie.core.ability import Ability, Action
+from codemie.core.constants import ChatRole
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.models.assistant import Assistant
 from codemie.core.workflow_models import WorkflowConfig
@@ -31,12 +32,13 @@ from codemie.rest_api.models.conversation import (
 )
 from codemie.rest_api.models.index import SortOrder
 from codemie.rest_api.routers.feedback import CONVERSATION_NOT_FOUND_MESSAGE, CONVERSATION_NOT_FOUND_HELP
+from codemie.rest_api.routers.conversation._common import refuse_before_expansion
 from codemie.rest_api.routers.utils import raise_access_denied
 from codemie.utils.datetime_utils import get_timestamp_bounds
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 from codemie.service.assistant.tool_output_visibility import strip_history_for_conversation
-from codemie.service.conversation_service import ConversationService
+from codemie.service.conversation_service import ConversationService, with_entry_keys
 from codemie.service.constants import (
     DEFAULT_HISTORY_ITEMS_PER_PAGE,
     MAX_HISTORY_ITEMS_PER_PAGE,
@@ -247,6 +249,7 @@ def get_conversation_by_id(
 
     When no new params are provided, response is identical to before (backward compatible).
     """
+    refuse_before_expansion(conversation_id, user, Action.READ, lambda: raise_access_denied("view"))
     conversation, pagination_data, very_first_msg_at, very_last_msg_at = _resolve_conversation_page(
         conversation_id, page, per_page, sort_order
     )
@@ -273,7 +276,7 @@ def get_conversation_by_id(
         is_global = _use_global_models_for_conversation(conversation, user)
     if is_global:
         response.project = None
-    response.history = strip_history_for_conversation(conversation)
+    response.history = with_entry_keys(strip_history_for_conversation(conversation))
 
     response.pagination = pagination_data
     response.very_first_msg_at = very_first_msg_at
@@ -290,6 +293,7 @@ def get_conversation_files(conversation_id: str, user: User = Depends(authentica
     """
     Get a list of files attached to the conversation.
     """
+    refuse_before_expansion(conversation_id, user, Action.READ, lambda: raise_access_denied("view"))
     conversation = Conversation.get_by_id(conversation_id)
 
     if not Ability(user).can(Action.READ, conversation):
@@ -301,6 +305,12 @@ def get_conversation_files(conversation_id: str, user: User = Depends(authentica
 
     files = []
     if conversation.history:
-        files = set().union(*(message.file_names or [] for message in conversation.history if message.file_names))
+        files = set().union(
+            *(
+                message.file_names
+                for message in conversation.history
+                if message.role == ChatRole.USER and message.file_names
+            )
+        )
 
     return files

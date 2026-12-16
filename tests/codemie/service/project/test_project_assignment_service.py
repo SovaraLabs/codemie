@@ -15,7 +15,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
@@ -24,6 +24,7 @@ import pytest
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.core.models import Application
 from codemie.rest_api.models.user_management import UserDB, UserProject
+from codemie.service.activity.activity_models import UserManagementEvent
 from codemie.service.budget.budget_enums import AllocationMode, SyncStatus
 from codemie.service.budget.budget_models import Budget, ProjectBudgetAssignment, ProjectMemberBudgetAssignment
 from codemie.service.project.project_assignment_service import ProjectAssignmentService, project_assignment_service
@@ -110,6 +111,45 @@ class TestRejectIfCreator:
 class TestProjectAssignmentServiceSingleAssignment:
     """Test suite for ProjectAssignmentService - single user assignment"""
 
+    @patch("codemie.service.project.project_assignment_service.activity_event_repository")
+    @patch("codemie.service.project.project_assignment_service.user_repository")
+    @patch("codemie.service.project.project_assignment_service.user_project_repository")
+    @patch("codemie.service.project.project_assignment_service.logger")
+    def test_assign_user_success_emits_project_actor_snapshot(
+        self, mock_logger, mock_user_project_repo, mock_user_repo, mock_activity_repo
+    ):
+        """Test that assign_user_to_project emits project_name/actor snapshot on the activity event"""
+        # Arrange
+        mock_session = MagicMock()
+        project = Application(id=str(uuid4()), name="team-project", project_type="team")
+        user_id = str(uuid4())
+        project_name = "team-project"
+        requesting_user_id = str(uuid4())
+        actor = MagicMock(id=requesting_user_id, is_admin=False, email="actor@example.com")
+        actor.name = "Actor Name"
+
+        mock_user_repo.get_active_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
+        mock_user_project_repo.get_by_user_and_project.return_value = None
+
+        # Act
+        ProjectAssignmentService.assign_user_to_project(
+            session=mock_session,
+            project=project,
+            user_id=user_id,
+            project_name=project_name,
+            is_project_admin=True,
+            actor=actor,
+            action="POST /v1/projects/team-project/users/user-123",
+        )
+
+        # Assert
+        event = mock_activity_repo.insert.call_args[0][0]
+        assert event.project_name == project_name == event.attributes["project_name"]
+        assert event.actor_email == actor.email
+        assert event.actor_display_name == actor.name
+        assert event.attributes == {"project_name": project_name, "is_project_admin": True}
+        assert event.entity_label == "user"
+
     @patch("codemie.service.project.project_assignment_service.user_repository")
     @patch("codemie.service.project.project_assignment_service.user_project_repository")
     @patch("codemie.service.project.project_assignment_service.logger")
@@ -121,8 +161,10 @@ class TestProjectAssignmentServiceSingleAssignment:
         user_id = str(uuid4())
         project_name = "team-project"
         requesting_user_id = str(uuid4())
+        actor = MagicMock(id=requesting_user_id, is_admin=False, email="actor@example.com")
+        actor.name = "Actor Name"
 
-        mock_user_repo.get_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
+        mock_user_repo.get_active_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
         mock_user_project_repo.get_by_user_and_project.return_value = None
 
         # Act
@@ -132,7 +174,7 @@ class TestProjectAssignmentServiceSingleAssignment:
             user_id=user_id,
             project_name=project_name,
             is_project_admin=True,
-            actor=MagicMock(id=requesting_user_id, is_admin=False),
+            actor=actor,
             action="POST /v1/projects/team-project/users/user-123",
         )
 
@@ -234,6 +276,46 @@ class TestProjectAssignmentServiceSingleAssignment:
 class TestProjectAssignmentServiceRoleUpdate:
     """Test suite for ProjectAssignmentService - role update"""
 
+    @patch("codemie.service.project.project_assignment_service.activity_event_repository")
+    @patch("codemie.service.project.project_assignment_service.user_repository")
+    @patch("codemie.service.project.project_assignment_service.user_project_repository")
+    @patch("codemie.service.project.project_assignment_service.logger")
+    def test_update_role_success_emits_project_actor_snapshot(
+        self, mock_logger, mock_user_project_repo, mock_user_repo, mock_activity_repo
+    ):
+        """Test that update_user_project_role emits project_name/actor snapshot on the activity event"""
+        # Arrange
+        mock_session = MagicMock()
+        project = Application(id=str(uuid4()), name="team-project", project_type="team")
+        user_id = str(uuid4())
+        project_name = "team-project"
+        requesting_user_id = str(uuid4())
+        actor = MagicMock(id=requesting_user_id, is_admin=False, email="actor2@example.com")
+        actor.name = "Actor Two"
+
+        mock_user_repo.get_active_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
+        existing_membership = UserProject(user_id=user_id, project_name=project_name, is_project_admin=False)
+        mock_user_project_repo.get_by_user_and_project.return_value = existing_membership
+
+        # Act
+        ProjectAssignmentService.update_user_project_role(
+            session=mock_session,
+            project=project,
+            user_id=user_id,
+            project_name=project_name,
+            is_project_admin=True,
+            actor=actor,
+            action="PUT /v1/projects/team-project/users/user-123",
+        )
+
+        # Assert
+        event = mock_activity_repo.insert.call_args[0][0]
+        assert event.project_name == project_name == event.attributes["project_name"]
+        assert event.actor_email == actor.email
+        assert event.actor_display_name == actor.name
+        assert event.attributes == {"project_name": project_name, "is_project_admin": True}
+        assert event.entity_label == "user"
+
     @patch("codemie.service.project.project_assignment_service.user_repository")
     @patch("codemie.service.project.project_assignment_service.user_project_repository")
     @patch("codemie.service.project.project_assignment_service.logger")
@@ -245,6 +327,8 @@ class TestProjectAssignmentServiceRoleUpdate:
         user_id = str(uuid4())
         project_name = "team-project"
         requesting_user_id = str(uuid4())
+        actor = MagicMock(id=requesting_user_id, is_admin=False, email="actor@example.com")
+        actor.name = "Actor Name"
 
         mock_user_repo.get_active_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
         existing_membership = UserProject(user_id=user_id, project_name=project_name, is_project_admin=False)
@@ -257,7 +341,7 @@ class TestProjectAssignmentServiceRoleUpdate:
             user_id=user_id,
             project_name=project_name,
             is_project_admin=True,
-            actor=MagicMock(id=requesting_user_id, is_admin=False),
+            actor=actor,
             action="PUT /v1/projects/team-project/users/user-123",
         )
 
@@ -347,7 +431,11 @@ class TestProjectAssignmentServiceBulkAssign:
             {"user_id": user_id2, "is_project_admin": False},
         ]
 
+        actor = MagicMock(id=str(uuid4()), is_admin=False, email="actor@example.com")
+        actor.name = "Actor Name"
+
         mock_user_repo.get_existing_user_ids.return_value = {user_id1, user_id2}
+        mock_user_repo.get_display_labels.return_value = {user_id1: "First User", user_id2: "second"}
         mock_user_project_repo.get_by_users_and_project.return_value = {}
 
         # Act
@@ -356,7 +444,7 @@ class TestProjectAssignmentServiceBulkAssign:
             project=project,
             users=users,
             project_name="team-project",
-            actor=MagicMock(id=str(uuid4()), is_admin=False),
+            actor=actor,
             action="POST /v1/projects/team-project/users/bulk",
         )
 
@@ -387,8 +475,11 @@ class TestProjectAssignmentServiceBulkAssign:
             {"user_id": user_id1, "is_project_admin": True},
             {"user_id": user_id2, "is_project_admin": False},
         ]
+        actor = MagicMock(id=str(uuid4()), is_admin=False, email="actor3@example.com")
+        actor.name = "Actor Three"
 
         mock_user_repo.get_existing_user_ids.return_value = {user_id1, user_id2}
+        mock_user_repo.get_display_labels.return_value = {user_id1: "First User", user_id2: "second"}
         existing_membership = UserProject(user_id=user_id1, project_name="team-project", is_project_admin=False)
         mock_user_project_repo.get_by_users_and_project.return_value = {user_id1: existing_membership}
 
@@ -398,7 +489,7 @@ class TestProjectAssignmentServiceBulkAssign:
             project=project,
             users=users,
             project_name="team-project",
-            actor=MagicMock(id=str(uuid4()), is_admin=False),
+            actor=actor,
             action="POST /v1/projects/team-project/users/bulk",
         )
 
@@ -409,6 +500,15 @@ class TestProjectAssignmentServiceBulkAssign:
         assert results[0]["is_project_admin"] is True  # Updated to True
         mock_session.flush.assert_called_once()
         mock_logger.info.assert_called_once()
+
+        assert mock_activity_repo.insert.call_count == 2
+        for call in mock_activity_repo.insert.call_args_list:
+            event = call[0][0]
+            assert event.project_name == "team-project" == event.attributes["project_name"]
+            assert event.actor_email == actor.email
+            assert event.actor_display_name == actor.name
+            assert set(event.attributes.keys()) == {"project_name", "is_project_admin"}
+            assert event.entity_label == {user_id1: "First User", user_id2: "second"}[event.entity_id]
 
     @patch("codemie.service.project.project_assignment_service.user_repository")
     def test_bulk_assign_duplicate_ids(self, mock_user_repo):
@@ -489,6 +589,274 @@ class TestProjectAssignmentServiceBulkAssign:
         assert "alice@example.com" in exc_info.value.message
 
 
+_SVC = "codemie.service.project.project_assignment_service"
+_DEFAULTS = "codemie.service.project.default_project_assignment"
+
+
+def _bulk_rows(rows):
+    """Fake set_default that mimics the swap: target on, every other row of that user off."""
+
+    def _set_default(session, user_id, project_name):
+        target = None
+        for row in rows:
+            if row.user_id != user_id:
+                continue
+            if row.project_name == project_name:
+                row.is_default = True
+                target = row
+            else:
+                row.is_default = False
+        return target
+
+    return _set_default
+
+
+class _BulkDefaultBase:
+    """Wires patched repositories and a row store for the set_as_default flow."""
+
+    @pytest.fixture
+    def env(self):
+        with (
+            patch(f"{_SVC}.activity_event_repository") as activity,
+            patch(f"{_DEFAULTS}.activity_event_repository", activity),
+            patch(f"{_SVC}.user_repository") as user_repo,
+            patch(f"{_SVC}.user_project_repository") as up_repo,
+            patch(f"{_DEFAULTS}.user_project_repository", up_repo),
+            patch(f"{_SVC}.logger"),
+        ):
+            session = MagicMock()
+            rows: list[UserProject] = []
+            up_repo.set_default.side_effect = _bulk_rows(rows)
+
+            def _add(obj):
+                if isinstance(obj, UserProject) and obj not in rows:
+                    rows.append(obj)
+
+            session.add.side_effect = _add
+            yield MagicMock(session=session, rows=rows, up_repo=up_repo, user_repo=user_repo, activity=activity)
+
+    @staticmethod
+    def _call(env, users, existing=None, set_as_default=True, project=None):
+        ids = {u["user_id"] for u in users}
+        env.user_repo.get_existing_user_ids.return_value = ids
+        env.user_repo.get_display_labels.return_value = {}
+        env.up_repo.get_by_users_and_project.return_value = existing or {}
+        kwargs = {"set_as_default": set_as_default} if set_as_default is not None else {}
+        actor = MagicMock(id=str(uuid4()), is_admin=True, email="actor@example.com")
+        actor.name = "Actor Name"
+        return ProjectAssignmentService.bulk_assign_users_to_project(
+            session=env.session,
+            project=project or Application(id=str(uuid4()), name="team-project", project_type="team"),
+            users=users,
+            project_name="team-project",
+            actor=actor,
+            action="POST /v1/projects/team-project/assignments",
+            **kwargs,
+        )
+
+
+class TestBulkAssignSetAsDefault(_BulkDefaultBase):
+    def test_new_users_get_requested_role_and_default(self, env):
+        u1, u2 = str(uuid4()), str(uuid4())
+        results = self._call(
+            env, [{"user_id": u1, "is_project_admin": True}, {"user_id": u2, "is_project_admin": False}]
+        )
+
+        by_user = {r.user_id: r for r in env.rows}
+        assert by_user[u1].is_project_admin is True and by_user[u2].is_project_admin is False
+        assert all(r.is_default for r in env.rows)
+        assert [(r["action"], r["is_default"]) for r in results] == [("assigned", True)] * 2
+
+    def test_existing_member_role_not_mutated(self, env):
+        u1 = str(uuid4())
+        member = UserProject(user_id=u1, project_name="team-project", is_project_admin=False)
+        env.rows.append(member)
+
+        results = self._call(env, [{"user_id": u1, "is_project_admin": True}], existing={u1: member})
+
+        assert member.is_project_admin is False
+        assert member.is_default is True
+        assert len(env.rows) == 1
+        assert results == [{"user_id": u1, "action": "updated", "is_project_admin": False, "is_default": True}]
+        events = [c.args[0].event_type for c in env.activity.insert.call_args_list]
+        assert UserManagementEvent.USER_PROJECT_ROLE_UPDATED not in events
+
+    def test_previous_default_row_is_swapped_off(self, env):
+        u1 = str(uuid4())
+        old = UserProject(user_id=u1, project_name="other", is_default=True)
+        env.rows.append(old)
+
+        self._call(env, [{"user_id": u1, "is_project_admin": False}])
+
+        new = next(r for r in env.rows if r.project_name == "team-project")
+        assert old.is_default is False and new.is_default is True
+        assert sum(r.is_default for r in env.rows if r.user_id == u1) == 1
+
+    def test_idempotent_repeat(self, env):
+        u1 = str(uuid4())
+        member = UserProject(user_id=u1, project_name="team-project", is_project_admin=False, is_default=True)
+        env.rows.append(member)
+
+        results = self._call(env, [{"user_id": u1, "is_project_admin": False}], existing={u1: member})
+
+        assert len(env.rows) == 1 and member.is_default is True
+        assert results[0]["action"] == "updated" and results[0]["is_default"] is True
+
+    def test_mixed_batch(self, env):
+        new_id, existing_id, default_id = (str(uuid4()) for _ in range(3))
+        existing = UserProject(user_id=existing_id, project_name="team-project", is_project_admin=True)
+        already = UserProject(user_id=default_id, project_name="team-project", is_default=True)
+        env.rows.extend([existing, already])
+        users = [
+            {"user_id": new_id, "is_project_admin": False},
+            {"user_id": existing_id, "is_project_admin": False},
+            {"user_id": default_id, "is_project_admin": True},
+        ]
+
+        results = self._call(env, users, existing={existing_id: existing, default_id: already})
+
+        assert [r["action"] for r in results] == ["assigned", "updated", "updated"]
+        assert [r["is_project_admin"] for r in results] == [False, True, False]
+        assert all(r["is_default"] for r in results)
+
+    def test_results_in_request_order_set_default_sorted(self, env):
+        users = [{"user_id": f"00000000-0000-0000-0000-00000000000{n}", "is_project_admin": False} for n in (3, 1, 2)]
+
+        results = self._call(env, users)
+
+        assert [r["user_id"] for r in results] == [u["user_id"] for u in users]
+        assert [c.args[1] for c in env.up_repo.set_default.call_args_list] == sorted(u["user_id"] for u in users)
+
+    def test_flag_off_parity(self, env):
+        u1, u2 = str(uuid4()), str(uuid4())
+        member = UserProject(user_id=u1, project_name="team-project", is_project_admin=False)
+        env.rows.append(member)
+
+        results = self._call(
+            env,
+            [{"user_id": u1, "is_project_admin": True}, {"user_id": u2, "is_project_admin": False}],
+            existing={u1: member},
+            set_as_default=False,
+        )
+
+        env.up_repo.set_default.assert_not_called()
+        assert member.is_project_admin is True
+        assert next(r for r in env.rows if r.user_id == u2).is_default is False
+        assert [r["is_default"] for r in results] == [False, False]
+
+    def test_default_argument_is_flag_off(self, env):
+        self._call(env, [{"user_id": str(uuid4()), "is_project_admin": False}], set_as_default=None)
+        env.up_repo.set_default.assert_not_called()
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_validation_failure_has_no_side_effects(self, env, flag):
+        dup = str(uuid4())
+        users = [{"user_id": dup, "is_project_admin": False}] * 2
+        with pytest.raises(ExtendedHTTPException) as e:
+            self._call(env, users, set_as_default=flag)
+        assert e.value.code == 400
+        self._assert_untouched(env)
+
+    def test_user_not_found_has_no_side_effects(self, env):
+        u1 = str(uuid4())
+        env.user_repo.get_existing_user_ids.return_value = set()
+        env.user_repo.get_deactivated_labels.return_value = []
+        with pytest.raises(ExtendedHTTPException) as e:
+            ProjectAssignmentService.bulk_assign_users_to_project(
+                session=env.session,
+                project=Application(id=str(uuid4()), name="team-project", project_type="team"),
+                users=[{"user_id": u1, "is_project_admin": False}],
+                project_name="team-project",
+                actor=MagicMock(id=str(uuid4()), is_admin=True),
+                action="POST x",
+                set_as_default=True,
+            )
+        assert e.value.code == 404
+        self._assert_untouched(env)
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_personal_project_rejected(self, env, flag):
+        personal = Application(id=str(uuid4()), name="u@example.com", project_type="personal")
+        with pytest.raises(ExtendedHTTPException):
+            self._call(
+                env, [{"user_id": str(uuid4()), "is_project_admin": False}], set_as_default=flag, project=personal
+            )
+        self._assert_untouched(env)
+
+    @staticmethod
+    def _assert_untouched(env):
+        env.up_repo.set_default.assert_not_called()
+        env.session.add.assert_not_called()
+
+
+class TestBulkAssignSetAsDefaultFailures(_BulkDefaultBase):
+    @staticmethod
+    def _users(n=2):
+        return [{"user_id": str(uuid4()), "is_project_admin": False} for _ in range(n)]
+
+    def test_unique_index_violation_on_second_user_maps_to_409(self, env):
+        from sqlalchemy.exc import IntegrityError
+
+        users = self._users()
+        ok = _bulk_rows(env.rows)
+        calls = {"n": 0}
+
+        def _flaky(session, user_id, project_name):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise IntegrityError("stmt", {}, Exception("duplicate key uix_user_projects_one_default"))
+            return ok(session, user_id, project_name)
+
+        env.up_repo.set_default.side_effect = _flaky
+
+        with pytest.raises(ExtendedHTTPException) as e:
+            self._call(env, users)
+
+        assert e.value.code == 409
+        env.session.rollback.assert_called_once()
+        env.session.commit.assert_not_called()
+
+    def test_unrelated_integrity_error_is_reraised(self, env):
+        from sqlalchemy.exc import IntegrityError
+
+        env.session.flush.side_effect = IntegrityError("stmt", {}, Exception("other constraint"))
+
+        with pytest.raises(IntegrityError):
+            self._call(env, self._users())
+
+    def test_set_default_none_means_membership_vanished(self, env):
+        env.up_repo.set_default.side_effect = lambda *a: None
+
+        with pytest.raises(ExtendedHTTPException) as e:
+            self._call(env, self._users(1))
+
+        assert e.value.code == 409
+        assert e.value.message == "Project membership changed concurrently - please retry"
+        env.session.rollback.assert_called_once()
+
+    def test_membership_unique_violation_maps_to_409(self, env):
+        from sqlalchemy.exc import IntegrityError
+
+        env.session.flush.side_effect = IntegrityError(
+            "stmt", {}, Exception('duplicate key value violates unique constraint "uix_user_project"')
+        )
+
+        with pytest.raises(ExtendedHTTPException) as e:
+            self._call(env, self._users(1))
+
+        assert e.value.code == 409
+        assert e.value.message == "Project membership changed concurrently - please retry"
+        env.session.rollback.assert_called_once()
+
+    def test_mid_batch_failure_never_commits(self, env):
+        env.up_repo.set_default.side_effect = [MagicMock(), RuntimeError("boom")]
+
+        with pytest.raises(RuntimeError):
+            self._call(env, self._users())
+
+        env.session.commit.assert_not_called()
+
+
 class TestProjectAssignmentServiceBulkRemove:
     """Test suite for ProjectAssignmentService - bulk removal"""
 
@@ -504,8 +872,11 @@ class TestProjectAssignmentServiceBulkRemove:
         user_id1 = str(uuid4())
         user_id2 = str(uuid4())
         user_ids = [user_id1, user_id2]
+        actor = MagicMock(id=str(uuid4()), is_admin=False, email="actor4@example.com")
+        actor.name = "Actor Four"
 
         mock_user_repo.get_existing_user_ids.return_value = {user_id1, user_id2}
+        mock_user_repo.get_display_labels.return_value = {user_id1: "First User", user_id2: "second"}
         membership1 = UserProject(user_id=user_id1, project_name="team-project", is_project_admin=False)
         membership2 = UserProject(user_id=user_id2, project_name="team-project", is_project_admin=True)
         mock_user_project_repo.get_by_users_and_project.return_value = {user_id1: membership1, user_id2: membership2}
@@ -516,7 +887,7 @@ class TestProjectAssignmentServiceBulkRemove:
             project=project,
             user_ids=user_ids,
             project_name="team-project",
-            actor=MagicMock(id=str(uuid4()), is_admin=False),
+            actor=actor,
             action="DELETE /v1/projects/team-project/users/bulk",
         )
 
@@ -526,6 +897,15 @@ class TestProjectAssignmentServiceBulkRemove:
         assert mock_session.delete.call_count == 2
         mock_session.flush.assert_called_once()
         mock_logger.info.assert_called_once()
+
+        assert mock_activity_repo.insert.call_count == 2
+        for call in mock_activity_repo.insert.call_args_list:
+            event = call[0][0]
+            assert event.project_name == "team-project" == event.attributes["project_name"]
+            assert event.actor_email == actor.email
+            assert event.actor_display_name == actor.name
+            assert event.attributes == {"project_name": "team-project"}
+            assert event.entity_label == {user_id1: "First User", user_id2: "second"}[event.entity_id]
 
     @patch("codemie.service.project.project_assignment_service.user_repository")
     def test_bulk_remove_creator_raises_400(self, mock_user_repo):
@@ -586,6 +966,44 @@ class TestProjectAssignmentServiceBulkRemove:
 class TestProjectAssignmentServiceSingleRemoval:
     """Test suite for ProjectAssignmentService - single user removal"""
 
+    @patch("codemie.service.project.project_assignment_service.activity_event_repository")
+    @patch("codemie.service.project.project_assignment_service.user_repository")
+    @patch("codemie.service.project.project_assignment_service.user_project_repository")
+    @patch("codemie.service.project.project_assignment_service.logger")
+    def test_remove_user_success_emits_project_actor_snapshot(
+        self, mock_logger, mock_user_project_repo, mock_user_repo, mock_activity_repo
+    ):
+        """Test that remove_user_from_project emits project_name/actor snapshot on the activity event"""
+        # Arrange
+        mock_session = MagicMock()
+        project = Application(id=str(uuid4()), name="team-project", project_type="team")
+        user_id = str(uuid4())
+        project_name = "team-project"
+        requesting_user_id = str(uuid4())
+        actor = MagicMock(id=requesting_user_id, is_admin=False, email="actor5@example.com")
+        actor.name = "Actor Five"
+
+        mock_user_repo.get_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
+        mock_user_project_repo.remove_project.return_value = True
+
+        # Act
+        ProjectAssignmentService.remove_user_from_project(
+            session=mock_session,
+            project=project,
+            user_id=user_id,
+            project_name=project_name,
+            actor=actor,
+            action="DELETE /v1/projects/team-project/users/user-123",
+        )
+
+        # Assert
+        event = mock_activity_repo.insert.call_args[0][0]
+        assert event.project_name == project_name == event.attributes["project_name"]
+        assert event.actor_email == actor.email
+        assert event.actor_display_name == actor.name
+        assert event.attributes == {"project_name": project_name}
+        assert event.entity_label == "user"
+
     @patch("codemie.service.project.project_assignment_service.user_repository")
     @patch("codemie.service.project.project_assignment_service.user_project_repository")
     @patch("codemie.service.project.project_assignment_service.logger")
@@ -597,6 +1015,8 @@ class TestProjectAssignmentServiceSingleRemoval:
         user_id = str(uuid4())
         project_name = "team-project"
         requesting_user_id = str(uuid4())
+        actor = MagicMock(id=requesting_user_id, is_admin=False, email="actor@example.com")
+        actor.name = "Actor Name"
 
         mock_user_repo.get_by_id.return_value = UserDB(id=user_id, email="user@example.com", username="user")
         mock_user_project_repo.remove_project.return_value = True
@@ -607,7 +1027,7 @@ class TestProjectAssignmentServiceSingleRemoval:
             project=project,
             user_id=user_id,
             project_name=project_name,
-            actor=MagicMock(id=requesting_user_id, is_admin=False),
+            actor=actor,
             action="DELETE /v1/projects/team-project/users/user-123",
         )
 
@@ -1033,3 +1453,59 @@ class TestSyncProjectBudgetMemberRemoved:
 
         assert alloc.deleted_at is not None
         session.flush.assert_called_once()
+
+    @patch("codemie.service.project.project_assignment_service.get_active_provider")
+    def test_bulk_removal_soft_deletes_all_allocations(self, mock_get_provider):
+        """Bulk removal: provider delete and soft-delete run once per allocation."""
+        session = MagicMock()
+        alloc1 = self._make_allocation(category="platform", provider_member_ref="ref-1")
+        alloc2 = self._make_allocation(category="cli", provider_member_ref="ref-2")
+        session.exec.return_value.all.return_value = [alloc1, alloc2]
+
+        mock_provider = MagicMock()
+        mock_get_provider.return_value = mock_provider
+
+        with patch.object(ProjectAssignmentService, "_run_budget_provider_coro", return_value=None) as mock_run:
+            ProjectAssignmentService._sync_project_budget_member_removed(session, "myproject", "user-abc")
+
+        assert mock_run.call_count == 2
+        assert alloc1.deleted_at is not None
+        assert alloc2.deleted_at is not None
+
+
+class TestRefreshMemberShares:
+    """ProjectAssignmentService.refresh_member_shares re-splits equal shares, fail-open."""
+
+    @staticmethod
+    def _patch_session():
+        session = MagicMock()
+        session.commit = AsyncMock()
+        ctx = MagicMock()
+        ctx.__aenter__ = AsyncMock(return_value=session)
+        ctx.__aexit__ = AsyncMock(return_value=False)
+        return session, patch("codemie.service.project.project_assignment_service.get_async_session", return_value=ctx)
+
+    def test_recomputes_and_commits(self):
+        session, session_patch = self._patch_session()
+        with (
+            session_patch,
+            patch("codemie.service.budget.project_budget_service.project_budget_service") as svc,
+        ):
+            svc.recompute_equal_shares = AsyncMock()
+            ProjectAssignmentService.refresh_member_shares("p")
+
+        svc.recompute_equal_shares.assert_awaited_once_with(session, "p")
+        session.commit.assert_awaited_once()
+
+    def test_failure_is_swallowed_and_logged(self):
+        _, session_patch = self._patch_session()
+        with (
+            session_patch,
+            patch("codemie.service.budget.project_budget_service.project_budget_service") as svc,
+            patch("codemie.service.project.project_assignment_service.logger") as log,
+        ):
+            svc.recompute_equal_shares = AsyncMock(side_effect=RuntimeError("boom"))
+            ProjectAssignmentService.refresh_member_shares("p")
+
+        message = log.warning.call_args.args[0]
+        assert "budget_event=member_share_refresh_failed component=project_assignment_service" in message

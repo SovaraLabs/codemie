@@ -367,6 +367,8 @@ def fake_reads(monkeypatch: pytest.MonkeyPatch):
     def _install(reads: "_FakeReads") -> "_FakeReads":
         monkeypatch.setattr(mm, "audit_reads", reads)
         monkeypatch.setattr(mm, "get_session", _null_session)
+        # Cleanup reads the decision ledger for the submitter (EPMCDME-17170); no DB here.
+        monkeypatch.setattr(mm._queue_service, "latest_submissions", lambda ids: {})  # noqa: ARG005
         return reads
 
     return _install
@@ -462,6 +464,55 @@ class TestGetCleanup:
         item_ids = [item["id"] for item in response.json()["items"]]
         assert "rec-del" in item_ids
         assert "rec-com" not in item_ids
+
+    def test_cleanup_creator_is_the_display_name_or_null_verbatim(self, fake_reads, client: TestClient):
+        """EPMCDME-17170: `creator` is passed through as the name, or an explicit null, with the key set unchanged."""
+        fake_reads(
+            _FakeReads(
+                [
+                    _verdict_row("named", bucket="DELETE", creator="Jane Doe"),
+                    _verdict_row("unknown", bucket="DELETE", creator=None),
+                ]
+            )
+        )
+
+        response = client.get(f"{_BASE}/cleanup")
+
+        assert response.status_code == 200
+        items = {item["id"]: item for item in response.json()["items"]}
+        assert items["named"]["creator"] == "Jane Doe"
+        assert "creator" in items["unknown"] and items["unknown"]["creator"] is None
+        assert set(items["named"]) == set(items["unknown"])
+
+    def test_cleanup_creator_prefers_latest_submitter_like_review_queue(
+        self, fake_reads, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        """EPMCDME-17170: the latest submission's submitter wins; the author is the fallback, incl. a null author."""
+        fake_reads(
+            _FakeReads(
+                [
+                    _verdict_row("handed-over", bucket="DELETE", creator="Original Author"),
+                    _verdict_row("no-author", bucket="DELETE", creator=None),
+                    _verdict_row("no-submission", bucket="DELETE", creator="Jane Doe"),
+                ]
+            )
+        )
+        monkeypatch.setattr(
+            mm._queue_service,
+            "latest_submissions",
+            lambda ids: {  # noqa: ARG005
+                "handed-over": {"submitted_by": "submitter@example.com"},
+                "no-author": {"submitted_by": "other@example.com"},
+            },
+        )
+
+        response = client.get(f"{_BASE}/cleanup")
+
+        assert response.status_code == 200
+        items = {item["id"]: item for item in response.json()["items"]}
+        assert items["handed-over"]["creator"] == "submitter@example.com"
+        assert items["no-author"]["creator"] == "other@example.com"
+        assert items["no-submission"]["creator"] == "Jane Doe"
 
     def test_cleanup_empty_bucket_returns_all(self, fake_reads, client: TestClient):
         """`?bucket=` disables bucket filtering so all records are returned."""
@@ -1273,6 +1324,89 @@ class TestReviewPolishChecks:
 
 
 # ---------------------------------------------------------------------------
+# Similarity verdict: derived only from score and configured thresholds
+# ---------------------------------------------------------------------------
+
+
+def _sim_cfg(critical: float = 0.70, optional: float = 0.55) -> MagicMock:
+    cfg = MagicMock()
+    cfg.similarity.critical_threshold = critical
+    cfg.similarity.optional_threshold = optional
+    return cfg
+
+
+def _pair(combined, reason="structural", b_name="Other", b_verdict_kind=None) -> dict:
+    return {
+        "a_id": "a",
+        "b_id": "b",
+        "b_name": b_name,
+        "combined": combined,
+        "reason": reason,
+        "b_verdict_kind": b_verdict_kind,
+    }
+
+
+class TestSimilarityVerdict:
+    """_similarity_verdict / _similarity_match_flagged use score and thresholds only."""
+
+    @pytest.mark.parametrize("reason", ["structural", "es_knn"])
+    @pytest.mark.parametrize(
+        "combined, expected",
+        [(0.54, "passed"), (0.55, "warning"), (0.69, "warning"), (0.70, "failed"), (0.86, "failed")],
+    )
+    def test_boundaries(self, reason, combined, expected):
+        with patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg()):
+            assert mm._similarity_verdict(_pair(combined, reason=reason)) == expected
+
+    def test_no_match_is_passed(self):
+        with patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg()):
+            assert mm._similarity_verdict(None) == "passed"
+            assert mm._similarity_verdict(_pair(0.95, b_name=None)) == "passed"
+        assert mm._similarity_match_flagged(None) is False
+        assert mm._similarity_match_flagged(_pair(0.95, b_name=None, b_verdict_kind="CANDIDATE_FOR_CLEANUP")) is False
+
+    def test_es_knn_matched_flagged_regression(self):
+        similar = _pair(0.86, reason="es_knn", b_verdict_kind="CANDIDATE_FOR_CLEANUP")
+        with patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg()):
+            assert mm._similarity_verdict(similar) == "failed"
+        assert mm._similarity_match_flagged(similar) is True
+
+    def test_custom_thresholds_are_honored(self):
+        with patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg(0.90, 0.80)):
+            assert mm._similarity_verdict(_pair(0.86)) == "warning"
+
+    @pytest.mark.parametrize("combined", ["0.86", 1])
+    def test_combined_string_or_int(self, combined):
+        with patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg()):
+            assert mm._similarity_verdict(_pair(combined)) == "failed"
+
+    def test_flagged_partner_does_not_change_verdict(self):
+        similar = _pair(0.60, b_verdict_kind="CANDIDATE_FOR_CLEANUP")
+        with patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg()):
+            assert mm._similarity_verdict(similar) == "warning"
+        assert mm._similarity_match_flagged(similar) is True
+
+    def test_review_detail_populates_fields(self):
+        from types import SimpleNamespace
+
+        assistant = SimpleNamespace(id="a", name="A", description="d", created_by=None, system_prompt="p")
+        similar = _pair(0.86, reason="es_knn", b_verdict_kind="CANDIDATE_FOR_CLEANUP")
+        with (
+            patch(f"{_MOD}._load_assistant_or_404", return_value=assistant),
+            patch(f"{_MOD}._review_gate_findings", return_value=[]),
+            patch(f"{_MOD}._review_similarity", return_value=similar),
+            patch(f"{_MOD}._review_verdict", return_value={"verdict_kind": "CANDIDATE_FOR_CLEANUP"}),
+            patch(f"{_MOD}._review_polish_checks", return_value=None),
+            patch(f"{_MOD}._review_override", return_value={}),
+            patch(f"{_MOD}.get_marketplace_management_config", return_value=_sim_cfg()),
+        ):
+            detail = mm._get_assistant_detail("a")
+        assert detail.similarity_verdict == "failed"
+        assert detail.similarity_failed is True
+        assert detail.similarity_match_flagged is True
+
+
+# ---------------------------------------------------------------------------
 # 11. expected_version: the decision is pinned to the version the reviewer saw
 # ---------------------------------------------------------------------------
 
@@ -1316,3 +1450,18 @@ class TestDecisionsCarryExpectedVersion:
         response = client.post(f"{_BASE}/pending/asst-v-2/{action}", json={**body, "expected_version": -1})
 
         assert response.status_code == 422
+
+
+class TestPromptViewedActivityEvent:
+    def test_event_carries_the_assistants_project_and_name(self, monkeypatch: pytest.MonkeyPatch):
+        assistant = MagicMock(id="a-1", project="acme", system_prompt="p", system_prompt_history=[])
+        assistant.name = "Helper"
+        monkeypatch.setattr(mm, "_load_assistant_or_404", lambda aid: assistant)
+        monkeypatch.setattr(mm, "get_session", lambda: MagicMock())
+        user = User(id="u-1", username="alice", email="alice@example.com", name="Alice", roles=[])
+
+        with patch.object(mm, "activity_event_repository") as repo:
+            mm._get_assistant_prompt("a-1", "alice@example.com", user)
+
+        event = repo.insert.call_args.args[0]
+        assert (event.project_name, event.entity_label, event.entity_id) == ("acme", "Helper", "a-1")

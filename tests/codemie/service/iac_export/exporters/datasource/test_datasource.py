@@ -48,6 +48,7 @@ from codemie.service.iac_export.document import ExportError, to_canonical_bytes
 from codemie.service.iac_export.exporters.datasource import DATASOURCE_EXPORTERS, DatasourceDispatchExporter
 from codemie.service.iac_export.references import NameEntry, NameResolver
 from tests.codemie.service.iac_export.envelope.conformance import assert_conforms
+from tests.codemie.service.iac_export.exporters.datasource.not_exported import EMBEDDING_MODEL_NOT_EXPORTED
 
 BASE = "codemie.service.iac_export.exporters.datasource"
 SECRET_SETTING_ID = "setting-uuid-9"
@@ -66,8 +67,9 @@ def _model_fields(model: type[BaseModel]) -> set[str]:
     return {RENAMES.get(_snake(f), _snake(f)) for f in model.model_fields} - NOT_EXPORTED
 
 
-def _assert_covers(spec: dict, model: type[BaseModel]) -> None:
-    assert _model_fields(model) <= set(spec), sorted(_model_fields(model) - set(spec))
+def _assert_covers(spec: dict, model: type[BaseModel], not_exported: set[str] = frozenset()) -> None:
+    fields = _model_fields(model) - not_exported
+    assert fields <= set(spec), sorted(fields - set(spec))
 
 
 def _admin() -> User:
@@ -84,7 +86,7 @@ def _resolver() -> NameResolver:
 def _collaborators(monkeypatch):
     monkeypatch.setattr(
         f"{BASE}.base.SchedulerSettingsService.get_scheduler_settings_for_datasources",
-        lambda user_id, ids: {INDEX_ID: {"cron_expression": "0 3 * * *", "timezone": "Europe/Warsaw"}},
+        lambda ids: {INDEX_ID: {"cron_expression": "0 3 * * *", "timezone": "Europe/Warsaw"}},
     )
 
 
@@ -156,9 +158,13 @@ def test_confluence_spec_covers_every_update_field():
     index = _index(
         "knowledge_base_confluence",
         confluence=ConfluenceIndexInfo(cql="space = X", include_comments=True, max_pages=50, keep_newlines=False),
+        embeddings_model="emb-1",
     )
     spec = _export(index)["spec"]
-    _assert_covers(spec, UpdateKnowledgeBaseConfluenceRequest)
+    # codemie-sdk-python and the codemie-cdk Confluence spec have no `embedding_model` yet (the envelope schema
+    # rejects it); remove this exclusion once they carry it and the exporter exports the field.
+    _assert_covers(spec, UpdateKnowledgeBaseConfluenceRequest, not_exported=EMBEDDING_MODEL_NOT_EXPORTED)
+    assert "embedding_model" not in spec
     assert spec["type"] == "knowledge_base_confluence"
     assert spec["cql"] == "space = X"
     assert (spec["include_comments"], spec["max_pages"], spec["keep_newlines"]) == (True, 50, False)
@@ -167,20 +173,20 @@ def test_confluence_spec_covers_every_update_field():
 def test_jira_spec_covers_every_update_field():
     index = _index("knowledge_base_jira", jira=JiraIndexInfo(jql="project = X", custom_fields=["cf_1"]))
     spec = _export(index)["spec"]
-    _assert_covers(spec, UpdateKnowledgeBaseJiraRequest)
+    _assert_covers(spec, UpdateKnowledgeBaseJiraRequest, not_exported=EMBEDDING_MODEL_NOT_EXPORTED)
     assert spec["jql"] == "project = X"
     assert spec["custom_fields"] == ["cf_1"]
 
 
 def test_google_spec_covers_every_update_field():
     spec = _export(_index("llm_routing_google", google_doc_link="https://docs.google.com/d/1"))["spec"]
-    _assert_covers(spec, UpdateKnowledgeBaseGoogleRequest)
+    _assert_covers(spec, UpdateKnowledgeBaseGoogleRequest, not_exported=EMBEDDING_MODEL_NOT_EXPORTED)
     assert spec["type"] == "llm_routing_google"
     assert spec["google_doc"] == "https://docs.google.com/d/1"
 
 
 def test_xray_spec_covers_every_update_field():
-    index = _index("knowledge_base_xray", xray=XrayIndexInfo(jql="project = X"))
+    index = _index("knowledge_base_xray", xray=XrayIndexInfo(jql="project = X"), embeddings_model="emb-1")
     spec = _export(index)["spec"]
     _assert_covers(spec, UpdateKnowledgeBaseXrayRequest)
     assert spec["jql"] == "project = X"
@@ -193,7 +199,7 @@ def test_azure_devops_wiki_spec_covers_every_update_field():
         azure_devops_wiki=AzureDevOpsWikiIndexInfo(wiki_query="/docs", wiki_name="main"),
     )
     spec = _export(index)["spec"]
-    _assert_covers(spec, UpdateKnowledgeBaseAzureDevOpsWikiRequest)
+    _assert_covers(spec, UpdateKnowledgeBaseAzureDevOpsWikiRequest, not_exported=EMBEDDING_MODEL_NOT_EXPORTED)
     assert spec["wiki_query"] == "/docs"
     assert spec["wiki_name"] == "main"
     assert spec["setting_id"] == "My Integration"
@@ -205,13 +211,19 @@ def test_azure_devops_work_item_spec_covers_every_update_field():
         azure_devops_work_item=AzureDevOpsWorkItemIndexInfo(wiql_query="SELECT 1"),
     )
     spec = _export(index)["spec"]
-    _assert_covers(spec, UpdateKnowledgeBaseAzureDevOpsWorkItemRequest)
+    _assert_covers(spec, UpdateKnowledgeBaseAzureDevOpsWorkItemRequest, not_exported=EMBEDDING_MODEL_NOT_EXPORTED)
     assert spec["wiql_query"] == "SELECT 1"
     assert spec["setting_id"] == "My Integration"
 
 
 def test_git_faq_spec_covers_every_update_field():
-    index = _index("knowledge_base_git_faq", link="https://git.example/faq.git", branch="main", files_filter="*.md")
+    index = _index(
+        "knowledge_base_git_faq",
+        link="https://git.example/faq.git",
+        branch="main",
+        files_filter="*.md",
+        embeddings_model="emb-1",
+    )
     spec = _export(index)["spec"]
     _assert_covers(spec, UpdateKnowledgeBaseGitFaqRequest)
     assert spec["type"] == "knowledge_base_git_faq"
@@ -222,7 +234,7 @@ def test_git_faq_spec_covers_every_update_field():
 def test_xwiki_spec_covers_every_update_field():
     index = _index("knowledge_base_xwiki", xwiki=XWikiIndexInfo(space="KB.Onboarding", wiki="main"))
     spec = _export(index)["spec"]
-    _assert_covers(spec, UpdateKnowledgeBaseXWikiRequest)
+    _assert_covers(spec, UpdateKnowledgeBaseXWikiRequest, not_exported=EMBEDDING_MODEL_NOT_EXPORTED)
     assert (spec["space"], spec["wiki"]) == ("KB.Onboarding", "main")
     assert spec["setting_id"] == "My Integration"
 
@@ -318,7 +330,7 @@ def test_provider_spec_carries_provider_name_toolkit_and_settings(_provider):
 
 def test_provider_spec_has_no_schedule_while_other_types_keep_it(_provider, monkeypatch):
     # The SDK provider request has no schedule fields, so the real engine could never write them.
-    def _must_not_be_called(user_id, ids):
+    def _must_not_be_called(ids):
         raise AssertionError("schedule lookup is pointless for a provider datasource")
 
     monkeypatch.setattr(
@@ -419,18 +431,19 @@ def test_registry_keys():
     )
 
 
-def test_schedule_is_looked_up_for_the_datasource_owner_not_the_requester(monkeypatch):
+def test_schedule_is_looked_up_by_datasource_id_only(monkeypatch):
     seen = []
 
-    def _schedules(user_id, ids):
-        seen.append(user_id)
+    def _schedules(ids):
+        seen.append(ids)
         return {INDEX_ID: {"cron_expression": "0 3 * * *", "timezone": "UTC"}}
 
     monkeypatch.setattr(f"{BASE}.base.SchedulerSettingsService.get_scheduler_settings_for_datasources", _schedules)
     index = _code("git")
     index.created_by = CreatedByUser(id="owner-7", username="owner", name="Owner")
-    _export(index)
-    assert seen == ["owner-7"]
+    spec = _export(index)["spec"]
+    assert seen == [[INDEX_ID]]
+    assert spec["cron_expression"] == "0 3 * * *"
 
 
 def test_null_vcs_type_is_not_a_500():

@@ -33,3 +33,14 @@ When a helper encapsulates a decision (default vs custom, normalized vs rejected
 | `if x == default: skip; else: forward(x)` when the callee already handles `x == default` | Forward unconditionally; seam test proves the boundary call stays correct |
 
 Red flag: deleting a callsite guard leaves tests green → the guard was dead code and no seam test existed to catch it.
+
+## Config-Derived User Flags
+
+`User.is_admin` is recomputed from config when a `User` is built, so the value a test passes is not the value it gets. `pytest.ini` sets `ENV=local`, which makes every `User` an admin. A test that depends on `is_admin` must pin `ENV` itself, or it passes or fails depending on what an earlier test left in `config`: with a non-local `ENV` the flag passed in is kept (as the user row supplies it in production).
+
+| Avoid | Prefer |
+|---|---|
+| Trusting `User(is_admin=True)` or `User(is_admin=False)` as built | `monkeypatch.setattr` on `ENV` in a fixture of the test that relies on the flag |
+| Assigning `config.ENV = ...` directly in a test | `monkeypatch.setattr`, which restores the value for the next test |
+
+Evidence: `resolve_is_admin` at `src/codemie/rest_api/security/user.py:142`; `ENV=local` at `pytest.ini:7`; pinned fixture at `tests/enterprise/litellm/test_cli_attribution_chain.py:80`.

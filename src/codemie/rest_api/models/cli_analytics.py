@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 _ISO8601 = "ISO 8601 datetime string"
 _SAME_AS_DEVELOPER_NAME = "Same value as developer_name"
+_TOOL_SUCCESS_RATE_DESCRIPTION = "Percent, one decimal (0.0-100.0). Σsuccess / Σcalls, never averaged."
 
 
 class _ClassLists(BaseModel):
@@ -90,13 +91,30 @@ class LocalAnalyticsFundingBuckets(BaseModel):
 
 
 class _EstimateBuckets(BaseModel):
-    """Additive estimates next to the spend: every selected session by funding route, and the personal-billed
-    sessions (by derived billing class) whose cost stays out of every spend value."""
+    """A breakdown of the cost: every selected session by funding route, and the personal-billed sessions (by derived
+    billing class), whose cost counts in the total like any other since EPMCDME-17260."""
 
     funding: LocalAnalyticsFundingBuckets = Field(
         default_factory=LocalAnalyticsFundingBuckets, description="Client-asserted estimate, not proof of billing"
     )
     personal_billed: LocalAnalyticsCostBucket = Field(default_factory=LocalAnalyticsCostBucket)
+
+
+class _RowPricing(BaseModel):
+    """How far this row's own `cost_usd` departs from full pricing, over exactly the sessions behind that amount: not
+    the window's `metadata` and not a funding bucket, which describe other amounts (EPMCDME-17152)."""
+
+    cost_incomplete: bool = Field(False, description="True when some of this amount's tokens had no catalog price")
+    unpriced_models: list[str] = Field(
+        default_factory=list,
+        description="Models without a price behind this amount.",
+    )
+    cost_unknown: bool | None = Field(
+        None,
+        description="True for an incomplete amount with no priced usage. Stored rollups also report true for any "
+        "incomplete amount with an exact zero cost. False for complete amounts or incomplete amounts with priced "
+        "usage evidence. None when the source cannot tell.",
+    )
 
 
 class PaginationMetadata(BaseModel):
@@ -109,9 +127,13 @@ class PaginationMetadata(BaseModel):
 # ── Overview ──────────────────────────────────────────────────────────────────
 
 
-class LocalAnalyticsOverviewKPIs(_ClassLists):
+class LocalAnalyticsOverviewKPIs(_ClassLists, _RowPricing):
     total_sessions: int
     total_cost_usd: float
+    api_cost_usd: float = Field(0.0, description="Cost of the sessions routed through the CodeMie proxy")
+    subscription_cost_usd: float = Field(
+        0.0, description="Cost of every other session at API rates, Personal-paid included; not billed"
+    )
     duration_ms: int
     total_turns: int
     total_tool_calls: int
@@ -127,6 +149,9 @@ class LocalAnalyticsOverviewKPIs(_ClassLists):
     cache_read_cost_usd: float
     bloat_pct: float
     avg_context_per_call: float
+    total_users: int | None = Field(
+        None, description="Distinct developers of the window; only with `include_total_users=true`."
+    )
 
 
 class LocalAnalyticsOverviewDailyBucket(_ClassLists):
@@ -153,7 +178,7 @@ class LocalAnalyticsOverviewResponse(BaseModel):
 # ── Repositories ──────────────────────────────────────────────────────────────
 
 
-class LocalAnalyticsRepositoryBranchRow(_ClassLists):
+class LocalAnalyticsRepositoryBranchRow(_ClassLists, _RowPricing):
     branch: str | None = None
     session_count: int
     turns: int
@@ -164,12 +189,10 @@ class LocalAnalyticsRepositoryBranchRow(_ClassLists):
     net_lines: int | None
     tool_calls: int
     tool_calls_success: int
-    tool_success_rate: float = Field(
-        ..., description="Percent, one decimal (0.0-100.0). Σsuccess / Σcalls, never averaged."
-    )
+    tool_success_rate: float = Field(..., description=_TOOL_SUCCESS_RATE_DESCRIPTION)
 
 
-class LocalAnalyticsRepositoryRow(_ClassLists, _EstimateBuckets):
+class LocalAnalyticsRepositoryRow(_ClassLists, _EstimateBuckets, _RowPricing):
     repository: str | None = Field(
         None, description="Repository name. None for the unattributed bucket (plugin was not active)."
     )
@@ -182,9 +205,7 @@ class LocalAnalyticsRepositoryRow(_ClassLists, _EstimateBuckets):
     net_lines: int | None
     tool_calls: int
     tool_calls_success: int
-    tool_success_rate: float = Field(
-        ..., description="Percent, one decimal (0.0-100.0). Σsuccess / Σcalls, never averaged."
-    )
+    tool_success_rate: float = Field(..., description=_TOOL_SUCCESS_RATE_DESCRIPTION)
     project_name: str | None = None
     branches: list[LocalAnalyticsRepositoryBranchRow] | None = Field(
         None,
@@ -203,6 +224,49 @@ class LocalAnalyticsRepositoriesResponse(BaseModel):
     metadata: LocalAnalyticsResponseMetadata
 
 
+class LocalAnalyticsBranchesData(BaseModel):
+    rows: list[LocalAnalyticsRepositoryBranchRow]
+    pagination: PaginationMetadata
+
+
+class LocalAnalyticsBranchesResponse(BaseModel):
+    data: LocalAnalyticsBranchesData
+    metadata: LocalAnalyticsResponseMetadata
+
+
+# ── Projects ──────────────────────────────────────────────────────────────────
+
+
+class LocalAnalyticsProjectRow(_ClassLists, _EstimateBuckets, _RowPricing):
+    project_name: str | None = Field(None, description="CodeMie project. None for sessions without a project.")
+    repository_count: int
+    session_count: int
+    turns: int
+    cost_usd: float
+    files_changed: int
+    lines_added: int | None
+    lines_removed: int | None
+    net_lines: int | None
+    tool_calls: int
+    tool_calls_success: int
+    tool_success_rate: float = Field(..., description=_TOOL_SUCCESS_RATE_DESCRIPTION)
+    repositories: list[LocalAnalyticsRepositoryRow] | None = Field(
+        None,
+        description="This project's repositories by cost, each with its branches nested. Null when the request "
+        "sent include_repositories=false.",
+    )
+
+
+class LocalAnalyticsProjectsData(_EstimateBuckets):
+    rows: list[LocalAnalyticsProjectRow]
+    pagination: PaginationMetadata
+
+
+class LocalAnalyticsProjectsResponse(BaseModel):
+    data: LocalAnalyticsProjectsData
+    metadata: LocalAnalyticsResponseMetadata
+
+
 # ── Users ─────────────────────────────────────────────────────────────────────
 
 
@@ -211,7 +275,7 @@ class LocalAnalyticsDailyActivityBucket(_ClassLists):
     session_count: int
 
 
-class LocalAnalyticsUserRow(_ClassLists, _EstimateBuckets):
+class LocalAnalyticsUserRow(_ClassLists, _EstimateBuckets, _RowPricing):
     developer_name: str = Field(..., description="Resolved user email")
     user_email: str = Field("", description=_SAME_AS_DEVELOPER_NAME)
     session_count: int
@@ -230,10 +294,20 @@ class LocalAnalyticsUserRow(_ClassLists, _EstimateBuckets):
     daily_activity: list[LocalAnalyticsDailyActivityBucket] = Field(default_factory=list)
 
 
+class LocalAnalyticsUserCost(_RowPricing):
+    developer_name: str = Field(..., description="Resolved user email")
+    cost_usd: float
+
+
 class LocalAnalyticsUsersData(_EstimateBuckets):
     rows: list[LocalAnalyticsUserRow]
     avg_session_duration_ms: int | None = None
     total_count: int | None = None
+    chart: list[LocalAnalyticsUserCost] | None = Field(
+        None,
+        description="Every user of the window, in rank order, with the cost; only when include_chart=true "
+        "(/users), so the cost-share chart needs no request of its own.",
+    )
 
 
 class LocalAnalyticsUsersResponse(BaseModel):
@@ -289,6 +363,13 @@ class LocalAnalyticsSessionRow(BaseModel):
     ctx_per_call: float = 0.0
     cost_usd: float
     cost_available: bool = True
+    cost_incomplete: bool = Field(
+        False, description="True when some of this session's own tokens had no catalog price: cost_usd is partial"
+    )
+    unpriced_models: list[str] = Field(
+        default_factory=list,
+        description="Models without a price behind this session's cost_usd.",
+    )
     net_lines: int | None = None
     bloat_pct: float = 0.0
     delivery_framework: str | None = Field(None, description="Detected delivery framework")
@@ -344,6 +425,7 @@ class LocalAnalyticsSessionEvent(BaseModel):
         description="Cache-write tokens (5m + 1h + unsplit) of an api_request or subagent_totals event; "
         "null for a tool_call.",
     )
+    reasoning_tokens: int | None = Field(None, description="Thinking tokens (part of output); null when not reported")
     cost_usd: float | None = None
     tool_name: str | None = None
 
@@ -369,7 +451,7 @@ class LocalAnalyticsDispatchRow(BaseModel):
 
 class LocalAnalyticsSessionDetail(LocalAnalyticsSessionRow):
     events: list[LocalAnalyticsSessionEvent] = Field(default_factory=list)
-    active_ms: int = 0
+    active_ms: int | None = Field(None, description="Measured active time in milliseconds; null when not reported.")
     agent_count: int | None = Field(None, description="Subagent dispatches; None unknown, 0 reported zero (see turns).")
     skill_count: int | None = Field(None, description="Skill invocations; None unknown, 0 reported zero (see turns).")
     cache_read_cost_usd: float = 0.0
@@ -407,20 +489,20 @@ class LocalAnalyticsActivityResponse(BaseModel):
 # ── Cost ──────────────────────────────────────────────────────────────────────
 
 
-class LocalAnalyticsCostKPIs(_ClassLists):
+class LocalAnalyticsCostKPIs(_ClassLists, _RowPricing):
     total_sessions: int
     total_cost_usd: float
     total_tokens: int
     avg_cost_per_session: float
 
 
-class LocalAnalyticsCostByUserRow(_ClassLists, _EstimateBuckets):
+class LocalAnalyticsCostByUserRow(_ClassLists, _EstimateBuckets, _RowPricing):
     developer_name: str
     user_email: str = Field("", description=_SAME_AS_DEVELOPER_NAME)
     cost_usd: float
 
 
-class LocalAnalyticsCostByModelRow(_ClassLists, _EstimateBuckets):
+class LocalAnalyticsCostByModelRow(_ClassLists, _EstimateBuckets, _RowPricing):
     model_name: str
     cost_usd: float
 
@@ -431,7 +513,8 @@ class LocalAnalyticsCostData(_EstimateBuckets):
     cost_by_model: list[LocalAnalyticsCostByModelRow] = Field(default_factory=list)
     models_without_spend: list[LocalAnalyticsCostByModelRow] = Field(
         default_factory=list,
-        description="Models only the estimate priced (no spend): cost_usd 0 plus buckets; never in cost_by_model",
+        description="Always empty since EPMCDME-17260 (every model with cost is in cost_by_model, Personal-paid "
+        "included); kept for compatibility",
     )
 
 

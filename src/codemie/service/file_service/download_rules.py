@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import re
+
 from codemie_tools.base.file_object import FileObject
 
 from codemie.configs import config
@@ -24,15 +26,24 @@ from codemie.core.ability import Ability, Action
 from codemie.core.workflow_models.workflow_config import WorkflowConfig
 from codemie.repository.agent_workspace_repository import AgentWorkspaceRepository
 from codemie.repository.repository_factory import MCP_IMAGES_SUBDIR
+from codemie.rest_api.models.assistant import Assistant
 from codemie.rest_api.models.conversation import Conversation
 from codemie.rest_api.models.share.shared_conversation import SharedConversation
 from codemie.rest_api.security.user import User
 from codemie.service.file_service.blob_ref_rules import is_safe_blob_ref, is_source_owned_blob_ref
-from codemie.service.share_conversation_service import collect_message_file_tokens
+from codemie.service.file_service.sandbox_links import collect_message_file_tokens
+from codemie.service.workflow_icon_service import WorkflowIconService
 
 _WORKFLOW_SCHEMA_PREFIX = "workflows/"
 _WORKFLOW_SCHEMA_SUFFIX = ".svg"
 _WORKSPACE_OWNER_PREFIX = "workspace-"
+ASSISTANT_ICON_PREFIX = "assistants/"
+_ASSISTANT_ICON_NAME = re.compile(r"^assistants/([^/]+)/icon[^/]*$")
+
+
+def assistant_icon_name(assistant_id: str, ext: str) -> str:
+    """Blob name of an assistant's uploaded icon: ``assistants/{assistant_id}/icon<ext>``."""
+    return f"{ASSISTANT_ICON_PREFIX}{assistant_id}/icon{ext}"
 
 
 def _can_read_workflow_schema(name: str, user: User) -> bool:
@@ -68,6 +79,61 @@ def _is_readable_workflow_schema(file_object: FileObject, user: User) -> bool:
     return bool(bucket) and file_object.owner == bucket and _can_read_workflow_schema(file_object.name, user)
 
 
+def _is_readable_assistant_icon(file_object: FileObject, user: User) -> bool:
+    """Rule F: an assistant's entity icon, and only for a user who may read that assistant.
+
+    A sub-assistant of a marketplace (global) assistant counts as readable when the user may read that parent,
+    the same rule ``Assistant.get_by_ids`` applies when it lists the sub-assistants under the parent.
+
+    Icons are written as ``assistants/{assistant_id}/icon<ext>`` (AssistantIconService) under the shared
+    CODEMIE_STORAGE_BUCKET_NAME owner, which also holds workflow schemas and memory snapshots, so the
+    name shape is checked first and everything else is denied.
+    Fails closed: any lookup error denies access rather than surfacing a 500 from the auth path.
+    """
+    bucket = config.CODEMIE_STORAGE_BUCKET_NAME
+    if not bucket or file_object.owner != bucket:
+        return False
+
+    match = _ASSISTANT_ICON_NAME.match(file_object.name)
+    if not match:
+        return False
+
+    assistant_id = match.group(1)
+    try:
+        assistant = Assistant.find_by_id(assistant_id)
+        if assistant is None:
+            return False
+        ability = Ability(user)
+        return ability.can(Action.READ, assistant) or any(
+            ability.can(Action.READ, parent) for parent in Assistant.get_global_parents(assistant_id)
+        )
+    except Exception:
+        logger.warning(f"Assistant icon authorization lookup failed for assistant_id={assistant_id!r}")
+        return False
+
+
+def _is_readable_workflow_icon(file_object: FileObject, user: User) -> bool:
+    """Rule B2: a workflow icon, and only for a workflow this user may read.
+
+    An icon is readable when any workflow referencing its URL is readable by the user, since duplicated
+    workflows share one icon. Lookup failures deny access.
+    """
+    bucket = config.CODEMIE_STORAGE_BUCKET_NAME
+    if (
+        not bucket
+        or file_object.owner != bucket
+        or not WorkflowIconService.is_icon_file(file_object.owner, file_object.name)
+    ):
+        return False
+
+    try:
+        workflows = WorkflowConfig.get_by_icon_url(file_object.to_encoded_url())
+        return any(Ability(user).can(Action.READ, workflow) for workflow in workflows)
+    except Exception:
+        logger.warning(f"Workflow icon authorization lookup failed for name={file_object.name!r}")
+        return False
+
+
 def _owns_workspace_blob(owner: str, user: User, workspace_repo: AgentWorkspaceRepository) -> bool:
     """Rule D: a workspace-prefixed blob whose workspace belongs to the requester."""
     if not owner.startswith(_WORKSPACE_OWNER_PREFIX):
@@ -95,7 +161,7 @@ def _conversation_refers_to_file(conversation: Conversation, file_name_param: st
     the set the recipient was handed URLs for cannot drift apart. That covers both carriers:
     `file_names` entries and inline `sandbox:/v1/files/<token>` references in message text.
     """
-    return any(file_name_param in collect_message_file_tokens(message) for message in (conversation.history or []))
+    return file_name_param in collect_message_file_tokens(conversation.history or [])
 
 
 def _has_share_grant(
@@ -106,10 +172,11 @@ def _has_share_grant(
 ) -> bool:
     """Rule E: the file belongs to a conversation shared with the holder of this token.
 
-    Two carriers are accepted: the token appears in a message's `file_names`, or the blob is
-    registered in the sharer's workspace. The second covers files referenced only by an inline
-    `sandbox:/v1/files/...` URL, including blobs registered by reference under their original
-    owner rather than under the workspace.
+    Two carriers are accepted, both bound to the sharer: the token appears in the conversation's
+    messages AND the blob is owned by the sharer's own user id (legacy `<uuid>_` links), or the
+    blob is registered in the sharer's workspace for the shared conversation (published artifacts,
+    and blobs registered by reference under their original owner). A foreign `workspace-<other>`
+    or foreign user's token pasted into history matches neither.
     """
     if not share_token:
         return False
@@ -122,7 +189,7 @@ def _has_share_grant(
     if not conversation:
         return False
 
-    if _conversation_refers_to_file(conversation, file_name_param):
+    if file_object.owner == shared.shared_by_user_id and _conversation_refers_to_file(conversation, file_name_param):
         return True
 
     workspace = workspace_repo.get_by_conversation_for_user(shared.conversation_id, shared.shared_by_user_id)
@@ -154,8 +221,8 @@ def can_download(
     if owner == user.id:
         return True
 
-    # Rule B: workflow schema, and only for a workflow this user may read.
-    if _is_readable_workflow_schema(file_object, user):
+    # Rule B: workflow schema, or Rule B2: workflow icon - each only for a workflow this user may read.
+    if _is_readable_workflow_schema(file_object, user) or _is_readable_workflow_icon(file_object, user):
         return True
 
     # Rule C: MCP screenshot stored under the shared namespace. Screenshots are normally written
@@ -175,6 +242,10 @@ def can_download(
 
     # Rule D2: source blob referenced by a live row of the requester's own workspace (no source lookup is needed).
     if _references_source_blob(file_object, user, workspace_repo):
+        return True
+
+    # Rule F: entity icon of an assistant this user may read.
+    if _is_readable_assistant_icon(file_object, user):
         return True
 
     # Rule E: share grant.

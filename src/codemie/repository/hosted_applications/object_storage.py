@@ -41,7 +41,7 @@ from uuid import uuid4
 from codemie.configs import logger
 from codemie.core.hosted_applications.errors import HostedApplicationError
 from codemie.hosted_apps_gateway.admission import ContentLimits
-from codemie.repository.hosted_applications.contract import WriterLease
+from codemie.core.lease import LeaseGrant
 from codemie.repository.hosted_applications.filesystem import (
     CONTENT_UNAVAILABLE_MESSAGE,
     STORAGE_UNAVAILABLE_MESSAGE,
@@ -58,8 +58,8 @@ if TYPE_CHECKING:
 # What a cleanup drain lists and removes: object keys, or (key, upload id) pairs of open S3 uploads.
 CleanupItem = str | tuple[str, str]
 
-# One thread per gateway content stream plus headroom for writers, cleanup and the marker.
-OBJECT_THREADS = ContentLimits().total_concurrency + 16
+# One thread per gateway content stream and per original download, plus headroom for writers, cleanup and the marker.
+OBJECT_THREADS = ContentLimits().total_concurrency + ContentLimits().download_concurrency + 16
 OBJECT_EXECUTOR = ThreadPoolExecutor(max_workers=OBJECT_THREADS, thread_name_prefix="hosted-object-storage")
 # Large ranges are read as consecutive GETs of at most this many bytes each.
 WINDOW_BYTES = 8 * 1024 * 1024
@@ -363,7 +363,7 @@ class HostedObjectStorage:
             raise _unavailable("CONTENT_UNAVAILABLE", CONTENT_UNAVAILABLE_MESSAGE, exc) from exc
         # Listings are sorted, so the exact key precedes every longer key that shares it as a prefix.
         if not page or page[0].key != key:
-            raise HostedApplicationError("CONTENT_UNAVAILABLE", CONTENT_UNAVAILABLE_MESSAGE, 503)
+            raise FileNotFoundError(key)
         return page[0].key, page[0].size, page[0].modified
 
     async def read_small(self, key: str, *, maximum: int) -> bytes:
@@ -394,7 +394,7 @@ class HostedObjectStorage:
 
     @asynccontextmanager
     async def writer(
-        self, prefix: str, *, byte_limit: int, object_limit: int, lease: WriterLease | None = None
+        self, prefix: str, *, byte_limit: int, object_limit: int, lease: LeaseGrant | None = None
     ) -> AsyncIterator[MultipartPrefixWriter | FencedPrefixWriter]:
         """A fenced writer on ``prefix``; its exit waits for its calls and removes what it left behind.
 
@@ -537,7 +537,7 @@ class _PrefixWriter:
         prefix: str,
         byte_limit: int,
         object_limit: int,
-        lease: WriterLease | None,
+        lease: LeaseGrant | None,
     ):
         self.storage, self.ops, self.prefix = storage, storage.ops, prefix
         self.byte_limit, self.object_limit = byte_limit, object_limit
@@ -548,7 +548,7 @@ class _PrefixWriter:
         self._idle = asyncio.Event()
         self._idle.set()
 
-    def renew(self, lease: WriterLease) -> None:
+    def renew(self, lease: LeaseGrant) -> None:
         """Keep the latest heartbeat result: the S3 writer signs from it, the GCS writer ignores it."""
         self.lease = lease
 

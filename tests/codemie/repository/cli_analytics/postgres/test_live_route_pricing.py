@@ -51,6 +51,8 @@ from codemie.repository.cli_analytics.vocabulary import EventKind
 from codemie.service.analytics.handlers.cli_analytics_handler import LocalAnalyticsHandler
 from codemie.service.analytics.handlers.coding_agent_pricing import normalize_model
 from codemie.service.llm_service.llm_service import llm_service
+from tests.codemie.repository.cli_analytics.postgres.test_ingestor import _gate
+from tests.codemie.repository.cli_analytics.support.cowork_session import cowork_session
 from tests.codemie.repository.cli_analytics.support.live_rollup_lock import live_rollup_lock
 from tests.codemie.repository.cli_analytics.support.scopes import DETAIL_SCOPE, EXCLUDE_SCOPE
 
@@ -835,11 +837,219 @@ async def test_live_dispatches_on_a_routed_session_are_priced_by_the_route_their
         ("inlineme", [route]),
     ]
     assert sorted((d["label"], d["cost_usd"]) for d in detail["dispatches"]) == [
-        ("command · forkme", pytest.approx(0.0066, abs=1e-12)),  # 2 000 input at 3.3e-06
-        ("command · groupme", pytest.approx(0.0132, abs=1e-12)),  # 4 000 input at 3.3e-06
-        ("command · inlineme", pytest.approx(0.0033, abs=1e-12)),  # 1 000 input at 3.3e-06
         ("session", pytest.approx(0.0231, abs=1e-12)),
+        ("skill · forkme", pytest.approx(0.0066, abs=1e-12)),  # 2 000 input at 3.3e-06
+        ("skill · groupme", pytest.approx(0.0132, abs=1e-12)),  # 4 000 input at 3.3e-06
+        ("skill · inlineme", pytest.approx(0.0033, abs=1e-12)),  # 1 000 input at 3.3e-06
     ]
     assert detail["cost_usd"] == pytest.approx(0.0231, abs=1e-12)
-    commands = [d["cost_usd"] for d in detail["dispatches"] if d["kind"] == "command"]
-    assert sum(commands) == pytest.approx(detail["cost_usd"], abs=1e-12)
+    skills = [d["cost_usd"] for d in detail["dispatches"] if d["kind"] == "skill"]
+    assert sum(skills) == pytest.approx(detail["cost_usd"], abs=1e-12)
+
+
+_SKILL, _COMMAND = 2, 4
+
+
+@pytest.mark.asyncio
+async def test_live_a_slash_started_skill_is_listed_under_skills_only() -> None:
+    """EPMCDME-17201: a name a session ran as a skill (kind 2) is not also one of its slash commands (kind 4 of the
+    rollup, or the summary's `commands`). The exclusion is per session, so a plain command typed in another session
+    under the same name stays, and a command without a skill row in its own session is not lost."""
+    tag = uuid.uuid4().hex[:8]
+    ids = {name: f"test-skill-or-command-{name}-{tag}" for name in ("otel", "summary", "typed_only", "no_hook")}
+    hour = _START.replace(minute=0, second=0, microsecond=0)
+    rollup = [  # (session, kind, name, calls)
+        ("otel", _SKILL, "inlineme", 1),
+        ("otel", _COMMAND, "inlineme", 1),
+        ("otel", _COMMAND, "compact", 2),
+        ("summary", _SKILL, "forkme", 2),
+        ("typed_only", _COMMAND, "inlineme", 1),
+    ]
+    summaries = {"summary": ["forkme", "compact"], "no_hook": ["orphan"]}
+    engine = await _engine()
+    try:
+        async with engine.acquire() as conn:
+            for name, sid in ids.items():
+                commands = summaries.get(name)
+                await conn.execute(
+                    "INSERT INTO session_dims (session_id, started_at, last_event_at, summary_ts, commands, "
+                    "has_activity, last_activity_day) VALUES ($1, $2, $2, $3, $4::jsonb, true, $5)",
+                    sid,
+                    _START,
+                    _START if commands is not None else None,
+                    json.dumps(commands) if commands is not None else None,
+                    _START.date(),  # the window admits a session on its stored last_activity_day
+                )
+            for name, kind, skill_or_command, calls in rollup:
+                await conn.execute(
+                    "INSERT INTO invocations_hourly (hour, session_id, kind, name, calls, success) "
+                    "VALUES ($1, $2, $3, $4, $5, 0)",
+                    hour,
+                    ids[name],
+                    kind,
+                    skill_or_command,
+                    calls,
+                )
+        window = LocalAnalyticsFilter(
+            scope=EXCLUDE_SCOPE, start_dt=_START - timedelta(days=1), end_dt=_START + timedelta(days=1)
+        ).restricted_to(list(ids.values()))
+        reader = PostgresCliAnalyticsReader(engine)
+        counts = {(r["kind"], r["name"]): r["count"] for r in await reader.get_invocations(window)}
+        classes = {(r["kind"], r["key"]) for r in await reader.get_class_lists(window, "invocation")}
+        tools = await LocalAnalyticsHandler(reader).get_tools(window)
+    finally:
+        await _cleanup(engine, list(ids.values()))
+        await engine.close()
+
+    assert counts == {
+        ("skill", "inlineme"): 1,
+        ("skill", "forkme"): 2,
+        ("command", "inlineme"): 1,  # the session that only typed it
+        ("command", "compact"): 3,  # not a skill anywhere: OTel 2 + summary 1
+        ("command", "orphan"): 1,  # no skill row in its own session
+    }
+    assert [(r["name"], r["count"]) for r in tools["skills_invoked"]] == [("forkme", 2), ("inlineme", 1)]
+    assert sorted((r["name"], r["count"]) for r in tools["slash_commands"]) == [
+        ("compact", 3),
+        ("inlineme", 1),
+        ("orphan", 1),
+    ]
+    assert classes == set(counts)
+
+
+_SKILL_TOOL_SPAN_SQL = """
+    INSERT INTO spans
+        (ts, duration_ns, trace_id, span_id, parent_span_id, span_kind, span_name,
+         session_id, tool_name, tool_use_id, skill_name, status_code, resource_id)
+    VALUES ($1, 1000000, $2, $3, $4, 1, 'skill_tool', $5, 'Skill', '', $6, 0, 0)
+"""
+
+
+@pytest.mark.asyncio
+async def test_live_session_skill_count_matches_the_skill_bars_however_each_skill_was_started() -> None:
+    """EPMCDME-17201: one skill started by a slash command and one by the Skill tool are both skill bars, and the
+    Session Detail skill count is the number of those bars; neither shows up as a command."""
+    session_id = f"test-skill-count-vs-bars-{uuid.uuid4().hex[:8]}"
+    at = lambda minute, second=0: _TODAY + timedelta(minutes=minute, seconds=second)  # noqa: E731
+    interaction = _id(f"int-{session_id}")
+    engine = await _engine()
+    try:
+        async with engine.acquire() as conn:
+            await conn.execute(_SESSION_START, _TODAY, session_id)
+            await conn.execute(_INTERACTION_SPAN_SQL, _TODAY, b"t" * 16, interaction, session_id)
+            await conn.execute(
+                _SKILL_TOOL_SPAN_SQL, at(8), b"t" * 16, _id(f"tool-{session_id}"), interaction, session_id, "viatool"
+            )
+        await _ingest(engine, [_dispatch(session_id, at(5), "prompt-slash", "slashme")])
+        await _refresh(engine, _TODAY.date())
+
+        detail = await _detail(engine, session_id, [], {})
+    finally:
+        await _cleanup(engine, [session_id])
+        await engine.close()
+
+    bars = [(d["label"], d["kind"]) for d in detail["dispatches"] if d["kind"] != "session"]
+    assert sorted(bars) == [("skill · slashme", "skill"), ("skill · viatool", "skill")]
+    assert detail["skill_count"] == len(bars) == 2
+
+
+_OPUS_55 = "claude-opus-5-5"
+_OPUS_55_ROUTE = "bedrock/eu.anthropic.claude-opus-5-5"
+_OPUS_55_RATES = (5e-6, 25e-6, 0.5e-6, 6.25e-6, 6.25e-6)
+_OPUS_55_ROUTE_RATES = (3e-6, 15e-6, 0.3e-6, 3.75e-6, 3.75e-6)
+
+
+async def _cowork_figures(
+    engine: AnalyticsPgEngine, sid: str
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], set[str]]:
+    """The session's listed row, its detail, its session_dims row and its cost_daily model names."""
+    day = _TODAY.replace(hour=0)
+    window = LocalAnalyticsFilter(scope=EXCLUDE_SCOPE, start_dt=day, end_dt=day + timedelta(days=1)).restricted_to(
+        [sid]
+    )
+    with _catalog([_entry(_OPUS_55, _OPUS_55_RATES)], {_OPUS_55_ROUTE: _cost(_OPUS_55_ROUTE_RATES)}):
+        handler = LocalAnalyticsHandler(PostgresCliAnalyticsReader(engine))
+        sessions, _, _ = await handler.get_sessions(window, 0, 10, "start_time", None)
+        detail, _, _ = await handler.get_session_detail(sid, scope=DETAIL_SCOPE)
+    (row,) = [s for s in sessions["sessions"] if s["trace_id"] == sid]
+    assert detail is not None
+    async with engine.acquire() as conn:
+        dims = await conn.fetchrow(
+            "SELECT project_name, platform, entrypoint, started_at FROM session_dims WHERE session_id = $1", sid
+        )
+    return row, detail, dict(dims), set(await _model_names(engine, sid))
+
+
+@pytest.mark.asyncio
+async def test_live_a_cowork_session_is_listed_under_its_sender_and_project_and_a_resend_adds_nothing() -> None:
+    """A Claude Desktop Cowork session sends only plugin events, with no email in the payload: it is listed under
+    the sender, with its turns (the auto prompt not counted), tools, lines, subagent, tokens and the cost of a
+    request on a LiteLLM route and a plain one; the same events delivered again change none of it."""
+    # The ingest ledger keeps every record's identity: a fresh session per run keeps a re-run from being a re-send.
+    sid = f"cowork-{uuid.uuid4().hex[:8]}"
+    events = cowork_session(sid, "cowork_project", _TODAY)
+    engine = await _engine()
+    try:
+        ingestor = PostgresTelemetryIngestor(engine, clock=lambda: _TODAY.date())
+        gate = _gate(None, canonical_project="cowork_project")
+        first = await ingestor.ingest_hook_events(events, "cowork.user@example.com", 0, gate=gate)
+        await _refresh(engine, _TODAY.date())
+        before = await _cowork_figures(engine, sid)
+        again = await ingestor.ingest_hook_events(events, "cowork.user@example.com", 0, gate=gate)
+        await _refresh(engine, _TODAY.date())
+        after = await _cowork_figures(engine, sid)
+    finally:
+        await _cleanup(engine, [sid])
+        await engine.close()
+
+    assert (first.accepted, again.accepted) == (16, 0)
+    for row, detail, dims, models in (before, after):
+        assert row["user_email"] == "cowork.user@example.com"
+        assert datetime.fromisoformat(row["start_time"]).date() == _TODAY.date()
+        assert row["turns"] == 2
+        assert row["tool_calls_total"] == 3
+        assert row["api_call_count"] == 2
+        assert (row["input_tokens"], row["output_tokens"]) == (110, 70)
+        assert (row["cache_read_tokens"], row["cache_creation_tokens"]) == (1300, 200)
+        assert row["net_lines"] == 4
+        assert row["cost_available"] is True
+        assert row["cost_usd"] == _money(0.0028)  # route 0.0021 + plain 0.0007
+        assert detail["agent_count"] == 1
+        assert detail["tool_calls_success"] == 3
+        assert detail["harness_name"] == "Claude Code"
+        assert len(_requests(detail)) == 2
+        assert (dims["project_name"], dims["platform"], dims["entrypoint"]) == (
+            "cowork_project",
+            "claude-code",
+            "local-agent",
+        )
+        assert dims["started_at"] is not None
+        assert models == {_OPUS_55_ROUTE, _OPUS_55}
+
+
+@pytest.mark.asyncio
+async def test_live_a_session_without_model_usage_is_a_known_zero_cost_on_list_and_detail() -> None:
+    """A session that only started and took a prompt has no cost_daily row: list and detail report it as a known
+    $0.00 cost, cost_available true (EPMCDME-17138), through the real reader SQL."""
+    # The ingest ledger keeps every record's identity: a fresh session per run keeps a re-run from being a re-send.
+    sid = f"no-usage-{uuid.uuid4().hex[:8]}"
+    no_usage = {"agent.session.start", "agent.prompt.submit"}
+    events = [e for e in cowork_session(sid, "cowork_project", _TODAY) if e["type"] in no_usage][:2]
+    engine = await _engine()
+    try:
+        ingestor = PostgresTelemetryIngestor(engine, clock=lambda: _TODAY.date())
+        await ingestor.ingest_hook_events(
+            events, "no.usage@example.com", 0, gate=_gate(None, canonical_project="cowork_project")
+        )
+        await _refresh(engine, _TODAY.date())
+        row, detail, _, models = await _cowork_figures(engine, sid)
+    finally:
+        await _cleanup(engine, [sid])
+        await engine.close()
+
+    assert [e["type"] for e in events] == ["agent.session.start", "agent.prompt.submit"]
+    assert models == set()
+    assert row["cost_available"] is True
+    assert row["cost_usd"] == 0.0
+    assert detail["cost_available"] is True
+    assert detail["cost_usd"] == 0.0

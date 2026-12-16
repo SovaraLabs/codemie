@@ -12,8 +12,8 @@ authors = [
     "Sviatoslav Likhtarchyk <sviatoslav_likhtarchyk@epam.com>",
 ]
 readme = "README.md"
-include = ["llm-templates/**/*"]
-packages = [{ include = "codemie", from = "src" }, { include = "codemie_tools", from = "src" }]
+include = ["llm-templates/**/*", "src/codemie/templates/email/**/*"]
+packages = [{ include = "codemie", from = "src" }, { include = "codemie_tools", from = "src" }, { include = "codemie_integrations", from = "src" }, { include = "codemie_acs", from = "src" }]
 
 [tool.poetry.dependencies]
 python = ">=3.12,<3.14" # upper limit is required because of youtube-transcript-api from markitdown
@@ -37,7 +37,7 @@ jinja2 = "^3.1.6"
 langchain-anthropic = "1.4.6"
 langchain-aws = "1.4.3"
 langchain-elasticsearch = "1.0.0"
-langchain-google-vertexai = "3.2.3"
+langchain-google-vertexai = "3.2.5"  # EPMCDME-18803: 3.2.3 capped pyarrow <24.0.0; 3.2.5 dropped the cap
 langgraph = "1.2.4"  # Security (EPMCDME-15620): bump to allow langgraph-sdk >=0.4.4 to fix CVE-2026-104873 (sdk <0.4.0 capped by langgraph 1.1.x)
 a2ui-agent-sdk = "0.5.0"
 langgraph-checkpoint = "^4.1.1"  # Security (EPMCDME-15620): langgraph 1.2.x requires checkpoint >=4.1.0 (CVE-2026-104873)
@@ -52,12 +52,13 @@ en-core-web-sm = {url = "https://github.com/explosion/spacy-models/releases/down
 deepdiff = "^8.6.2"
 nats-py = "2.10.0"
 protobuf = ">=5.29.6,<6.0"
+grpcio = ">=1.80.0,<2.0"  # Substrate gRPC client (EPMCDME-17375); same version already locked transitively
 pathspec = "^0.12.1"
 openhands_aci = "0.1.2"
-codemie-enterprise = {version = "2.3.47", source = "codemie-artifact-registry-gcp", optional = true}
+codemie-enterprise = {version = "2.3.50", source = "codemie-artifact-registry-gcp", optional = true}
 #codemie-enterprise = {path = "../codemie-enterprise", develop = true, optional = true}
-# Security (EPMCDME-13446): pin >=2.8.4 to fix CVE-2026-49476, CVE-2026-49477 (HIGH, transitive via beautifulsoup4)
-soupsieve = ">=2.8.4"
+# Security (EPMCDME-17213): pin >=4.0.0 to fix CVE-2026-126190 (HIGH, transitive dependency of beautifulsoup4)
+soupsieve = ">=4.0.0"
 # Security (EPMCDME-13445): pin >=3.3.0 to fix CVE-2026-49851, CVE-2026-59922, CVE-2026-59925, CVE-2026-59928 (HIGH, transitive via nbconvert)
 mistune = ">=3.3.0"
 # Security (EPMCDME-16307): pin >=7.17.2 to fix CVE-2026-114140 (HIGH, transitive dependency)
@@ -81,7 +82,6 @@ langchain-markitdown = "^0.1.8"
 pypandoc-binary = "^1.15"
 cairosvg = {version = "^2.7.1", optional = true}
 codemie-sdk-python = "^0.1.159"
-langchain-anthropic-smart-cache = "^0.2.3"
 wrapt = "^2.1.1"
 orjson = "^3.11.7"
 cachetools = "^6.2.4"
@@ -114,15 +114,22 @@ gitpython = "~3.2.1"  # Security (EPMCDME-16305): pin ~3.2.1 to fix CVE-2026-114
 google-api-python-client = "^2.137.0"
 googlemaps = "^4.10.0"
 httpx = "^0.28.1"
+dnspython = "^2.9.2"
 kubernetes = "^35.0.0"
 jupyter-kernel-gateway = "^3.0.1"
 langchain = "1.3.9"  # Security (EPMCDME-15620): langchain 1.2.x caps langgraph <1.2.0; 1.3.0 is first allowing langgraph 1.2 (CVE-2026-104873)
 langchain-community = "0.4.1"
-langchain-core = "1.4.6"  # Security (EPMCDME-15620): langgraph 1.2.x requires langchain-core >=1.4.0 (CVE-2026-104873)
+langchain-core = "1.4.7"  # Security (EPMCDME-15620): langgraph 1.2.x requires langchain-core >=1.4.0 (CVE-2026-104873); EPMCDME-18803: langchain-google-vertexai 3.2.5 requires >=1.4.7
 langchain-experimental = "0.4.1"
 langchain-google-community = "3.0.5"
 langchain-openai = "^1.2.1"
-litellm = "1.99.2"
+litellm = "1.101.6"  # Security (EPMCDME-16451): >=1.101.3 fixes CVE-2026-114612 (GHSA-7hp6-4w63-5g45)
+# Optional (extra `headroom-sdk`): only needed when HEADROOM_MODE=sdk; the sidecar runs in its own image.
+headroom-ai = {version = "0.40.0", optional = true}
+# Kompress (balanced/aggressive prose compression) in SDK mode: extra `headroom-sdk-ml`.
+transformers = {version = ">=5.5,<6", optional = true}
+onnxruntime = {version = ">=1.24", optional = true}
+huggingface-hub = {version = ">=1.5", optional = true}
 langchain-tavily = "^0.2.13"
 markdownify = "^1.2.0"
 markitdown = {extras = ["all"], version = "^0.1.2"}
@@ -131,6 +138,7 @@ msrest = "0.7.1"
 openapi-schema-pydantic = "^1.2.4"
 packaging = ">=24.0"
 pandas = "^2.2.2"
+pyarrow = "26.0.1"
 Pillow = "^13.0.0"
 psycopg = {extras = ["binary", "pool"], version = "^3.2.9"}
 pydantic = "^2.9.2"
@@ -158,7 +166,7 @@ pymssql = "2.2.11"
 markdown = "^3.8"
 opencv-python-headless = "^4.11.0.86"
 tabulate = "^0.9.0"
-llm-sandbox = {extras = ["k8s"], version = "^0.3.21"}
+llm-sandbox = "^0.3.21"
 redis = "^5.0.0"
 email-validator = "^2.3.0"
 jaraco-context = "^6.1.0"
@@ -190,11 +198,15 @@ starlette = "~1.3.1"  # Security (EPMCDME-12870): pin >=1.3.1 to fix CVE-2026-48
 # Security (EPMCDME-13006): pin ^8.2.1 to fix GHSA-rpj2-4hq8-938g (CWE-502 unsafe YAML deserialization in vcrpy, arbitrary code exec)
 vcrpy = "^8.2.1"
 nemo-switchyard = "^0.2.0"
+# Security (EPMCDME-15794): pin >=2.8.0 to fix CVE-2026-97687, CVE-2026-97689 (GHSA-8988-9cw3-xx77, GHSA-vxq7-64xx-v4gw, HIGH, transitive dependency)
+urllib3 = "^2.8.0"
 
 
 [tool.poetry.extras]
 enterprise = ["codemie-enterprise"]
 pdf-svg = ["cairosvg"]
+headroom-sdk = ["headroom-ai"]
+headroom-sdk-ml = ["headroom-ai", "transformers", "onnxruntime", "huggingface-hub"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.3.1"
@@ -207,6 +219,8 @@ pytest-httpx = "^0.35.0"
 pre-commit = "^3.8.0"
 pip-licenses = "^5.5.0"
 pytest-xdist = "^3.6.1"
+grpcio-tools = ">=1.71.0,<1.72"  # Substrate stub generation (make substrate-stubs); 1.71 is the last line built for protobuf 5
+import-linter = "^2.17"  # import contracts (.importlinter), run by make ruff
 
 [[tool.poetry.source]]
 name = "codemie-artifact-registry-gcp"
@@ -220,7 +234,7 @@ build-backend = "poetry.core.masonry.api"
 [tool.ruff]
 indent-width = 4
 line-length = 120
-exclude = [".agents", ".claude"]
+exclude = [".agents", ".claude", "src/codemie/service/codeminions/sandbox/substrate/ateapi", "src/codemie/clients/codeminions_contract/contract.py"]
 
 [tool.ruff.format]
 quote-style = "preserve"
@@ -250,7 +264,7 @@ ignore = [
 unfixable = ["B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["codemie", "codemie_tools"]
+known-first-party = ["codemie", "codemie_tools", "codemie_acs", "codemie_integrations"]
 
 [tool.ruff.lint.mccabe]
 # Flag errors (`C901`) whenever the complexity level exceeds the value below.
@@ -258,9 +272,12 @@ max-complexity = 16
 
 [tool.ruff.lint.per-file-ignores]
 "plugin_toolkit.py" = ["SIM108"]
+"tests/codemie_acs/conftest.py" = ["E402"]
 "*plugin/generated/*" = ["ALL"]
 "src/external/*" = ["ALL"]
 "src/codemie/clients/provider/client/*" = ["ALL"]
+"src/codemie/service/codeminions/sandbox/substrate/ateapi/*" = ["ALL"]
+"src/codemie/clients/codeminions_contract/contract.py" = ["ALL"]
 "src/codemie_tools/*" = ["B007", "B010", "B020", "B905", "N802", "G201", "F401"]
 
 "tests/*" = ["E501", "SIM117", "B905"]
@@ -302,6 +319,7 @@ allow-only = """
     Apache Software License; MIT License;\
     Apache-2.0;\
     Apache-2.0 AND BSD-2-Clause;\
+    Apache-2.0 AND CNRI-Python;\
     Apache-2.0 AND MIT;\
     Apache-2.0 OR BSD-3-Clause;\
     Apache-2.0 OR MIT;\

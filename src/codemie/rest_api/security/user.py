@@ -19,13 +19,34 @@ from pydantic import BaseModel, Field, computed_field, model_validator
 
 from codemie.core.constants import Environment, DEMO_PROJECT
 from codemie.core.models import UserEntity
-from codemie.configs import config
+from codemie.configs import config, logger
 from codemie.rest_api.security.permissions import is_admin_or_maintainer
 
 DEMO_USER_ROLE = "demo_user"
 
 USER_ID_HEADER = "user-id"
 AUTHORIZATION_HEADER = "Authorization"
+
+
+def same_project_name(a: str | None, b: str | None) -> bool:
+    """True when both names are set and equal ignoring case (EPMCDME-16566, EPMCDME-16625).
+
+    The personal project is named after the email, but the IdP can deliver the email with other
+    casing than the stored one, so a project name must never be compared to an email exactly.
+    """
+    return bool(a) and bool(b) and a.casefold() == b.casefold()
+
+
+def _pick_member(names: set[str], candidate: str, email: str | None) -> str | None:
+    """Return the member project equal to candidate ignoring case, or None.
+
+    When several match, the one that is not exactly the email wins: the exact-email name can only
+    be an orphan membership created before EPMCDME-16566, while the real project keeps its own casing.
+    """
+    matches = sorted(name for name in names if same_project_name(name, candidate))
+    if not matches:
+        return None
+    return next((name for name in matches if name != email), matches[0])
 
 
 def resolve_default_project(project_names: Iterable[str], stored_default: str | None, email: str | None) -> str | None:
@@ -35,14 +56,17 @@ def resolve_default_project(project_names: Iterable[str], stored_default: str | 
     unbound spend on the personal budget, and the first project by name is the last resort.
     The fallback is never persisted, so every reader must derive it here: the UI then always
     shows exactly one default and runtime routing follows what it shows (EPMCDME-15738).
+    Names match ignoring case and resolve to the real member project (EPMCDME-16566).
     """
-    if stored_default:
-        return stored_default
     names = set(project_names)
+    if stored_default:
+        return _pick_member(names, stored_default, email) or stored_default
     if not names:
         return None
-    if email and email in names:
-        return email
+    if email:
+        personal = _pick_member(names, email, email)
+        if personal:
+            return personal
     return min(names)
 
 
@@ -79,12 +103,7 @@ def _mask_email(value: str | None) -> str | None:
 
 
 class User(BaseModel):
-    """User model for authentication context
-
-    This model is populated from:
-    - IDP JWT claims when ENABLE_USER_MANAGEMENT=False
-    - Database tables when ENABLE_USER_MANAGEMENT=True
-    """
+    """User model for authentication context, populated from the database tables."""
 
     id: str
     username: str = ""
@@ -100,7 +119,7 @@ class User(BaseModel):
     is_admin: bool = Field(default=False)
     is_maintainer: bool = Field(default=False)
     is_auditor: bool = Field(default=False)
-    project_limit: int | None = Field(default=None)  # NULL = unlimited (admins); set from DB when flag ON
+    project_limit: int | None = Field(default=None)
     auth_token: str | None = Field(None, exclude=True)
     # Client-scoped OAuth2 access token (e.g. BFF client-credentials). Never a user token.
     client_access_token: str | None = Field(None, exclude=True)
@@ -112,15 +131,10 @@ class User(BaseModel):
         """Resolve is_admin at construction time.
 
         - ENV=local: Always True (dev override)
-        - ENABLE_USER_MANAGEMENT=False: Legacy IDP role-based
-        - ENABLE_USER_MANAGEMENT=True: Value passed from DB at construction
+        - Otherwise: Value passed from DB at construction
         """
         if Environment.LOCAL.value == config.ENV:
             self.is_admin = True
-        elif not config.ENABLE_USER_MANAGEMENT:
-            self.is_admin = (bool(config.ADMIN_USER_ID) and self.id == config.ADMIN_USER_ID) or (
-                config.ADMIN_ROLE_NAME in self.roles
-            )
 
         if self.is_maintainer:
             self.is_admin = True
@@ -161,6 +175,10 @@ class User(BaseModel):
         """Check if user is external (temporary marketplace user)"""
         return self.user_type == config.EXTERNAL_USER_TYPE
 
+    def effective_default_project(self) -> str | None:
+        """The default project the UI shows and budget attribution tries first, or None without projects."""
+        return resolve_default_project(self.project_names, self.default_project, self.email)
+
     @property
     def current_project(self) -> str:
         return resolve_default_project(self.project_names, self.default_project, self.email) or DEMO_PROJECT
@@ -173,6 +191,18 @@ class User(BaseModel):
 
     def as_user_model(self) -> UserEntity:
         return UserEntity(user_id=self.id, name=self.name, username=self.username)
+
+
+def stand_in_user(user_id: str, *, component: str, auth_token: str | None = None) -> User:
+    """A user known only by id: no memberships and no project-admin rights (EPMCDME-16625 AR-3).
+
+    The model's ``['demo']`` default would count as a membership and bill the run to "demo"; without memberships
+    budget attribution charges the personal budget.
+    """
+    logger.info(f"budget_event=stand_in_owner component={component} user_id={user_id!r}")
+    return User(
+        id=user_id, username=user_id, name=user_id, project_names=[], admin_project_names=[], auth_token=auth_token
+    )
 
 
 class UserContext(BaseModel):

@@ -18,6 +18,7 @@ import re
 import unicodedata
 from urllib.parse import unquote_to_bytes
 
+from codemie.core.hosted_applications.content_policy import RESERVED_PREFIX
 from codemie.core.hosted_applications.errors import HostedApplicationError
 
 _WINDOWS_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
@@ -37,7 +38,7 @@ def canonical_artifact_path(value: str) -> str:
         or any(unicodedata.category(c).startswith("C") for c in value)
         or unicodedata.normalize("NFC", value) != value
         or any(part in ("", ".", "..") or part.endswith((".", " ")) or _WINDOWS_RESERVED.match(part) for part in parts)
-        or parts[0].casefold() == "_platform"
+        or parts[0].casefold() == RESERVED_PREFIX
     ):
         raise HostedApplicationError("INVALID_ARCHIVE_PATH", "Artifact contains an unsafe or noncanonical path")
     return value
@@ -46,20 +47,21 @@ def canonical_artifact_path(value: str) -> str:
 def strip_root_path(raw_path: bytes, root_path: str) -> bytes:
     """Remove the ASGI mount prefix that servers prepend to ``raw_path`` (uvicorn ``--root-path``).
 
-    Only a whole leading segment is removed; a ``raw_path`` without the prefix is returned
-    unchanged because some servers do not prepend it. Non-ASCII roots cannot match a raw path.
+    Mirrors ``starlette.routing.get_route_path``: the root is removed only when a slash follows it,
+    so a slash-ended root (``/api/`` or ``/``), which uvicorn joins as ``/api//x``, leaves ``/x``.
+    A ``raw_path`` without the prefix is returned unchanged because some servers do not prepend it.
+    Non-ASCII roots cannot match a raw path.
     """
-    prefix = root_path.rstrip("/")
-    if not prefix:
+    if not root_path:
         return raw_path
     try:
-        encoded = prefix.encode("ascii")
+        prefix = root_path.encode("ascii")
     except UnicodeError:
         return raw_path
-    if raw_path == encoded:
+    if raw_path == prefix:
         return b"/"
-    if raw_path.startswith(encoded + b"/"):
-        return raw_path[len(encoded) :]
+    if raw_path.startswith(prefix) and raw_path[len(prefix) : len(prefix) + 1] == b"/":
+        return raw_path[len(prefix) :]
     return raw_path
 
 
@@ -77,6 +79,24 @@ def decode_content_path(raw_path: bytes) -> str:
         return canonical_artifact_path(path) + ("/" if trailing else "")
     except (ValueError, HostedApplicationError) as exc:
         raise HostedApplicationError("FILE_NOT_FOUND", "File unavailable", 404) from exc
+
+
+def local_target(raw_path: bytes, query: bytes) -> str:
+    """The one rule for a page inside a version: ``raw_path`` plus ``?query`` as sent, if the gateway serves it.
+
+    The path is decoded once by ``decode_content_path`` (no ``.``/``..`` or empty segments, no encoded
+    slash, backslash or NUL, never ``_platform``), else ``FILE_NOT_FOUND`` 404. The raw path is at most
+    4096 bytes and the query at most 8192 ASCII bytes without control characters, else
+    ``CONTENT_UNAVAILABLE`` 400. Nothing is repaired or re-encoded. Used by the content gateway for every
+    request and by the launch for its path.
+    """
+    decode_content_path(raw_path)
+    if len(raw_path) > 4096 or len(query) > 8192 or any(c < 32 or c == 127 for c in query):
+        raise HostedApplicationError("CONTENT_UNAVAILABLE", "Application unavailable", 400)
+    try:
+        return raw_path.decode("ascii") + ("?" + query.decode("ascii") if query else "")
+    except UnicodeError as exc:
+        raise HostedApplicationError("CONTENT_UNAVAILABLE", "Application unavailable", 400) from exc
 
 
 def normalize_name(value: str, maximum: int = 160) -> tuple[str, str]:

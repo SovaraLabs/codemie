@@ -27,6 +27,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.codemie.repository.cli_analytics.support.bounded import bounded_to_itself
+from tests.codemie.repository.cli_analytics.support.grouped_money import fake_cost_money, without_buckets
 from codemie.configs.llm_config import CostConfig
 from codemie.repository.cli_analytics.filters import LocalAnalyticsFilter
 from codemie.repository.cli_analytics.scope import ViewerScope
@@ -106,7 +108,15 @@ def _handler() -> LocalAnalyticsHandler:
     repo.get_session_funding_costs = AsyncMock(return_value=[])  # the funding buckets of main (EPMCDME-16849)
     for name, rows in _READS.items():
         setattr(repo, name, AsyncMock(return_value=rows))
-    return LocalAnalyticsHandler(repo)
+    repo.get_cost_models = AsyncMock(return_value=[])
+    sessions = {sid: u["developer_name"] for u in _READS["get_cost_by_user"] for sid in u["session_ids"]}
+    priced = fake_cost_money(_MODEL_ROWS, sessions)
+
+    async def spend_money(f, rates, buckets=True):  # the baseline had no estimate-bucket rows: only the spend groupings
+        return without_buckets(await priced(f, rates))
+
+    repo.get_cost_money = spend_money
+    return LocalAnalyticsHandler(bounded_to_itself(repo))
 
 
 def _catalog():
@@ -139,6 +149,11 @@ async def outputs() -> dict:
         handler = _handler()
         cost, cost_pricer = await handler.get_cost(_filter())
         efficiency, efficiency_pricer = await handler.get_efficiency(_filter())
+    # Pricing fields are additive and covered by test_cli_analytics_row_pricing; compare the existing contract here.
+    for rows in ([cost["kpis"]], cost["cost_by_user"], cost["cost_by_model"]):
+        for row in rows:
+            for key in ("cost_incomplete", "unpriced_models", "cost_unknown"):
+                row.pop(key)
     result = {
         "cost": cost,
         "cost_unpriced": cost_pricer.unpriced,

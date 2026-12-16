@@ -128,7 +128,9 @@ def test_pending_tool_call_columns(monkeypatch):
         "thoughts",
         "payload",
     }
-    assert set(ConversationPendingToolCallRow.__table__.c.keys()) == set(columns)
+    # 5c2f8a1d7e94 moves the calls into conversation_decisions (``group_id`` comes; ``items`` stays for the previous
+    # release until TO-DO-DROP-ITEMS)
+    assert set(ConversationPendingToolCallRow.__table__.c.keys()) == set(columns) | {"group_id"}
     assert "saved" not in columns
     assert "run_id" not in columns
     assert "claimed_at" not in columns

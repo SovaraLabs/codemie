@@ -14,11 +14,11 @@
 
 import logging
 from pathlib import Path
-from typing import ClassVar, Literal, Self
+from typing import Any, ClassVar, Literal, Self
 
 from apscheduler.triggers.cron import CronTrigger
 from dotenv import load_dotenv
-from pydantic import BaseModel, Field, computed_field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, Field, computed_field, field_validator, model_validator
 from pydantic_settings import SettingsConfigDict, BaseSettings
 
 
@@ -93,6 +93,9 @@ class Config(BaseSettings):
 
     PG_URL: str = ""
     PG_POOL_SIZE: int = 10
+    # Connections the application pool may open above PG_POOL_SIZE (SQLAlchemy's default, now set explicitly so the
+    # integration gateway's pool budget reads the same value).
+    PG_MAX_OVERFLOW: int = Field(default=10, ge=0)
     DEFAULT_DB_SCHEMA: str = "codemie"
 
     # Hosted applications (EPMCDME-16001): static web apps that users upload and open from a separate
@@ -117,8 +120,115 @@ class Config(BaseSettings):
     # The private validator service (loopback in local development) and its key (at least 32 characters).
     HOSTED_APPS_VALIDATOR_URL: str = "http://127.0.0.1:8091"
     HOSTED_APPS_VALIDATOR_KEY: str = ""
+    # DNS TXT record with the newest ClamAV daily signature version. The API checks it itself before it accepts a
+    # validation done with signatures past the policy age; empty accepts no such validation.
+    HOSTED_APPS_CLAMAV_UPSTREAM_RECORD: str = "current.cvd.clamav.net"
     # Storage per owner: every retained version, covers and uploads in progress.
     HOSTED_APPS_QUOTA_BYTES: int = Field(default=2147483648, ge=1048576)
+
+    # CodeMinions sessions (EPMCDME-17375). The sandbox provider reads its own settings, not Config.
+    # Sandbox provider that runs the sessions; empty means the default provider. An unknown name keeps CodeMinions
+    # unavailable with a reason naming this setting.
+    CODEMINIONS_SANDBOX_PROVIDER: str = ""
+
+    # Integration gateway internal listener (EPMCDME-17376): mTLS ext_authz endpoint for agentgateway.
+    # An empty host or port 0 keeps the listener stopped.
+    INTEGRATION_GATEWAY_LISTENER_HOST: str = ""
+    INTEGRATION_GATEWAY_LISTENER_PORT: int = Field(default=0, ge=0, le=65535)
+    # Server certificate and key bundle (PEM) and the CA that signs the gateway's client certificate.
+    INTEGRATION_GATEWAY_TLS_BUNDLE_PATH: str = ""
+    INTEGRATION_GATEWAY_CLIENT_CA_PATH: str = ""
+    # JSON list of {kind, issuer, jwks_uri|discovery_url} caller issuers; must not overlap JWKS_TRUSTED_ISSUERS.
+    INTEGRATION_GATEWAY_CALLER_ISSUERS: str = ""
+    # PEM CA bundle for the caller issuers' discovery and JWKS fetches. It replaces the default roots, so public roots
+    # must be in the file if any issuer needs them. Read once at gateway start; empty means the default trust store.
+    INTEGRATION_GATEWAY_CALLER_CA_PATH: str = ""
+    # Concurrent decisions allowed. A decision uses at most one application-pool connection at a time (an approved
+    # write: one app-pool plus one audit-pool connection). The gateway's app-pool budget (decisions, decision notes
+    # and the fast lane's database workers) is `integration_gateway_app.app_pool_budget`; the listener warns when it
+    # is not below PG_POOL_SIZE plus the pool's overflow.
+    INTEGRATION_GATEWAY_MAX_IN_FLIGHT: int = Field(default=8, ge=1)
+    # Concurrent fast-lane decisions (requests on a public host, customer config `public_host_groups`), a bound of their
+    # own. A request finding the lane full waits up to INTEGRATION_GATEWAY_FAST_WAIT_MS for a slot, counted in the
+    # decision budget, then gets 503; 0 refuses at once.
+    INTEGRATION_GATEWAY_FAST_MAX_IN_FLIGHT: int = Field(default=64, ge=1)
+    INTEGRATION_GATEWAY_FAST_WAIT_MS: int = Field(default=200, ge=0)
+    # Concurrent LLM calls on the gateway listener, streams included. The default is the LiteLLM proxy HTTP client's
+    # own connection limit (httpx default max_connections=100, `enterprise.litellm.client`). An LLM call uses the app
+    # pool only for short pre-stream checks, never during the stream, so this is not part of the app-pool budget. The
+    # 503 a call gets past the bound is overload protection only, not a working limit.
+    INTEGRATION_GATEWAY_LLM_MAX_IN_FLIGHT: int = Field(default=100, ge=1)
+    # Days to keep gateway audit rows; 0 keeps them forever.
+    INTEGRATION_GATEWAY_AUDIT_RETENTION_DAYS: int = Field(default=365, ge=0, le=36500)
+    # Days to keep fast-lane audit rows; 0 keeps them forever. It may not keep them longer than a non-zero
+    # INTEGRATION_GATEWAY_AUDIT_RETENTION_DAYS; left unset, it is lowered to that value when that one is shorter.
+    INTEGRATION_GATEWAY_FAST_AUDIT_RETENTION_DAYS: int = Field(default=30, ge=0, le=36500)
+    # Deadline in seconds for one snapshot step before another caller may take it over.
+    CODEMINIONS_SNAPSHOT_STEP_DEADLINE_S: int = 300
+    # Seconds a snapshot is kept for restore, continue and fork after it is taken (7 days).
+    CODEMINIONS_RETENTION_S: int = 604800
+    # Seconds a session may stay starting before it is failed (provisional).
+    CODEMINIONS_START_DEADLINE_S: int = 1800
+    # Seconds the host may take to load the agent (start it and have it answer) before the start fails; sent as
+    # ``agent_load_timeout_s`` in ``session.start``. 1 to 3600; another value is replaced by 900 with a warning.
+    CODEMINIONS_AGENT_LOAD_TIMEOUT_S: int = 900
+    # Seconds a session may stay resuming before it is failed.
+    CODEMINIONS_RESUME_DEADLINE_S: int = Field(default=900, ge=1)
+    # Seconds a session in work may see no user or agent activity before it is suspended; 0 or less disables it.
+    CODEMINIONS_IDLE_S: int = 900
+    # Seconds between passes of the reconciliation loop.
+    CODEMINIONS_RECONCILE_INTERVAL_S: int = 60
+    # Seconds an actor or snapshot tag without a record is left alone before it counts as an orphan.
+    CODEMINIONS_ORPHAN_GRACE_S: int = 600
+    # Delete orphans (True) or only report them (False, the default).
+    # Precondition for True: exactly one CodeMie database owns the sandbox scope. Actor names carry no installation
+    # identity, so the brake does not protect a second installation sharing it: that installation's actors would
+    # look like orphans and be deleted. Single-database installations must set CODEMINIONS_ORPHAN_DELETE=true
+    # to keep orphan cleanup.
+    CODEMINIONS_ORPHAN_DELETE: bool = False
+    # Most orphans one pass may delete; more than this stops the pass as suspicious.
+    CODEMINIONS_ORPHAN_BRAKE: int = 10
+    # Seconds an owner lease lives without renewal, and the seconds between renewals and supervisor passes.
+    CODEMINIONS_OWNER_TTL_S: int = 15
+    CODEMINIONS_OWNER_RENEW_S: int = 5
+    # Seconds shutdown waits for background snapshot steps before cancelling them. The whole stop budget (this drain
+    # + 2 x CODEMINIONS_OWNER_RENEW_S + hosted-apps stop + uvicorn drain + the default-executor join of cancelled
+    # steps' writes, each up to the pool timeout) must fit the pod grace period (~30 s by default); lower this
+    # (15 is safer) until the real budget is measured.
+    CODEMINIONS_SHUTDOWN_DRAIN_S: float = 20
+    # Seconds the chat Stop (POST /v1/conversations/{id}/stop) waits for the session stop, its admission settle and
+    # any sandbox delete or replace they start. Past it the request answers success (the stop intent is recorded) and
+    # the stop finishes as a tracked background snapshot step.
+    CODEMINIONS_CHAT_STOP_DEADLINE_S: float = 10
+    # How long the answer to a question a session fell asleep on waits for the woken host to ask it again; past it the
+    # answer goes as a message (the host's queue then runs it after the turn).
+    CODEMINIONS_CHAT_WAKE_ANSWER_DEADLINE_S: float = 30
+    CODEMINIONS_OWNER_SUPERVISOR_PERIOD_S: int = 5
+    # Most sessions one process owns at once (measured polls stay below this; the router pool is 200).
+    CODEMINIONS_OWNER_MAX_SESSIONS: int = 40
+    # Attempts to route one stored event to its hook before it is parked.
+    CODEMINIONS_OWNER_ROUTE_MAX_ATTEMPTS: int = 5
+    # Most events requested in one page from the channel.
+    CODEMINIONS_EVENTS_PAGE_MAX: int = 200
+    # Most live (non-terminal) sessions one user may hold at once through the user API.
+    CODEMINIONS_USER_LIVE_MAX: int = 3
+    # Seconds between polls of the stored events by the user event stream.
+    CODEMINIONS_EVENTS_POLL_S: float = 0.5
+    # Most stored events one user event-stream scan reads.
+    CODEMINIONS_EVENTS_SCAN_MAX: int = 1000
+    # E4 egress of session.start: the gateway base URL (listener A-int) and the LLM base URL (listener A-llm).
+    # Both are required; a session start is refused (503) while either is unset. `https` in production.
+    # Changing either URL or its scheme strands sessions continued or restored within CODEMINIONS_RETENTION_S; start
+    # them anew.
+    CODEMINIONS_GATEWAY_BASE_URL: str = ""
+    # `https` in production. Changing either URL or its scheme strands sessions continued or restored within
+    # CODEMINIONS_RETENTION_S; start them anew.
+    CODEMINIONS_LLM_BASE_URL: str = ""
+    # `http` egress URLs only on a stand whose sandbox-to-gateway network is private; production keeps it off. With it
+    # off, start, continue and restore answer 503 for an `http` URL and an error is logged at startup.
+    # Release note: the stand sets the new allow-http setting before this build reaches it, and only where the
+    # sandbox-to-gateway network is private to the stand; production leaves it off and uses `https` URLs.
+    CODEMINIONS_ALLOW_HTTP_EGRESS: bool = False
 
     # Database batch operation limits
     # PostgreSQL has two relevant limits:
@@ -154,6 +264,9 @@ class Config(BaseSettings):
     LEADERBOARD_FRAMEWORK_METADATA_PATH: Path = (
         Path(__file__).absolute().parents[3] / "config/leaderboard/framework_metadata.yaml"
     )
+    # PEM used to authenticate Control Plane and encrypt its integration credentials.
+    CONTROL_PLANE_PUBLIC_KEY_PATH: Path | None = None
+
     AUTHORIZED_APPS_CONFIG_DIR: Path = Path(__file__).absolute().parents[3] / "config/authorized_applications"
     # Domains permitted to host authorized-application public_key_url JWKS/keys.
     # A URL host matches if it equals a listed domain or is a subdomain of one.
@@ -179,6 +292,11 @@ class Config(BaseSettings):
     # file's content (and, for ZIP archives, up to _ZIP_MAX_UNCOMPRESSED_BYTES of decompressed
     # content) resident in memory, so raising this trades peak RSS for upload throughput.
     FILE_DATASOURCE_UPLOAD_MAX_WORKERS: int = Field(default=3, gt=0)
+    # Concurrent workers used to build subagent executors (custom and built-in) for ONE chat request.
+    # Scope is per call, not global. 1 = serial. Each in-flight child build can load toolkits and start
+    # MCP server subprocesses, so many simultaneous chats multiply to chats x workers concurrent builds
+    # and can exhaust processes, the DB pool and MCP server limits. Lower it on constrained deployments.
+    SUBAGENT_BUILD_MAX_WORKERS: int = Field(default=4, gt=0)
     IMAGE_INDEXING_MAX_SIZE_BYTES: int = 10 * 1024 * 1024  # 10 MB
     JIRA_COPY_MAX_ATTACHMENT_BYTES: int = -1
     JIRA_COPY_MAX_ATTACHMENTS: int = -1
@@ -237,6 +355,14 @@ class Config(BaseSettings):
     CLI_ANALYTICS_PG_URL: str = ""
     CLI_ANALYTICS_PG_SCHEMA: str = Field(default="codemie_analytics", pattern=r"^[a-z_][a-z0-9_]{0,62}$")
     CLI_ANALYTICS_PG_POOL_SIZE: int = Field(default=8, ge=1)  # dedicated pool, never the application pool
+    # Pool connections only ingest may take, and the connections each other lane may hold at once: heavy and light
+    # dashboard requests, and the background jobs. Unset lanes default to heavy 3, light 2 and jobs 1 (less in a
+    # small pool; a reserve that would leave no connection is cut to pool size minus 1); lanes set explicitly must add
+    # up to at most pool size minus reserve, or the storage settings are refused.
+    CLI_ANALYTICS_PG_INGEST_RESERVE: int = Field(default=2, ge=0)
+    CLI_ANALYTICS_PG_HEAVY_SLOTS: int | None = Field(default=None, ge=1)
+    CLI_ANALYTICS_PG_LIGHT_SLOTS: int | None = Field(default=None, ge=1)
+    CLI_ANALYTICS_PG_JOBS_SLOTS: int | None = Field(default=None, ge=1)
     CLI_ANALYTICS_PG_STATEMENT_TIMEOUT_MS: int = Field(default=30_000, ge=1)
     CLI_ANALYTICS_PG_WORK_MEM: str = Field(default="32MB", pattern=r"^[0-9]+(kB|MB|GB)$")
     # An ingest request that cannot get a connection this fast gets 503 (the plugin retries)
@@ -260,8 +386,35 @@ class Config(BaseSettings):
     CLI_ANALYTICS_ROLLUP_BATCH_SIZE: int = Field(default=5_000, ge=1)
     CLI_ANALYTICS_PARTITION_PREMAKE_WEEKS: int = Field(default=4, ge=1)
     CLI_ANALYTICS_MAINTENANCE_INTERVAL_MINUTES: int = Field(default=60, ge=1)
-    # Rollout switch: advertise publication contract "1" in the classification policy so plugins may send it.
-    CLI_ANALYTICS_PUBLICATION_CONTRACTS_ENABLED: bool = False
+    # The Sessions list reads the stored sort keys unless more than this many sessions of the whole table lack a usable
+    # stamp (the count is not bounded by the request's window); above it the request runs the per-session statements
+    # over the whole window.
+    CLI_ANALYTICS_SORT_KEYS_S_CAP: int = Field(default=5_000, ge=0)
+    # Wall-clock budget of one dashboard request (/overview, /efficiency, /repositories, /tools, /users, /user-charts,
+    # /cost), below the 600 s proxy-read-timeout.
+    CLI_ANALYTICS_DASHBOARD_REQUEST_BUDGET_S: float = Field(default=540, gt=0)
+    # Dashboard requests (the same seven routes) one pod runs at once; each holds a pooled connection for its whole
+    # run, so the rest queue (the wait counts against the budget). 0: the lanes at their sizes. A value
+    # above a lane's size is cut to it; it caps each lane, not their sum.
+    CLI_ANALYTICS_DASHBOARD_MAX_CONCURRENT: int = Field(default=0, ge=0)
+    # Seconds a dashboard request waits for its lane's slot and for a share of the pool before it gives up with a 504
+    # (the pod is busy). A wait for a pooled connection of a store that cannot be reached stays a 503.
+    CLI_ANALYTICS_DASHBOARD_ACQUIRE_TIMEOUT_S: float = Field(default=30, gt=0)
+    # Seconds a /users, /user-charts or /cost answer is reused by the pod that computed it (identical requests that
+    # arrive meanwhile share one computation). The default is the rollup refresh interval. 0 turns the cache off.
+    CLI_ANALYTICS_DASHBOARD_CACHE_TTL_S: float = Field(default=30, ge=0)
+    # The per-user start-day rollup that serves /users and /user-charts in seconds (EPMCDME-17051): a job keeps one
+    # row per session start day and developer current, and a request whose filters it can express reads it instead
+    # of pricing every session of the window; anything else, and any day it does not hold, takes the live statements.
+    CLI_ANALYTICS_USER_ROLLUP_ENABLED: bool = True
+    CLI_ANALYTICS_USER_ROLLUP_INTERVAL_S: int = Field(default=30, ge=5)
+    CLI_ANALYTICS_USER_ROLLUP_DAYS: int = Field(default=90, ge=1)
+    CLI_ANALYTICS_USER_ROLLUP_RUN_S: float = Field(default=25.0, gt=0)
+    # A day whose sessions changed is rebuilt at most this often (a past day, ten times as rarely).
+    CLI_ANALYTICS_USER_ROLLUP_MIN_REBUILD_S: int = Field(default=120, ge=0)
+    # Seconds between refreshes of the rollup answer for the last 7 and 30 days in memory (only while the rollup is in
+    # use); 0 turns the warm-up off.
+    CLI_ANALYTICS_USER_ROLLUP_WARM_S: int = Field(default=60, ge=0)
 
     INDEXES_PERMITTED_FOR_SEARCH: list[str] = [
         KZ_USERS_INDEX,
@@ -276,14 +429,16 @@ class Config(BaseSettings):
     KEYCLOAK_LOGOUT_URL: str = ""
     ADMIN_USER_ID: str = ""
     TEAMS_SERVICE_ACCOUNT_ID: str = "codemie-teams-bot"
+    # User name of the one service account allowed to call /v1/idp-sync/ (and nothing else), e.g.
+    # service-account-<client-id>. The caller must also have user_type=service_account.
+    # Empty = API closed for everyone.
+    IDP_SYNC_SERVICE_ACCOUNT_USERNAME: str = ""
     ADMIN_ROLE_NAME: str = "admin"
 
     # ===========================================
-    # User Management Feature Flag
+    # User Management
     # ===========================================
-    ENABLE_USER_MANAGEMENT: bool = False  # Master switch for new user management system
-
-    USER_PROJECT_LIMIT: int = 3  # Max number of shared projects per user (enforced when ENABLE_USER_MANAGEMENT=True)
+    USER_PROJECT_LIMIT: int = 3  # Max number of shared projects per user
     COST_CENTER_NAME_PATTERN: str = r"^[a-z0-9]+-[a-z0-9]+$"
 
     # ===========================================
@@ -300,7 +455,10 @@ class Config(BaseSettings):
     # ===========================================
     # Keycloak Migration
     # ===========================================
-    # Only active when IDP_PROVIDER="keycloak" AND ENABLE_USER_MANAGEMENT=True
+    # The identity provider owns users, platform admin and project membership, and a sync job writes them through
+    # the management API.
+    IDP_MANAGED_ENABLED: bool = False
+
     KEYCLOAK_MIGRATION_ENABLED: bool = False
     KEYCLOAK_ADMIN_URL: str = ""  # e.g. https://keycloak.example.com
     KEYCLOAK_ADMIN_REALM: str = ""  # realm to migrate, e.g. "codemie"
@@ -367,7 +525,7 @@ class Config(BaseSettings):
     EMAIL_SMTP_USERNAME: str = ""
     EMAIL_SMTP_PASSWORD: str = ""
     EMAIL_FROM_ADDRESS: str = ""
-    EMAIL_FROM_NAME: str = "CodeMie"
+    EMAIL_FROM_NAME: str = ""
     EMAIL_USE_TLS: bool = True
     FRONTEND_URL: str = "http://localhost:5173"  # For email links
 
@@ -413,6 +571,8 @@ class Config(BaseSettings):
     STALE_INDEXING_WATCHDOG_ENABLED: bool = False
     SCHEDULER_PROMPT_SIZE_LIMIT: int = 4000
     CRON_SCHEDULER_MAX_WORKERS: int = 20
+    SCHEDULER_RUN_QUEUED_TIMEOUT: int = 900  # seconds; unclaimed manual run is failed after this
+    SCHEDULER_RUN_MAX_DURATION: int = 21600  # seconds; any running run is failed after this
 
     ACTIVITY_EVENTS_ENABLED: bool = False
     ACTIVITY_EVENTS_RETENTION_DAYS: int = 90
@@ -488,6 +648,7 @@ class Config(BaseSettings):
     CODEMIE_EXPORT_ROOT: str = "/app"
     THREAD_POOL_MAX_WORKERS: int = 20
     ASSISTANT_THREAD_POOL_MAX_WORKERS: int = 60
+    ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS: int = Field(default=32, ge=1, le=256)
     CODEMIE_STORAGE_BUCKET_NAME: str = "codemie-global-storage"
     AZURE_SPEECH_REGION: str = ""
     AZURE_SPEECH_SERVICE_KEY: str = ""
@@ -630,6 +791,10 @@ class Config(BaseSettings):
     WORKSPACE_SCRIPT_TOOL_CALLS_MAX_CONCURRENT: int = 10
     # Gives a call's place back after this long, even if the call is still running (see ToolRunGate).
     WORKSPACE_SCRIPT_TOOL_CALL_MAX_HOLD_SECONDS: float = 480.0
+    # Most files one workspace "download all" archive may hold; more is refused with 413.
+    WORKSPACE_DOWNLOAD_MAX_FILES: int = 200
+    # Most uncompressed bytes one workspace "download all" archive may hold (100 MiB); more is refused with 413.
+    WORKSPACE_DOWNLOAD_MAX_BYTES: int = 104857600
 
     # Cache configuration for MCP toolkit instances
     MCP_TOOLKIT_SERVICE_CACHE_SIZE: int = 100
@@ -664,6 +829,20 @@ class Config(BaseSettings):
     # Sub-workflow pool settings
     SUBWORKFLOW_POOL_MAX_SIZE: int = 5
     SUBWORKFLOW_POOL_WARMUP_INTERVAL_SECONDS: int = 60
+
+    # Headroom context compression (sidecar). The compression call is blocking (sync) and its cost is
+    # paid on every model call; HEADROOM_TIMEOUT_SECONDS bounds it.
+    # HEADROOM_MODE selects the backend: "off", "sdk" (in-process, optional `headroom-sdk` extra) or "sidecar".
+    HEADROOM_MODE: Literal["off", "sdk", "sidecar"] = "off"
+    # SDK mode only: let the in-process SDK download the Kompress model (default HEADROOM_OFFLINE=0 instead of 1).
+    HEADROOM_SDK_ALLOW_MODEL_DOWNLOAD: bool = False
+    HEADROOM_SIDECAR_URL: str = "http://localhost:8787"
+    HEADROOM_PROXY_TOKEN: str = ""  # Secret: never log this value
+    HEADROOM_TIMEOUT_SECONDS: int = 10
+    HEADROOM_MIN_TOKENS: int = 1000
+    # Kompress keep fraction: lower = more aggressive compression.
+    # Has an effect only where the ML compressor runs.
+    HEADROOM_AGGRESSIVE_TARGET_RATIO: float = 0.2
 
     # AMNA-AIRN feature flags
     AMNA_AIRN_PRECREATE_WORKFLOWS: bool = False
@@ -756,7 +935,8 @@ class Config(BaseSettings):
     LLM_PROXY_BUDGET_CHECK_ENABLED: bool = False
     LLM_PROXY_BUDGET_RECONCILIATION_ENABLED: bool = False  # Run budget reconciliation after app readiness
     LLM_PROXY_BUDGET_RECONCILIATION_TIMEOUT_SECONDS: int = 600  # Timeout for a single reconciliation run
-    LLM_PROXY_SHARED_ASSET_PROJECT_BUDGET_ROUTING_ENABLED: bool = True  # Route shared assets to project budget
+    # A shared asset never runs on the user's non-global personal key, so a budget pays (EPMCDME-16625 AR-11)
+    LLM_PROXY_SHARED_ASSET_PROJECT_BUDGET_ROUTING_ENABLED: bool = True
     LLM_PROXY_EMBEDDINGS_DISABLED: bool = False  # Bypass LiteLLM for embeddings, use native providers
     LITE_LLM_URL: str = ""
     LITE_LLM_APP_KEY: str = ""
@@ -797,6 +977,16 @@ class Config(BaseSettings):
     # a narrowed report answers a smaller question than the one asked.
     SPEND_LEDGER_MAX_METRIC_IDS: int = 50_000
     SPEND_LEDGER_REQUEST_COST_BATCH_SIZE: int = 1_000
+    # Settle margin for a CodeMinion turn: seconds past the uploader's watermark that must pass before
+    # the turn is final. It covers LiteLLM's async spend-log write (60 s) plus the longest uploader cycle
+    # (from its source read to its last page's commit). The floor of 180 is the uploader's `end_margin`.
+    SPEND_LEDGER_TURN_SETTLE_MARGIN_S: int = Field(default=240, ge=180)
+    # G: longest LLM call of a turn plus the copy lag.
+    SPEND_LEDGER_TURN_WATERMARK_LAG_S: int = Field(default=600, gt=0)
+    # Seconds after a turn is saved with unset (None) tokens before its ledger rows are read. Applies ONLY
+    # when there is no `feed` row in litellm_spend_upload_state. Otherwise the backend reads
+    # `feed.updated_at` and `watermark` (in `ConversationService`) to decide when a CodeMinion turn is final.
+    SPEND_LEDGER_TURN_INGEST_ALLOWANCE_S: int = 600
     # Below F: reported absent, or served by the LEGACY engine. False - the default - keeps current
     # behaviour, where a period reaching below F is reported unavailable. True routes that portion to
     # the legacy Elasticsearch engine (attributes.money_spent), which is what production shows today
@@ -897,6 +1087,12 @@ class Config(BaseSettings):
     LITELLM_REQUEST_TIMEOUT: float = 5.0  # 5 seconds - HTTP request timeout
     LITELLM_LIST_REQUEST_TIMEOUT: float = 30.0  # 30 seconds - timeout for list/bulk endpoints
     LITELLM_FAIL_OPEN_ON_503: bool = True  # Fail open - allow requests on 503 errors
+    # Worker threads (and in-flight cap) for blocking LiteLLM calls of batch project member budget sync
+    LITELLM_PROJECT_MEMBER_SYNC_WORKERS: int = Field(default=8, ge=1, le=32)
+    # Worker threads (and in-flight cap) for one-member syncs started by a chat. Up to
+    # ASSISTANT_CHAT_THREAD_POOL_MAX_WORKERS chats can wait on distinct members at once; syncs beyond this cap queue,
+    # and the queue wait counts against the 30 s runtime sync deadline, after which the chat start fails closed.
+    LITELLM_PROJECT_MEMBER_SINGLE_SYNC_WORKERS: int = Field(default=8, ge=1, le=32)
 
     AI_AGENT_RECURSION_LIMIT: int = 150
     AI_AGENT_MAX_CONSECUTIVE_TOOL_ERRORS: int = 5
@@ -942,6 +1138,13 @@ class Config(BaseSettings):
     TOOL_SELECTION_THRESHOLD: int = 3
     # Maximum number of tools to select per query
     TOOL_SELECTION_LIMIT: int = 3
+    # Minimum KNN similarity for the uncapped (Smart ON) tool lookup, so it returns relevant tools rather than the
+    # whole index. Raw cosine (the tools index uses the ElasticsearchStore default metric); calibrate per
+    # deployment. None disables the cutoff; any other value must be a cosine similarity in [-1, 1].
+    TOOL_SELECTION_MIN_SIMILARITY: float | None = Field(default=0.3, ge=-1.0, le=1.0)
+    # Provider-safety ceiling on tools bound in Smart ON (uncapped) mode: OpenAI and Azure reject more than 128.
+    # At least 1: a zero or negative ceiling would empty or mis-slice the Smart ON universe.
+    TOOL_SELECTION_MAX_BOUND_TOOLS: int = Field(default=128, ge=1)
     # Tool search configuration for semantic tool indexing and selection
     TOOLS_INDEX_NAME: str = "codemie_tools"
 
@@ -1012,6 +1215,8 @@ class Config(BaseSettings):
     CONVERSATION_ANALYSIS_MAX_RETRIES: int = 3  # Max retry attempts for failed analyses
     CONVERSATION_ANALYSIS_LLM_MODEL: str = "gemini-3-flash"
     WORKFLOW_GENERATION_ENABLED: bool = False
+    WORKFLOW_CONTRACT_LINKING_ENABLED: bool = False  # Save-time workflow contract linking and validation
+    WORKFLOW_CONTRACT_RUNTIME_CHECKS_ENABLED: bool = False  # Runtime checks of declared workflow contracts
     WORKFLOW_GENERATOR_LLM_MODEL: str = ""  # Workflow generator model; falls back to global default when empty
     CONVERSATION_ANALYSIS_PROJECTS_FILTER: list[str] = ["demo", "codemie", "epm-cdme"]  # Project filter
 
@@ -1050,6 +1255,15 @@ class Config(BaseSettings):
     LITELLM_SPEND_UPLOADER_LITELLM_DB_USER: str = ""
     LITELLM_SPEND_UPLOADER_LITELLM_DB_PASSWORD: str = ""
     LITELLM_SPEND_UPLOADER_LITELLM_DB_SSLMODE: str = ""  # libpq sslmode (e.g. require); empty keeps the driver default
+    # Spend backfill: after each successful spend uploader feed, overwrites metric document money with ledger figures
+    SPEND_BACKFILL_ENABLED: bool = False  # Master switch, read after each spend uploader feed
+    SPEND_BACKFILL_DRY_RUN: bool = False  # Compute and log only, write nothing
+    SPEND_BACKFILL_MAX_AGE_HOURS: int = Field(default=48, ge=0)  # Documents newer than this are rescanned every run
+    SPEND_BACKFILL_BATCH: int = Field(default=1000, ge=1, le=10_000)  # Documents per Elasticsearch page
+    SPEND_BACKFILL_TIMEOUT_SECONDS: int = Field(default=60, ge=1)  # Wall time per run
+    # ISO-8601 with a timezone: start of the one-off history pass; empty turns it off
+    SPEND_BACKFILL_HISTORY_START: AwareDatetime | None = None
+    SPEND_BACKFILL_PROJECTS: str = ""  # Comma-separated project names; empty means all
     BUDGET_STOP_ENABLED: bool = False  # Master flag — enables all inactive budget stop and restore jobs
     INACTIVE_PROJECT_BUDGET_STOP_SCHEDULE: str = _CRON_DAILY_MIDNIGHT  # Cron schedule (UTC) — daily midnight
     INACTIVE_COST_CENTER_BUDGET_STOP_SCHEDULE: str = _CRON_DAILY_MIDNIGHT  # Cron schedule (UTC) — daily midnight
@@ -1136,6 +1350,9 @@ class Config(BaseSettings):
     AGENT_MSG_NETWORK_ERROR: str = "A network error occurred during agent execution. Please try again."
     AGENT_MSG_CONFIGURATION_ERROR: str = "Agent configuration is invalid. Please contact support."
     AGENT_MSG_INTERNAL_ERROR: str = "An internal agent error occurred. Please try again or contact support."
+    AGENT_MSG_EMPTY_ANSWER: str = (
+        "The assistant finished without producing an answer. Please try again or rephrase your request."
+    )
     AGENT_MSG_FALLBACK: str = "An agent error occurred. Please try again or contact support."
 
     # MDDA-AIAD feature flags
@@ -1167,6 +1384,11 @@ class Config(BaseSettings):
             return None
         return minute_value, hour_value
 
+    @field_validator("SPEND_BACKFILL_HISTORY_START", mode="before")
+    @classmethod
+    def _parse_empty_spend_backfill_history_start(cls, value: object) -> object:
+        return None if isinstance(value, str) and not value.strip() else value
+
     @field_validator("MCP_INSTRUCTIONS_NONCE_SECRET")
     @classmethod
     def _check_mcp_instructions_nonce_secret(cls, value: str | None) -> str | None:
@@ -1174,11 +1396,37 @@ class Config(BaseSettings):
             raise ValueError("MCP_INSTRUCTIONS_NONCE_SECRET must be at least 32 characters")
         return value
 
+    @field_validator("HEADROOM_MODE", mode="before")
+    @classmethod
+    def _normalize_headroom_mode(cls, value: Any) -> Any:
+        """Blank (`HEADROOM_MODE=` from a `${HEADROOM_MODE:-}` template) means "off"; case is not significant."""
+        if isinstance(value, str):
+            value = value.strip().lower()
+            return value or "off"
+        return value
+
     @model_validator(mode="after")
     def _check_cli_analytics_retention(self) -> Self:
         # Dashboard windows reach as far back as the raw rows: rollups dropped earlier read as zero.
         if self.CLI_ANALYTICS_ROLLUP_RETENTION_DAYS < self.CLI_ANALYTICS_RAW_RETENTION_DAYS:
             raise ValueError("CLI_ANALYTICS_ROLLUP_RETENTION_DAYS must be at least CLI_ANALYTICS_RAW_RETENTION_DAYS")
+        return self
+
+    @model_validator(mode="after")
+    def _check_integration_gateway_audit_retention(self) -> Self:
+        integration_days = self.INTEGRATION_GATEWAY_AUDIT_RETENTION_DAYS
+        if integration_days == 0:
+            return self
+        if "INTEGRATION_GATEWAY_FAST_AUDIT_RETENTION_DAYS" not in self.model_fields_set:
+            # A deployment that only shortened the integration retention must still load.
+            self.INTEGRATION_GATEWAY_FAST_AUDIT_RETENTION_DAYS = min(
+                self.INTEGRATION_GATEWAY_FAST_AUDIT_RETENTION_DAYS, integration_days
+            )
+        elif not 0 < self.INTEGRATION_GATEWAY_FAST_AUDIT_RETENTION_DAYS <= integration_days:
+            raise ValueError(
+                "INTEGRATION_GATEWAY_FAST_AUDIT_RETENTION_DAYS must be between 1 and "
+                "INTEGRATION_GATEWAY_AUDIT_RETENTION_DAYS unless the latter is 0"
+            )
         return self
 
     @model_validator(mode="after")
@@ -1216,7 +1464,19 @@ class Config(BaseSettings):
         if self.STALE_DATASOURCE_DELETION_ENABLED and not self.STALE_DATASOURCE_ENABLED:
             raise ValueError("STALE_DATASOURCE_DELETION_ENABLED=True requires STALE_DATASOURCE_ENABLED=True")
 
+        self._apply_idp_managed_mode()
+
         return self
+
+    def _apply_idp_managed_mode(self) -> None:
+        """IdP-managed mode cannot run with the local identity provider."""
+        if not self.IDP_MANAGED_ENABLED:
+            return
+        if self.IDP_PROVIDER == "local":
+            raise ValueError(
+                "IDP_MANAGED_ENABLED=true cannot be used with IDP_PROVIDER=local: the local provider accepts only "
+                "platform tokens, so the sync job cannot authenticate. Set IDP_PROVIDER to an external provider."
+            )
 
     @computed_field
     @property

@@ -30,6 +30,7 @@ from codemie.rest_api.models.base import (
 from codemie_tools.base.models import CredentialTypes
 from codemie_tools.cloud.aws.models import AWSConfig
 from codemie.rest_api.security.user import User
+from codemie.service.budget.budget_enums import FallbackKind
 
 PROJECT_NAME_TERM = "project_name.keyword"
 USER_ID_TERM = "user_id.keyword"
@@ -54,9 +55,17 @@ class GitAuthType(str, Enum):
     OAUTH = "oauth"
 
 
+class GitProvider(str, Enum):
+    """Git products a git setting can explicitly declare."""
+
+    GITLAB = "gitlab"
+    GITHUB = "github"
+
+
 class Credentials(BaseModel):
     url: str
     auth_type: GitAuthType = GitAuthType.PAT
+    provider: GitProvider | None = None
 
     # PAT authentication fields
     token: Optional[str] = None
@@ -202,6 +211,32 @@ class LiteLLMContext(BaseModel):
     personal_project: str | None = None
     # Project the request was attributed to before its budget fell back to personal/default.
     budget_fallback_from: str | None = None
+    # Where the charge landed after the fallback: 'default_project' or 'personal' (EPMCDME-16625).
+    budget_fallback_kind: str | None = None
+    # The attribution walk's project steps (target, then default), personal excluded. Model construction walks them
+    # again for the model it builds before it falls to the personal budget (AR-1). None: no attribution ran.
+    budget_candidates: list[str] | None = None
+    # The project a member named for the request; None when it only went to the user's default project.
+    named_project: str | None = None
+    # The project the request runs for (the asset's, as before EPMCDME-16625), which picks the deployment tags.
+    # Kept apart from current_project, which names the payer, so attribution does not move a request to another
+    # project's deployments. None: current_project is used.
+    routing_project: str | None = None
+    # A funded check failed when this charge was decided, so the payer may be a fallback only because funding could
+    # not be read (EPMCDME-16625 AR-1). Sent with metrics so such rows can be filtered (final review AR-2).
+    budget_funding_unknown: bool = False
+    # Model construction recorded the payer it actually built for; a re-decision that cannot read funding keeps it.
+    budget_outcome_built: bool = False
+
+    @property
+    def spend_project(self) -> str | None:
+        """The project that paid or, when the personal budget paid, the one a member named."""
+        return self.named_project if self.budget_fallback_kind == FallbackKind.PERSONAL else self.current_project
+
+    @property
+    def reported_project(self) -> str | None:
+        """The project metrics name: the spend project, else the personal project."""
+        return self.spend_project or self.current_project
 
 
 class AzureDevOpsCredentials(BaseModel):
@@ -252,6 +287,20 @@ class TestSettingRequest(BaseModel):
 class SettingType(str, Enum):
     USER = "user"
     PROJECT = "project"
+
+
+class SettingsScope(str, Enum):
+    """Which integrations the combined list returns: one scope, or every scope."""
+
+    ALL = "all"
+    USER = "user"
+    PROJECT = "project"
+
+    @property
+    def setting_types(self) -> frozenset[SettingType]:
+        if self is SettingsScope.ALL:
+            return frozenset({SettingType.USER, SettingType.PROJECT})
+        return frozenset({SettingType(self.value)})
 
 
 class SettingsBase(CommonBaseModel):
@@ -486,6 +535,21 @@ class Settings(BaseModelWithSQLSupport, SettingsBase, table=True):
             statement = (
                 select(cls)
                 .where(cls.project_name == project_name)
+                .where(cls.credential_type == credential_type)
+                .where(cls.credential_values.contains([{"key": "resource_id", "value": resource_id}]))
+            )
+            return session.exec(statement).all()
+
+    @classmethod
+    def find_all_by_resource_id(cls, credential_type: CredentialTypes, resource_id: str) -> list["Settings"]:
+        """
+        Find settings of the given credential_type linked to a resource, across all projects and users.
+
+        Same JSONB containment match as `find_by_resource_id`, without the project filter.
+        """
+        with Session(cls.get_engine()) as session:
+            statement = (
+                select(cls)
                 .where(cls.credential_type == credential_type)
                 .where(cls.credential_values.contains([{"key": "resource_id", "value": resource_id}]))
             )

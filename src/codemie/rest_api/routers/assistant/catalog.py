@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import json
-from typing import Annotated, Optional
+from typing import Annotated, Any, Optional
 
 from pydantic import BaseModel
 
@@ -23,29 +23,37 @@ from fastapi.responses import JSONResponse
 
 from codemie.configs import logger
 from codemie.core.ability import Ability, Action
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ModelAvailabilityException, ModelNotSelectableError
 from codemie.core.search_ranking import rank_by_search
 from codemie.rest_api.models.guardrail import GuardrailEntity
 from codemie.rest_api.models.assistant import (
     Assistant,
     AssistantListResponse,
+    NestedAssistantResponse,
     ToolKitDetails,
     AssistantSortBy,
 )
-from codemie.service.llm.model_availability_service import PolicyMode, ProjectModelPolicy
+from codemie.service.mcp.access_control import uses_catalogue_entry
+from codemie.service.llm.model_availability_service import ModelAvailabilityService, PolicyMode, ProjectModelPolicy
 from codemie.rest_api.models.index import SortOrder
 from codemie.rest_api.models.prebuilt_assistants import PrebuiltAssistant
 from codemie.rest_api.routers.assistant._shared import (
     _get_assistant_by_slug_or_raise,
     _validate_remote_entities_and_raise,
 )
-from codemie.rest_api.routers.utils import check_user_can_access_assistant, get_assistant_by_id_or_raise
+from codemie.rest_api.routers.utils import (
+    check_user_can_access_assistant,
+    get_assistant_by_id_or_raise,
+    normalize_mcp_config_ids_or_400,
+)
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 from codemie.service.assistant.assistant_repository import AssistantScope, AssistantRepository
 from codemie.service.assistant.category_service import category_service
-from codemie.service.assistant.sensitive_prompt_variables import mask_sensitive_prompt_variables
+from codemie.service.assistant.mcp_secrets import mask_mcp_server_payloads
+from codemie.service.assistant.sensitive_prompt_variables import get_masked_prompt_variables
 from codemie.service.guardrail.guardrail_service import GuardrailService
+from codemie.service.llm_service.llm_service import llm_service
 from codemie.service.tools import ToolsInfoService
 
 
@@ -78,6 +86,13 @@ def _apply_template_filters(templates, parsed_filters):
                 or getattr(t.created_by, "username", None) == created_by_filter
             )
         ]
+    if parsed_filters.get("mcp_config_ids"):
+        wanted = set(parsed_filters["mcp_config_ids"])
+        templates = [
+            t
+            for t in templates
+            if any(uses_catalogue_entry(s) and s.mcp_config_id in wanted for s in (t.mcp_servers or []))
+        ]
     return templates
 
 
@@ -103,6 +118,11 @@ def index_assistants(
 ):
     """
     Returns all saved assistants
+
+    Supports filtering via the 'filters' parameter (JSON object):
+    - mcp_config_ids: Only assistants using (enabled, custom copies included) any of these MCP catalog
+      entries (array of strings, at most 400); unknown ids match nothing; an empty array or an absent value
+      means no filter. It only narrows the list, visibility rules do not change.
     """
     try:
         parsed_filters = json.loads(filters) if filters else None
@@ -113,6 +133,9 @@ def index_assistants(
             details="Filters must be a valid encoded JSON object.",
             help="Please check the filters and ensure they are in the correct format. ",
         )
+
+    if parsed_filters and "mcp_config_ids" in parsed_filters:
+        parsed_filters["mcp_config_ids"] = normalize_mcp_config_ids_or_400(parsed_filters["mcp_config_ids"])
 
     if scope == AssistantScope.TEMPLATES:
         all_templates = _apply_template_filters(PrebuiltAssistant.prebuilt_assistants(user), parsed_filters)
@@ -140,7 +163,9 @@ def index_assistants(
 
     # Usage stats are added in the repository
 
-    return JSONResponse(content=jsonable_encoder(result), status_code=status.HTTP_200_OK)
+    response_data = jsonable_encoder(result)
+    _mask_list_mcp_secrets(response_data)
+    return JSONResponse(content=response_data, status_code=status.HTTP_200_OK)
 
 
 @router.get(
@@ -170,10 +195,13 @@ def get_assistant_users(
 
 def _enrich_nested_assistants(assistant: Assistant, user: User, tools_info) -> None:
     """Attach nested assistants and enrich their toolkits' settings_config."""
-    assistant.nested_assistants = Assistant.get_by_ids(user, assistant.assistant_ids, parent_assistant=assistant)
-    for nested_assistant in assistant.nested_assistants:
+    nested = Assistant.get_by_ids(user, assistant.assistant_ids, parent_assistant=assistant)
+    for nested_assistant in nested:
         if nested_assistant.toolkits:
             _enrich_toolkit_settings_config(nested_assistant.toolkits, tools_info)
+    # `mcp_servers` is a computed property of `Assistant`, not a column: serializing the entities against the
+    # declared `NestedAssistantResponse` would read their `__dict__` and silently leave the servers out.
+    assistant.nested_assistants = [NestedAssistantResponse.model_validate(n, from_attributes=True) for n in nested]
 
 
 def _get_skills_data(assistant: Assistant, user: User) -> list[dict]:
@@ -187,23 +215,66 @@ def _get_skills_data(assistant: Assistant, user: User) -> list[dict]:
     return [skill.to_basic_info().model_dump() for skill in skills]
 
 
-def _resolve_effective_llm_model(assistant: Assistant, response_data: dict) -> tuple[str, str]:
-    """Resolve the effective LLM model for an assistant, honoring project restrictions."""
+def _resolve_effective_llm_model(assistant: Assistant, response_data: dict, user: User) -> tuple[str | None, str]:
+    """Resolve the effective LLM model for an assistant, honoring the user's model override, project
+    restrictions and platform fallbacks."""
     effective_llm_model = assistant.llm_model_type
-    policy = ProjectModelPolicy.for_project(assistant.project, is_global=assistant.is_global)
-    if policy.mode != PolicyMode.WHITELIST:
-        # Unrestricted, or deny-all: display-only, so show the assistant's own model with no marker.
+    try:
+        # Display-only: no execution falls back here, so the substitution is not logged or counted.
+        picked = ModelAvailabilityService.resolve_user_override_model(
+            effective_llm_model, user.id, assistant.project, is_global=assistant.is_global, report=False
+        )
+    except ModelAvailabilityException:
+        # Display-only: the override leaves the user no model; execution rejects it, the detail view does not.
         return effective_llm_model, "assistant"
-
-    # Display-only: no execution falls back here, so the substitution is not logged or counted.
-    picked = policy.choose([effective_llm_model], context="assistant_detail", report=False)
+    if not picked:
+        policy = ProjectModelPolicy.for_project(assistant.project, is_global=assistant.is_global)
+        if policy.mode != PolicyMode.WHITELIST:
+            # Unrestricted, or deny-all: display-only, so show the assistant's own model with no marker.
+            picked = effective_llm_model
+        else:
+            # Display-only: no execution falls back here, so the substitution is not logged or counted.
+            picked = policy.choose([effective_llm_model], context="assistant_detail", report=False)
     overridden = picked != effective_llm_model
+
+    try:
+        resolved = llm_service.resolve_disabled_model(picked, assistant.project, is_global=assistant.is_global)
+    except ModelNotSelectableError:
+        response_data["effective_llm_model_reason"] = "No available fallback model remains. Contact an administrator."
+        return None, "unavailable"
+
+    if resolved != picked:
+        response_data["llm_model_type"] = resolved
+        response_data["effective_llm_model_reason"] = "The configured model is disabled. An available fallback is used."
+        return resolved, "platform_fallback"
     if not overridden:
-        return effective_llm_model, "assistant"
+        return resolved, "assistant"
 
     # Ensure UI form doesn't display a disabled model
     response_data["llm_model_type"] = picked
+    response_data["effective_llm_model_reason"] = (
+        "The configured model is not available in this project. An available project fallback is used."
+    )
     return picked, "project_default"
+
+
+def _mask_list_mcp_secrets(response_data: dict[str, Any]) -> None:
+    """Mask MCP server secrets on every entry of a serialized assistants list."""
+    entries = response_data.get("data") if isinstance(response_data, dict) else None
+    if not isinstance(entries, list):
+        return
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("mcp_servers"):
+            entry["mcp_servers"] = mask_mcp_server_payloads(entry["mcp_servers"])
+
+
+def _mask_response_secrets(response_data: dict[str, Any]) -> None:
+    """Mask MCP secrets on the serialized parent and nested entries, and the parent's sensitive prompt variables."""
+    for entry in (response_data, *(response_data.get("nested_assistants") or [])):
+        if entry.get("mcp_servers"):
+            entry["mcp_servers"] = mask_mcp_server_payloads(entry["mcp_servers"])
+    if response_data.get("prompt_variables"):
+        response_data["prompt_variables"] = get_masked_prompt_variables(response_data["prompt_variables"])
 
 
 def _build_assistant_detail_response(assistant: Assistant, user: User) -> JSONResponse:
@@ -231,9 +302,6 @@ def _build_assistant_detail_response(assistant: Assistant, user: User) -> JSONRe
 
     _get_categories_data(assistant)
 
-    # Mask sensitive prompt variable default values
-    mask_sensitive_prompt_variables(assistant)
-
     # Enrich system_prompt_history from version configurations
     repository = AssistantRepository()
     repository.enrich_system_prompt_history(assistant)
@@ -247,10 +315,11 @@ def _build_assistant_detail_response(assistant: Assistant, user: User) -> JSONRe
 
     # Convert to dict and add skills
     response_data = jsonable_encoder(assistant)
+    _mask_response_secrets(response_data)
     response_data["skills"] = skills_data
 
-    # Add effective model (project restrictions)
-    effective_llm_model, effective_llm_model_source = _resolve_effective_llm_model(assistant, response_data)
+    # Add the effective model and explain any user override, project or platform fallback.
+    effective_llm_model, effective_llm_model_source = _resolve_effective_llm_model(assistant, response_data, user)
     response_data["effective_llm_model"] = effective_llm_model
     response_data["effective_llm_model_source"] = effective_llm_model_source
 

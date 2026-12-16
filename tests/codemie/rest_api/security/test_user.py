@@ -21,7 +21,12 @@ from unittest.mock import patch
 
 import pytest
 
-from codemie.rest_api.security.user import User, resolve_default_project, resolve_membership_default
+from codemie.rest_api.security.user import (
+    User,
+    resolve_default_project,
+    resolve_membership_default,
+    same_project_name,
+)
 
 
 class TestUserModel:
@@ -181,6 +186,27 @@ class TestUserProperties:
             user = User(id="test", username="test", email="u@example.com", project_names=names)
             assert user.current_project == "u@example.com"
 
+    @pytest.mark.parametrize(
+        "project_names,expected",
+        [
+            (["alpha", "jdoe"], "alpha"),
+            (["alpha", "jdoe", "j@example.com"], "j@example.com"),
+            (["zeta", "alpha"], "alpha"),
+        ],
+        ids=["username-workspace-is-not-special", "email-project", "first-by-name"],
+    )
+    def test_effective_default_resolves_without_username_workspace_rule(self, project_names, expected):
+        user = User(id="test", username="jdoe", email="j@example.com", project_names=project_names)
+        assert user.effective_default_project() == expected
+
+    def test_effective_default_prefers_the_stored_default(self):
+        user = User(id="test", email="j@example.com", project_names=["alpha", "beta"], default_project="beta")
+        assert user.effective_default_project() == "beta"
+
+    def test_current_project_keeps_the_first_project_by_name(self):
+        user = User(id="test", username="jdoe", email="j@example.com", project_names=["alpha", "jdoe"])
+        assert user.current_project == "alpha"
+
     def test_current_project_default_beats_personal_project(self):
         user = User(
             id="test",
@@ -241,6 +267,28 @@ class TestUserProperties:
         assert user.is_application_admin("app2") is False
 
 
+class TestResolveIsAdmin:
+    @pytest.fixture
+    def non_local(self, monkeypatch):
+        monkeypatch.setattr("codemie.rest_api.security.user.config.ENV", "production")
+        monkeypatch.setattr("codemie.rest_api.security.user.config.ADMIN_USER_ID", "admin-id")
+        monkeypatch.setattr("codemie.rest_api.security.user.config.ADMIN_ROLE_NAME", "admin")
+
+    def test_db_supplied_non_admin_stays_non_admin_whatever_admin_config_says(self, non_local):
+        user = User(id="admin-id", roles=["admin"], is_admin=False)
+        assert user.is_admin is False
+
+    def test_db_supplied_admin_stays_admin(self, non_local):
+        assert User(id="someone", is_admin=True).is_admin is True
+
+    def test_maintainer_is_admin(self, non_local):
+        assert User(id="someone", is_maintainer=True).is_admin is True
+
+    def test_local_env_makes_every_user_admin(self, monkeypatch):
+        monkeypatch.setattr("codemie.rest_api.security.user.config.ENV", "local")
+        assert User(id="someone", is_admin=False).is_admin is True
+
+
 class TestUserAsUserModel:
     """Test cases for as_user_model method"""
 
@@ -289,3 +337,62 @@ class TestResolveDefaultProject:
         ]
         assert resolve_membership_default(rows, "u@example.com") == "alpha"
         assert resolve_membership_default(iter(rows), None) == "alpha"
+
+
+class TestSameProjectName:
+    """Project names compare case-insensitively (EPMCDME-16625)."""
+
+    @pytest.mark.parametrize(
+        "a,b,expected",
+        [
+            ("Team-A", "team-a", True),
+            ("u@example.com", "U@Example.COM", True),
+            ("a", "b", False),
+            ("", "", False),
+            (None, "a", False),
+            ("a", None, False),
+        ],
+    )
+    def test_same_project_name(self, a, b, expected):
+        from codemie.rest_api.security.user import same_project_name
+
+        assert same_project_name(a, b) is expected
+
+    def test_resolve_default_project_matches_email_case_insensitively(self):
+        names = ["1-alpha", "Dmytro_Bondarenko5@EPAM.com"]
+        assert resolve_default_project(names, None, "dmytro_bondarenko5@epam.com") == "Dmytro_Bondarenko5@EPAM.com"
+
+
+class TestCaseInsensitivePersonalProject:
+    """EPMCDME-16566: a personal project differing from the email only by case is the same project."""
+
+    REAL = "Mixed.Case@epam.com"
+    ORPHAN = "mixed.case@epam.com"
+
+    def test_same_project_name_ignores_case(self):
+        assert same_project_name("Foo@x.com", "foo@x.com")
+        assert not same_project_name(None, "a")
+        assert not same_project_name("", "")
+        assert not same_project_name("a", "b")
+
+    def test_mixed_case_member_matches_lowercase_email(self):
+        assert resolve_default_project([self.REAL], None, self.ORPHAN) == self.REAL
+
+    def test_mixed_case_email_resolves_real_project_over_lowercase_orphan(self):
+        assert resolve_default_project([self.REAL, self.ORPHAN], None, self.ORPHAN) == self.REAL
+
+    def test_stored_default_orphan_name_resolves_real_project(self):
+        assert resolve_default_project([self.ORPHAN, self.REAL], self.ORPHAN, self.ORPHAN) == self.REAL
+
+    def test_stored_default_not_in_names_is_returned_unchanged(self):
+        assert resolve_default_project(["a"], "zzz", self.ORPHAN) == "zzz"
+
+    def test_exact_case_unchanged(self):
+        assert resolve_default_project(["foo@x.com", "alpha"], None, "foo@x.com") == "foo@x.com"
+
+    def test_membership_default_prefers_real_row(self):
+        rows = [
+            SimpleNamespace(project_name=self.REAL, is_default=False),
+            SimpleNamespace(project_name=self.ORPHAN, is_default=True),
+        ]
+        assert resolve_membership_default(rows, self.ORPHAN) == self.REAL

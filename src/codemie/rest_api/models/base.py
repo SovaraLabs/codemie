@@ -15,7 +15,7 @@
 from __future__ import annotations
 from datetime import datetime
 from enum import Enum, StrEnum
-from typing import Optional, Dict, Any, Generic, TypeVar, Type, List, get_origin, Union, get_args, Self
+from typing import Dict, Any, ClassVar, Generic, TypeVar, Type, List, get_origin, Union, get_args, Self
 from uuid import uuid4
 
 from elasticsearch import Elasticsearch, NotFoundError
@@ -30,15 +30,16 @@ from codemie.clients.postgres import PostgresClient, get_session
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.ext.mutable import MutableList
+from sqlalchemy.orm.attributes import set_committed_value
 from sqlalchemy.orm.exc import StaleDataError
 
 
 class CommonBaseModel(SQLModel):
     """Base model containing common fields without any database-specific methods"""
 
-    id: Optional[str] = Field(default=None, primary_key=True)
-    date: Optional[datetime] = None
-    update_date: Optional[datetime] = Field(default=None)
+    id: str | None = Field(default=None, primary_key=True)
+    date: datetime | None = None
+    update_date: datetime | None = Field(default=None)
 
     def __init__(self, **data):
         # Trick to make SQLModel properly validate Pydantic model
@@ -47,13 +48,16 @@ class CommonBaseModel(SQLModel):
             # Clean null bytes from string values
             cleaned_data = _remove_null_bytes(data)
             self.model_config["table"] = False
-            super().__init__(**cleaned_data)
-            self.model_config["table"] = True
+            try:
+                super().__init__(**cleaned_data)
+            finally:
+                # A ValidationError must not leave the class-wide flag off for every later instance
+                self.model_config["table"] = True
         else:
             super().__init__(**data)
 
     @classmethod
-    def get_by_fields(cls: Type[T], fields: Dict[str, Any]) -> Optional[T]:
+    def get_by_fields(cls: Type[T], fields: Dict[str, Any]) -> T | None:
         """Get a single entity by matching fields
 
         Args:
@@ -73,7 +77,7 @@ class CommonBaseModel(SQLModel):
 
 
 class BaseModelWithElasticSupport(CommonBaseModel):
-    _elastic_client: Optional[Elasticsearch] = None
+    _elastic_client: Elasticsearch | None = None
     _index: str
 
     @classmethod
@@ -82,7 +86,7 @@ class BaseModelWithElasticSupport(CommonBaseModel):
         cls._client().indices.refresh(index=cls._index.default)
 
     @classmethod
-    def as_objects(cls, result: list, klass: Optional[BaseModel] = None) -> list:
+    def as_objects(cls, result: list, klass: BaseModel | None = None) -> list:
         """Convert the result of a search query to a list of objects"""
         if klass:
             return [klass(**hit["_source"]) for hit in result["hits"]["hits"]]
@@ -371,6 +375,20 @@ MutableList.associate_with(PydanticListType)
 class BaseModelWithSQLSupport(CommonBaseModel):
     """Base class for SQL database models with common CRUD operations"""
 
+    # Columns that update()'s full merge never writes: the persisted value is kept and copied
+    # back onto the instance. For columns owned by targeted UPDATEs elsewhere.
+    _MERGE_EXCLUDED_COLUMNS: ClassVar[tuple[str, ...]] = ()
+
+    def _columns_kept_on_merge(self, existing: Any) -> tuple[str, ...]:  # noqa: ARG002  # hook argument, used by the IndexInfo override
+        """Columns this update()'s merge leaves out. A subclass may widen it for one call and
+        adjust its own values from the persisted row (`existing`) before the merge."""
+        return self._MERGE_EXCLUDED_COLUMNS
+
+    def _merge_row_lock(self) -> dict[str, bool] | None:
+        """`with_for_update` options for the row update() reads before its merge; None takes no lock.
+        A subclass whose merge copies values from that row locks it, so they can't go stale."""
+        return None
+
     def __new__(cls, *args, **kwargs):
         new_object = super().__new__(cls, *args, **kwargs)
         if new_object.__pydantic_private__ is None and cls.__private_attributes__:
@@ -474,7 +492,7 @@ class BaseModelWithSQLSupport(CommonBaseModel):
         return getattr(cls, parts[0]).contains([result])
 
     @classmethod
-    def get_by_fields(cls, fields: Dict[str, Any]) -> Optional[BaseModelWithSQLSupport]:
+    def get_by_fields(cls, fields: Dict[str, Any]) -> BaseModelWithSQLSupport | None:
         with Session(cls.get_engine()) as session:
             statement = select(cls)
             for key, value in fields.items():
@@ -491,7 +509,7 @@ class BaseModelWithSQLSupport(CommonBaseModel):
     @classmethod
     def get_all_by_fields(
         cls, fields: Dict[str, Any], order_by: str | None = None, order_desc: bool = False
-    ) -> List["BaseModelWithSQLSupport"]:
+    ) -> List[BaseModelWithSQLSupport]:
         with Session(cls.get_engine()) as session:
             statement = select(cls)
             for key, value in fields.items():
@@ -538,11 +556,18 @@ class BaseModelWithSQLSupport(CommonBaseModel):
                 raise ValueError(validation_message)
 
         with get_session(self.get_engine()) as session:
-            existing = session.get(type(self), self.id)
+            existing = session.get(type(self), self.id, with_for_update=self._merge_row_lock())
             if existing is None:
                 raise StaleDataError(f"Record {self.id} has been deleted")
-            session.merge(self)
+            preserved = {name: getattr(existing, name) for name in self._columns_kept_on_merge(existing)}
+            merged = session.merge(self)
+            for name, value in preserved.items():
+                # Marks the column unchanged, so the flush's UPDATE leaves it out entirely and a
+                # value committed by another session after the read above is not overwritten.
+                set_committed_value(merged, name, value)
             session.commit()
+        for name, value in preserved.items():
+            setattr(self, name, value)
         return PostResponse(id=self.id)
 
     def refresh(self) -> None:

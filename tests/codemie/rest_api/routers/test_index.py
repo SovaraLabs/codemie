@@ -23,9 +23,17 @@ from typing import Callable, Generator
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.main import app
 from codemie.datasource.exceptions import ConnectionException, InvalidCustomFieldException
-from codemie.rest_api.models.index import IndexInfo, IndexKnowledgeBaseJIRARequest
+from codemie.rest_api.models.index import (
+    RESPONSE_WITHHELD_FIELDS,
+    IndexInfo,
+    IndexInfoProviderFields,
+    IndexKnowledgeBaseJIRARequest,
+    IndexListItem,
+    SharePointIndexInfo,
+)
 from codemie.core.models import BaseResponse, CreatedByUser
 from codemie.rest_api.routers.index import router
+from codemie.rest_api.routers.index.queries import health_check_datasource
 from codemie.service.datasource.file_datasource_service import _validate_json_file as validate_json_file
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
@@ -37,6 +45,18 @@ app_client = TestClient(app)
 app_for_client = FastAPI()
 app_for_client.include_router(router)
 client = TestClient(app_for_client)
+
+
+def test_health_check_forwards_authenticated_user():
+    user = MagicMock(id="user-1")
+    raw_request = Request({"type": "http", "state": {"user": user}})
+    health_check_request = MagicMock()
+
+    with patch("codemie.rest_api.routers.index.queries.IndexHealthCheckService.health_check_datasource") as check:
+        response = health_check_datasource(raw_request, health_check_request)
+
+    assert response is check.return_value
+    check.assert_called_once_with(request=health_check_request, user=user)
 
 
 @pytest.fixture
@@ -871,6 +891,93 @@ class TestParseJwtExp:
         assert result >= int(time.time()) + 3590
 
 
+class TestSharePointFullReindexRunToken:
+    """EPMCDME-13219: a full SharePoint reindex rotates the run token after the checks, before schedule()."""
+
+    @staticmethod
+    def _call(kb_index, request_kwargs=None):
+        from codemie.rest_api.models.index import UpdateKnowledgeBaseSharePointRequest
+        from codemie.rest_api.routers.index.kb_sharepoint import update_knowledge_base_sharepoint
+
+        request = UpdateKnowledgeBaseSharePointRequest(name="sp", project_name="proj", **(request_kwargs or {}))
+        raw_request = MagicMock()
+        raw_request.state.user = MagicMock(id="u1")
+        raw_request.state.uuid = "req-1"
+        return update_knowledge_base_sharepoint(request, raw_request, MagicMock(), full_reindex=True)
+
+    @staticmethod
+    def _kb_index():
+        kb_index = MagicMock()
+        kb_index.id = "idx-sp"
+        kb_index.setting_id = "sid"
+        kb_index.sharepoint = MagicMock(auth_type="integration", files_filter="")
+        return kb_index
+
+    def test_full_reindex_rotates_before_schedule_after_checks(self):
+        from codemie.rest_api.routers.index import kb_sharepoint
+
+        kb_index = self._kb_index()
+        order = MagicMock()
+        with (
+            patch.object(kb_sharepoint.KnowledgeBaseIndexInfo, "filter_by_project_and_repo", return_value=[kb_index]),
+            patch.object(kb_sharepoint, "_validate_project_change"),
+            patch.object(kb_sharepoint.SettingsService, "get_sharepoint_creds", return_value=MagicMock()),
+            patch.object(kb_sharepoint.IndexInfo, "rotate_run_token", return_value="tok-new") as rotate,
+            patch.object(kb_sharepoint, "SharePointDatasourceProcessor") as processor_cls,
+        ):
+            order.attach_mock(rotate, "rotate")
+            order.attach_mock(processor_cls.return_value.schedule, "schedule")
+            self._call(kb_index)
+
+        rotate.assert_called_once_with("idx-sp")
+        assert processor_cls.call_args.kwargs["run_token"] == "tok-new"
+        assert [c[0] for c in order.mock_calls] == ["rotate", "schedule"]
+
+    def test_full_reindex_missing_config_writes_no_token(self):
+        from codemie.rest_api.routers.index import kb_sharepoint
+
+        kb_index = self._kb_index()
+        kb_index.sharepoint = None
+        with (
+            patch.object(kb_sharepoint.KnowledgeBaseIndexInfo, "filter_by_project_and_repo", return_value=[kb_index]),
+            patch.object(kb_sharepoint, "_validate_project_change"),
+            patch.object(kb_sharepoint.IndexInfo, "rotate_run_token") as rotate,
+            pytest.raises(ExtendedHTTPException),
+        ):
+            self._call(kb_index)
+
+        rotate.assert_not_called()
+
+    def test_full_reindex_oauth_without_token_writes_no_token(self):
+        from codemie.rest_api.routers.index import kb_sharepoint
+
+        kb_index = self._kb_index()
+        with (
+            patch.object(kb_sharepoint.KnowledgeBaseIndexInfo, "filter_by_project_and_repo", return_value=[kb_index]),
+            patch.object(kb_sharepoint, "_validate_project_change"),
+            patch.object(kb_sharepoint.IndexInfo, "rotate_run_token") as rotate,
+            pytest.raises(ExtendedHTTPException),
+        ):
+            self._call(kb_index, {"auth_type": "oauth_codemie"})
+
+        rotate.assert_not_called()
+
+    def test_full_reindex_missing_credentials_writes_no_token(self):
+        from codemie.rest_api.routers.index import kb_sharepoint
+
+        kb_index = self._kb_index()
+        with (
+            patch.object(kb_sharepoint.KnowledgeBaseIndexInfo, "filter_by_project_and_repo", return_value=[kb_index]),
+            patch.object(kb_sharepoint, "_validate_project_change"),
+            patch.object(kb_sharepoint.SettingsService, "get_sharepoint_creds", side_effect=ValueError("missing")),
+            patch.object(kb_sharepoint.IndexInfo, "rotate_run_token") as rotate,
+            pytest.raises(ValueError),
+        ):
+            self._call(kb_index)
+
+        rotate.assert_not_called()
+
+
 @patch('codemie.rest_api.routers.index.kb_atlassian.SettingsService.get_jira_creds')
 @patch('codemie.rest_api.routers.index.kb_atlassian.JiraDatasourceProcessor')
 @patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
@@ -925,6 +1032,125 @@ async def test_reindex_confluence_uses_stored_setting_id_when_request_setting_id
         project_name="test_project",
         setting_id="stored-conf-id",
     )
+
+
+@patch('codemie.rest_api.routers.index.kb_atlassian.SettingsService.get_confluence_creds')
+@patch('codemie.rest_api.routers.index.kb_atlassian.ConfluenceDatasourceProcessor')
+@patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
+def test_update_confluence_persists_selected_embedding_model_with_full_reindex(
+    mock_filter, mock_worker, mock_creds, auth_headers
+):
+    kb_index_mock = MagicMock()
+    kb_index_mock.embeddings_model = "text-embedding-ada-002"
+    mock_filter.return_value = [kb_index_mock]
+    mock_worker.return_value = MagicMock()
+
+    response = app_client.put(
+        "/v1/index/knowledge_base/confluence?full_reindex=true",
+        json={
+            "name": "test_index",
+            "project_name": "test_project",
+            "embedding_model": "text-embedding-3-large",
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    kb_index_mock.update_index.assert_called_once()
+    assert kb_index_mock.update_index.call_args.kwargs["embeddings_model"] == "text-embedding-3-large"
+
+
+@patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
+def test_update_confluence_changed_embedding_model_without_full_reindex_is_rejected(mock_filter, auth_headers):
+    kb_index_mock = MagicMock()
+    kb_index_mock.embeddings_model = "text-embedding-ada-002"
+    mock_filter.return_value = [kb_index_mock]
+
+    response = app_client.put(
+        "/v1/index/knowledge_base/confluence",
+        json={
+            "name": "test_index",
+            "project_name": "test_project",
+            "embedding_model": "text-embedding-3-large",
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 422
+    kb_index_mock.update_index.assert_not_called()
+
+
+@patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
+def test_update_confluence_unchanged_embedding_model_without_full_reindex_is_accepted(mock_filter, auth_headers):
+    kb_index_mock = MagicMock()
+    kb_index_mock.embeddings_model = "text-embedding-3-large"
+    mock_filter.return_value = [kb_index_mock]
+
+    response = app_client.put(
+        "/v1/index/knowledge_base/confluence",
+        json={
+            "name": "test_index",
+            "project_name": "test_project",
+            "embedding_model": "text-embedding-3-large",
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+
+
+@patch('codemie.rest_api.routers.index._common.llm_service')
+@patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
+def test_update_confluence_null_stored_model_is_compared_as_default(mock_filter, mock_llm_service, auth_headers):
+    kb_index_mock = MagicMock()
+    kb_index_mock.embeddings_model = None
+    mock_filter.return_value = [kb_index_mock]
+    mock_llm_service.default_embedding_model = "text-embedding-ada-002"
+    body = {"name": "test_index", "project_name": "test_project"}
+
+    same = app_client.put(
+        "/v1/index/knowledge_base/confluence",
+        json={**body, "embedding_model": "text-embedding-ada-002"},
+        headers=auth_headers,
+    )
+    different = app_client.put(
+        "/v1/index/knowledge_base/confluence",
+        json={**body, "embedding_model": "text-embedding-3-large"},
+        headers=auth_headers,
+    )
+
+    assert same.status_code == 200
+    assert different.status_code == 422
+
+
+@patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
+def test_update_confluence_omitting_embedding_model_leaves_value_unchanged(mock_filter, auth_headers):
+    kb_index_mock = MagicMock()
+    mock_filter.return_value = [kb_index_mock]
+
+    response = app_client.put(
+        "/v1/index/knowledge_base/confluence",
+        json={"name": "test_index", "project_name": "test_project"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    kb_index_mock.update_index.assert_not_called()
+
+
+@patch('codemie.rest_api.routers.index.kb_atlassian.KnowledgeBaseIndexInfo.filter_by_project_and_repo')
+def test_update_confluence_empty_embedding_model_is_treated_as_absent(mock_filter, auth_headers):
+    kb_index_mock = MagicMock()
+    mock_filter.return_value = [kb_index_mock]
+
+    response = app_client.put(
+        "/v1/index/knowledge_base/confluence",
+        json={"name": "test_index", "project_name": "test_project", "embedding_model": ""},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    kb_index_mock.update_index.assert_not_called()
 
 
 @patch('codemie.rest_api.routers.index.kb_atlassian.SettingsService.get_xray_creds')
@@ -1444,6 +1670,26 @@ def test_update_datasource_scheduler_no_timezone_passes_none(mock_handle):
     assert kwargs["timezone"] is None
 
 
+@pytest.mark.parametrize("shared,expected_type", [(True, "PROJECT"), (False, "USER")])
+@patch("codemie.service.settings.scheduler_settings_service.SchedulerSettingsService.handle_schedule")
+def test_update_datasource_scheduler_passes_setting_type_from_sharing(mock_handle, shared, expected_type):
+    from codemie.rest_api.models.settings import SettingType
+    from codemie.rest_api.routers.index._common import _update_datasource_scheduler
+    from codemie.rest_api.models.index import IndexInfo
+
+    index_info = MagicMock(spec=IndexInfo)
+    index_info.project_name = "proj"
+    index_info.id = "abc-123"
+    index_info.repo_name = "my-repo"
+    index_info.project_space_visible = shared
+
+    _update_datasource_scheduler("user-1", index_info, "0 9 * * *")
+
+    _, kwargs = mock_handle.call_args
+    assert kwargs["setting_type"] == SettingType[expected_type]
+    assert kwargs["project_name"] == "proj"
+
+
 @pytest.fixture
 def mock_jira_request_with_custom_fields():
     return IndexKnowledgeBaseJIRARequest(
@@ -1556,3 +1802,205 @@ async def test_get_jira_fields_unreachable_instance_returns_422(mock_fields, moc
 
     assert response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
     assert "VPN" in response.text
+
+
+CREDENTIAL_OWNERS = pytest.param("test_user", id="owner"), pytest.param("other_user", id="project_member")
+
+
+def _credential_row(owner_id: str) -> IndexInfo:
+    return IndexInfo(
+        id="cred-1",
+        project_name="demo",
+        repo_name="sp",
+        index_type="knowledge_base_sharepoint",
+        full_name="cred-1-demo-sp",
+        created_by={"id": owner_id, "username": owner_id, "name": owner_id},
+        processed_files=[],
+        sharepoint=SharePointIndexInfo(
+            site_url="https://t.sharepoint.com/sites/s",
+            auth_type="oauth_codemie",
+            oauth_client_id="c",
+            access_token="tok",
+            expires_at=123,
+        ),
+        provider_fields=IndexInfoProviderFields(
+            provider_id="prov",
+            toolkit_id="tk",
+            base_params={"otp": "param", "datasource_id": "d"},
+            otp="secret",
+        ),
+    )
+
+
+def _plain_row(owner_id: str) -> IndexInfo:
+    return IndexInfo(
+        id="plain-1",
+        project_name="demo",
+        repo_name="plain",
+        index_type="code",
+        full_name="plain-1-demo-plain",
+        created_by={"id": owner_id, "username": owner_id, "name": owner_id},
+        processed_files=[],
+        sharepoint=None,
+        provider_fields=None,
+    )
+
+
+def _assert_sharepoint_stripped(item: dict) -> None:
+    for key in RESPONSE_WITHHELD_FIELDS["sharepoint"]:
+        assert key not in item["sharepoint"]
+    assert item["sharepoint"]["site_url"] == "https://t.sharepoint.com/sites/s"
+    assert item["sharepoint"]["auth_type"] == "oauth_codemie"
+    assert item["sharepoint"]["oauth_client_id"] == "c"
+
+
+def _assert_provider_fields_stripped(item: dict) -> None:
+    for key in RESPONSE_WITHHELD_FIELDS["provider_fields"]:
+        assert key not in item["provider_fields"]
+    assert item["provider_fields"]["provider_id"] == "prov"
+    assert item["provider_fields"]["base_params"] == {"otp": "param", "datasource_id": "d"}
+
+
+def _assert_source_untouched(row: IndexInfo) -> None:
+    assert row.sharepoint.access_token == "tok"
+    assert row.sharepoint.expires_at == 123
+    assert row.provider_fields.otp == "secret"
+
+
+@pytest.mark.parametrize("owner_id", CREDENTIAL_OWNERS)
+@patch(
+    "codemie.service.settings.scheduler_settings_service.SchedulerSettingsService.get_scheduler_settings_for_datasources",
+    return_value={},
+)
+@patch("codemie.rest_api.routers.index.queries.GuardrailService.get_entity_guardrail_assignments", return_value=[])
+@patch("codemie.rest_api.routers.index.queries.Ability")
+@patch("codemie.rest_api.routers.index.queries._validate_remote_entities_and_raise")
+@patch("codemie.rest_api.routers.index.queries._get_index_by_id_or_raise")
+def test_get_index_info_strips_credentials(
+    mock_get_index, _mock_validate, mock_ability, _mock_guardrails, _mock_scheduler, owner_id, auth_headers
+):
+    row = _credential_row(owner_id)
+    mock_get_index.return_value = row
+    mock_ability.return_value.can.return_value = True
+    mock_ability.return_value.list.return_value = []
+
+    response = client.get("/v1/index/cred-1", headers=auth_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    _assert_sharepoint_stripped(body)
+    _assert_provider_fields_stripped(body)
+    _assert_source_untouched(row)
+
+
+LIST_PAGINATION = {"page": 0, "per_page": 10, "total": 2, "pages": 1}
+
+
+@pytest.mark.parametrize("owner_id", CREDENTIAL_OWNERS)
+@patch("codemie.rest_api.routers.index.queries.IndexStatusService.get_index_info_list")
+def test_index_list_strips_credentials(mock_list, owner_id, auth_headers):
+    row = _credential_row(owner_id)
+    mock_list.return_value = {
+        "data": [IndexListItem(**row.model_dump()), IndexListItem(**_plain_row(owner_id).model_dump())],
+        "pagination": LIST_PAGINATION,
+    }
+
+    response = client.get("/v1/index", headers=auth_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["pagination"] == LIST_PAGINATION
+    item, plain = body["data"]
+    _assert_sharepoint_stripped(item)
+    assert "provider_fields" not in item
+    assert plain["sharepoint"] is None
+    assert "provider_fields" not in plain
+    _assert_source_untouched(row)
+
+
+@pytest.mark.parametrize("owner_id", CREDENTIAL_OWNERS)
+@patch("codemie.rest_api.routers.index.queries.IndexStatusService.get_index_info_list")
+def test_index_list_full_response_strips_credentials(mock_list, owner_id, auth_headers):
+    row = _credential_row(owner_id)
+    mock_list.return_value = {"data": [row, _plain_row(owner_id)], "pagination": LIST_PAGINATION}
+
+    response = client.get("/v1/index?full_response=true", headers=auth_headers)
+
+    assert response.status_code == 200
+    item, plain = response.json()["data"]
+    _assert_sharepoint_stripped(item)
+    _assert_provider_fields_stripped(item)
+    assert plain["sharepoint"] is None
+    assert plain["provider_fields"] is None
+    _assert_source_untouched(row)
+
+
+@pytest.mark.parametrize("owner_id", CREDENTIAL_OWNERS)
+@patch("codemie.rest_api.routers.index.queries.KnowledgeBaseIndexInfo.get_all")
+@patch("codemie.rest_api.routers.index.queries.KnowledgeBaseIndexInfo.filter_by_names_or_user")
+def test_knowledge_bases_strips_credentials(mock_filter, mock_get_all, owner_id, auth_headers):
+    sharepoint_row = _credential_row(owner_id)
+    sharepoint_row.provider_fields = None
+    provider_row = _credential_row(owner_id)
+    provider_row.id = "prov-1"
+    provider_row.sharepoint = None
+    rows = [sharepoint_row, provider_row, _plain_row(owner_id)]
+    mock_get_all.return_value = rows
+    mock_filter.return_value = rows
+
+    response = client.get("/v1/knowledge_bases", headers=auth_headers)
+
+    assert response.status_code == 200
+    sharepoint_item, provider_item, plain = response.json()
+    _assert_sharepoint_stripped(sharepoint_item)
+    assert sharepoint_item["provider_fields"] is None
+    _assert_provider_fields_stripped(provider_item)
+    assert provider_item["sharepoint"] is None
+    assert plain["sharepoint"] is None
+    assert plain["provider_fields"] is None
+    assert sharepoint_row.sharepoint.access_token == "tok"
+    assert sharepoint_row.sharepoint.expires_at == 123
+    assert provider_row.provider_fields.otp == "secret"
+
+
+KNOWLEDGE_BASE_ROLES = (
+    pytest.param({"is_admin": True}, True, id="admin"),
+    pytest.param({"is_maintainer": True}, True, id="maintainer"),
+    pytest.param({}, False, id="user"),
+)
+
+
+@pytest.mark.parametrize(("role", "lists_all"), KNOWLEDGE_BASE_ROLES)
+@patch("codemie.rest_api.security.user.config.ENV", "production")
+@patch("codemie.rest_api.routers.index.queries.KnowledgeBaseIndexInfo.get_all")
+@patch("codemie.rest_api.routers.index.queries.KnowledgeBaseIndexInfo.filter_by_names_or_user")
+def test_knowledge_bases_strips_credentials_for_every_role(mock_filter, mock_get_all, role, lists_all):
+    user = User(id="test_user", username="test_user", name="test_user", **role)
+
+    def mock_authenticate(request: Request = None):
+        if request:
+            request.state.user = user
+        return user
+
+    row = _credential_row("other_user")
+    mock_get_all.return_value = [row]
+    mock_filter.return_value = [row]
+    client.app.dependency_overrides[authenticate] = mock_authenticate
+    try:
+        response = client.get("/v1/knowledge_bases", headers={"user-id": user.id})
+    finally:
+        client.app.dependency_overrides = {}
+
+    assert response.status_code == 200
+    (item,) = response.json()
+    _assert_sharepoint_stripped(item)
+    _assert_provider_fields_stripped(item)
+    _assert_source_untouched(row)
+    assert mock_get_all.called is lists_all
+    assert mock_filter.called is not lists_all
+
+
+def test_knowledge_bases_schema_does_not_advertise_withheld_fields():
+    response_schema = app_for_client.openapi()["paths"]["/v1/knowledge_bases"]["get"]["responses"]["200"]
+
+    assert "IndexInfo" not in str(response_schema)

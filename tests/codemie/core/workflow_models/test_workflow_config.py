@@ -396,6 +396,20 @@ class TestWorkflowConfigUpdatePreservesHistory:
                 assert session.get(WorkflowConfig, "wf_stale") is None
 
 
+def test_get_by_icon_url_returns_only_workflows_with_that_exact_url():
+    engine = create_engine("sqlite:///:memory:")
+    SQLModel.metadata.create_all(engine, tables=[WorkflowConfig.__table__])
+
+    with patch.object(WorkflowConfig, "get_engine", return_value=engine):
+        WorkflowConfig(id="wf_a", name="A", description="d", icon_url="icon-a").save()
+        WorkflowConfig(id="wf_b", name="B", description="d", icon_url="icon-b").save()
+        WorkflowConfig(id="wf_c", name="C", description="d", icon_url="icon-a").save()
+
+        matches = WorkflowConfig.get_by_icon_url("icon-a")
+
+    assert sorted(workflow.id for workflow in matches) == ["wf_a", "wf_c"]
+
+
 def test_template_from_yaml_extracts_required_variables():
     raw = (
         "name: Example\n"
@@ -505,3 +519,87 @@ def test_template_from_yaml_returns_none_when_execution_config_is_not_a_mapping(
     from codemie.core.workflow_models.workflow_config import WorkflowConfigTemplate
 
     assert WorkflowConfigTemplate.from_yaml(raw) is None
+
+
+@pytest.mark.parametrize("yaml_mode", ["Legacy", "Autonomous", "42"])
+def test_parse_execution_config_ignores_mode_key_in_yaml(yaml_mode):
+    """The run path parses yaml_config too: a top-level `mode` in it must not change or break the workflow mode."""
+    from codemie.core.workflow_models import WorkflowMode
+
+    workflow = WorkflowConfig(
+        name="wf",
+        description="d",
+        yaml_config=(
+            f"mode: {yaml_mode}\n"
+            "assistants:\n- id: helper\n"
+            "states:\n- id: ask\n  assistant_id: helper\n  task: Say hello\n  next:\n    state_id: end\n"
+        ),
+    )
+
+    workflow.parse_execution_config()
+
+    assert workflow.mode == WorkflowMode.SEQUENTIAL
+    assert [state.id for state in workflow.states] == ["ask"]
+
+
+class TestWorkflowConfigHeadroomFields:
+    def _parse(self, data):
+        import yaml
+
+        wf = WorkflowConfig(name="Test", description="Test", yaml_config=yaml.dump(data))
+        wf.parse_execution_config()
+        return wf
+
+    def test_parse_execution_config_headroom(self):
+        from codemie.service.headroom.models import HeadroomOverride, HeadroomStrategy
+
+        wf = self._parse({"headroom": {"strategy": "aggressive"}, "states": []})
+
+        assert wf.headroom_config == HeadroomOverride(strategy=HeadroomStrategy.AGGRESSIVE)
+        assert wf.headroom_config.enabled is None
+        assert wf.headroom_config.compress_user_messages is None
+        assert wf.headroom_config.compress_tool_outputs is None
+
+    def test_parse_execution_config_assistant_headroom(self):
+        from codemie.service.headroom.models import HeadroomOverride
+
+        wf = self._parse(
+            {
+                "assistants": [
+                    {"id": "a1", "system_prompt": "p", "headroom": {"enabled": True}},
+                    {"id": "a2", "system_prompt": "p"},
+                ],
+                "states": [],
+            }
+        )
+
+        assert wf.assistants[0].headroom == HeadroomOverride(enabled=True)
+        assert wf.assistants[1].headroom is None
+
+    def test_parse_execution_config_absent_headroom_is_none(self):
+        wf = self._parse({"headroom": {"enabled": True}, "states": []})
+        assert wf.headroom_config is not None
+
+        wf = self._parse({"states": []})
+        assert wf.headroom_config is None
+
+    def test_headroom_config_defaults_to_none(self):
+        assert WorkflowConfig(name="Test", description="Test").headroom_config is None
+
+    def test_template_inherits_headroom_config(self):
+        from codemie.core.workflow_models.workflow_config import WorkflowConfigTemplate
+
+        assert "headroom_config" in WorkflowConfigTemplate.model_fields
+
+
+def test_headroom_config_visibility_in_responses():
+    from codemie.core.workflow_models.workflow_config import (
+        WorkflowConfigBase,
+        WorkflowConfigListResponse,
+        WorkflowConfigTemplate,
+    )
+
+    assert "headroom_config" in WorkflowConfigBase.model_fields
+    assert "headroom_config" in WorkflowConfigTemplate.model_fields
+    # The minimal list model excludes heavy fields; the editor reads headroom_config from the detail endpoint.
+    assert "headroom_config" not in WorkflowConfigListResponse.model_fields

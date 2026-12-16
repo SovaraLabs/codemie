@@ -21,6 +21,7 @@ from langchain_core.documents import Document
 
 from codemie.core.models import KnowledgeBase
 from codemie.datasource.exceptions import MissingIntegrationException, InvalidQueryException
+from codemie.datasource.confluence_tags import build_tags_and_summary
 from codemie.datasource.confluence_datasource_processor import (
     IndexKnowledgeBaseConfluenceConfig,
     ConfluenceDatasourceProcessor,
@@ -166,13 +167,13 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
         # Check the content of the first window
         expected_0 = "# Header\nDocument 0\n\n# Header\nDocument 1\n\n# Header\nDocument 2"
         self.assertEqual(result[0].page_content, expected_0)
-        # Metadata should have header removed
-        self.assertEqual(result[0].metadata, {})
+        # Header N metadata is removed; no section carries a "header" value, so none is set
+        self.assertEqual(result[0].metadata, {"header": ""})
 
         # Check the content of the second window
         expected_1 = "# Header\nDocument 2\n\n# Header\nDocument 3\n\n# Header\nDocument 4"
         self.assertEqual(result[1].page_content, expected_1)
-        self.assertEqual(result[1].metadata, {})
+        self.assertEqual(result[1].metadata, {"header": ""})
 
     def test_empty_markdown_chunks(self):
         result = self.processor.join_markdown_chunks_by_window([], window_size=2, window_overlap=1)
@@ -206,6 +207,8 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
                     "Header 1": "Content",
                     "docid": 123,
                     "title": "",
+                    "tags": [],
+                    "summary": "",
                     "header": "Content",
                     "instructions": "",
                     "reference": "1",
@@ -218,6 +221,8 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
                     "Header 2": "More content",
                     "docid": 123,
                     "title": "",
+                    "tags": [],
+                    "summary": "",
                     "header": "More content",
                     "instructions": "",
                     "reference": "1.1",
@@ -250,8 +255,76 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
         self.assertEqual(result[1].page_content, "# Content2\nText 2.\n\n# Content3\nText 3.\n\n# Content4\nText 4.")
         self.assertEqual(
             result[0].metadata,
-            {"docid": 123, "title": "", "header": "Content1", "instructions": "", "reference": "1"},
+            {
+                "docid": 123,
+                "title": "",
+                "tags": [],
+                "summary": "",
+                "header": "Content1 Content2 Content3",
+                "instructions": "",
+                "reference": "1",
+            },
         )
+
+    def test_intro_before_first_heading_gives_the_heading_in_header(self):
+        ConfluenceDatasourceProcessor.use_window_joining = True
+        docs = [Document("Intro paragraph.\n\n## Overview\nBody text.", metadata={"title": "Short page"})]
+
+        result = ConfluenceDatasourceProcessor._parse_confluence_docs(docs)
+
+        self.assertEqual(1, len(result))
+        self.assertEqual("Overview", result[0].metadata["header"])
+
+    def test_window_header_holds_every_heading_in_order(self):
+        sections = [
+            Document("A", metadata={"Header 1": "First", "header": "First"}),
+            Document("B", metadata={"Header 1": "Second", "header": "Second"}),
+            Document("C", metadata={"Header 1": "Third", "header": "Third"}),
+        ]
+
+        result = ConfluenceDatasourceProcessor.join_docs_window(sections)
+
+        self.assertEqual("First Second Third", result.metadata["header"])
+
+    def test_window_header_skips_empty_values(self):
+        sections = [
+            Document("A", metadata={"header": ""}),
+            Document("B", metadata={"header": "Second"}),
+            Document("C", metadata={"header": ""}),
+        ]
+
+        result = ConfluenceDatasourceProcessor.join_docs_window(sections)
+
+        self.assertEqual("Second", result.metadata["header"])
+
+    def test_window_header_lists_a_repeated_heading_once(self):
+        sections = [
+            Document("A", metadata={"header": "Same"}),
+            Document("B", metadata={"header": "Other"}),
+            Document("C", metadata={"header": "Same"}),
+        ]
+
+        result = ConfluenceDatasourceProcessor.join_docs_window(sections)
+
+        self.assertEqual("Same Other", result.metadata["header"])
+
+    def test_second_heading_of_a_short_page_is_in_the_chunk_header(self):
+        ConfluenceDatasourceProcessor.use_window_joining = True
+        docs = [Document("Intro.\n\n## Overview\nText.\n\n## Zorblax rollout\nMore text.", metadata={"title": "Short"})]
+
+        result = ConfluenceDatasourceProcessor._parse_confluence_docs(docs)
+
+        self.assertEqual(1, len(result))
+        self.assertEqual("Overview Zorblax rollout", result[0].metadata["header"])
+
+    def test_page_without_headings_has_empty_header(self):
+        ConfluenceDatasourceProcessor.use_window_joining = True
+        docs = [Document("Just a paragraph of text.", metadata={"title": "Plain"})]
+
+        result = ConfluenceDatasourceProcessor._parse_confluence_docs(docs)
+
+        self.assertEqual(1, len(result))
+        self.assertEqual("", result[0].metadata["header"])
 
     def test_split_documents(self):
         docs = [
@@ -271,7 +344,7 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
                     metadata={
                         "source": "source_url",
                         "title": "Title1",
-                        "header": "Content1",
+                        "header": "Content1 Content2 Content3",
                         "instructions": "",
                         "reference": "1",
                     },
@@ -281,7 +354,7 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
                     metadata={
                         "source": "source_url",
                         "title": "Title1",
-                        "header": "Content2",
+                        "header": "Content2 Content3 Content4",
                         "instructions": "",
                         "reference": "2",
                     },
@@ -480,3 +553,71 @@ class TestConfluenceDatasourceProcessor(unittest.TestCase):
         cql = "type=page AND space=DEV"
         expected = "(type=page AND space=DEV) ORDER BY type DESC"
         self.assertEqual(ConfluenceDatasourceProcessor._enhance_cql_query(cql), expected)
+
+
+class TestConfluenceTagsAndSummary(unittest.TestCase):
+    @staticmethod
+    def _propagate(metadata):
+        source = Document(page_content="body", metadata=metadata)
+        chunks = [Document(page_content="a", metadata={}), Document(page_content="b", metadata={})]
+        ConfluenceDatasourceProcessor._propagate_metadata(chunks, source)
+        return chunks
+
+    def test_labels_become_tags_and_summary(self):
+        chunks = self._propagate({"title": "Title", "labels": ["release", "howto"]})
+        for chunk in chunks:
+            self.assertEqual(chunk.metadata["tags"], ["release", "howto"])
+            self.assertEqual(chunk.metadata["summary"], "Title. Tags: release, howto")
+            self.assertNotIn("labels", chunk.metadata)
+
+    def test_no_labels_summary_is_title_only(self):
+        for metadata in ({"title": "Title"}, {"title": "Title", "labels": []}, {"title": "Title", "labels": None}):
+            chunks = self._propagate(metadata)
+            self.assertEqual(chunks[0].metadata["tags"], [])
+            self.assertEqual(chunks[0].metadata["summary"], "Title.")
+            self.assertNotIn("labels", chunks[0].metadata)
+
+    def test_bounds_and_sanitizing(self):
+        long_title = "T" * 500
+        labels = [f"tag{i}" for i in range(30)]
+        tags, summary = build_tags_and_summary(
+            Document(page_content="", metadata={"title": long_title, "labels": labels})
+        )
+        self.assertEqual(len(tags), 30)
+        self.assertEqual(summary.count("tag"), 20)
+        self.assertLessEqual(len(summary), 500)
+
+        tags, summary = build_tags_and_summary(
+            Document(page_content="", metadata={"title": "A<b>\nC", "labels": ["x" * 80, "<y>\tz"]})
+        )
+        self.assertEqual(tags[0], "x" * 80)
+        self.assertIn("x" * 50, summary)
+        self.assertNotIn("x" * 51, summary)
+        self.assertEqual(tags[1], "y z")
+        self.assertNotIn("<", summary)
+        self.assertNotIn(">", summary)
+        self.assertNotIn("\n", summary)
+        self.assertNotIn("\t", summary)
+
+    def test_missing_title_gives_no_junk_summary(self):
+        for metadata in ({"title": None}, {"title": ""}, {}):
+            self.assertEqual(build_tags_and_summary(Document(page_content="", metadata=metadata)), ([], ""))
+
+    def test_stored_tags_keep_labels_beyond_summary_bounds(self):
+        labels = [f"label{i}-" + "z" * 60 for i in range(25)]
+        tags, summary = build_tags_and_summary(Document(page_content="", metadata={"title": "T", "labels": labels}))
+        self.assertEqual(tags, labels)
+        self.assertNotIn("label24", summary)
+        self.assertNotIn("z" * 51, summary)
+
+    def test_stored_tags_have_a_safety_cap(self):
+        labels = [f"tag{i}" for i in range(500)]
+        tags, _ = build_tags_and_summary(Document(page_content="", metadata={"title": "T", "labels": labels}))
+        self.assertEqual(len(tags), 200)
+
+    def test_loader_includes_labels(self):
+        config = ConfluenceConfig(url="https://confluence.example.com", token="t", cloud=False)
+        loader = ConfluenceDatasourceProcessor._initialize_confluence_loader(
+            config, IndexKnowledgeBaseConfluenceConfig(cql="type = page")
+        )
+        self.assertTrue(loader.include_labels)

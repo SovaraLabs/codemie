@@ -33,6 +33,7 @@ from codemie.workflows.validation.models import CrossRefError
 from codemie.workflows.validation.line_lookup import (
     extract_line_numbers,
     YamlLineFinder,
+    NullYamlLineFinder,
     _convert_path_to_string,
 )
 
@@ -116,6 +117,13 @@ invalid_format_yaml = "::: this is not yaml :::"
 
 def test_valid_schema():
     workflow_config = yaml.safe_load(valid_yaml)
+    assert _validate_workflow_execution_config_schema(WORKFLOW_EXECUTION_CONFIG_SCHEMA, workflow_config) == []
+
+
+@pytest.mark.parametrize("yaml_mode", ["Legacy", "Autonomous", "Sequential", 42])
+def test_schema_accepts_any_top_level_mode_key(yaml_mode):
+    """`mode` comes from the request, not the YAML: a YAML `mode` key is accepted on save and ignored."""
+    workflow_config = {**yaml.safe_load(valid_yaml), "mode": yaml_mode}
     assert _validate_workflow_execution_config_schema(WORKFLOW_EXECUTION_CONFIG_SCHEMA, workflow_config) == []
 
 
@@ -826,3 +834,239 @@ def test_max_nesting_level_passes_schema():
     """)
     errors = _validate_workflow_execution_config_schema(WORKFLOW_EXECUTION_CONFIG_SCHEMA, config)
     assert errors == []
+
+
+_COMMENTED_CROSS_REF_YAML = """\
+# Notes the client typed
+# which the re-dump drops
+assistants: []
+
+tools: []
+custom_nodes: []
+
+states:
+  - id: state_1
+    assistant_id: unknown_assistant
+    next:
+      state_id: end
+"""
+
+
+def _cross_ref_line(line_source_yaml=None) -> int:
+    rewritten = yaml.safe_dump(yaml.safe_load(_COMMENTED_CROSS_REF_YAML), sort_keys=False)
+    with pytest.raises(WorkflowExecutionConfigCrossReferenceValidationError) as exc_info:
+        validate_workflow_execution_config_yaml(rewritten, line_source_yaml)
+    [error] = exc_info.value.to_dict()["errors"]
+    return error["config_line"]
+
+
+def test_validate_workflow_execution_config_yaml_reports_lines_of_the_line_source_text():
+    client_line = next(n for n, text in enumerate(_COMMENTED_CROSS_REF_YAML.splitlines(), 1) if "assistant_id" in text)
+
+    assert _cross_ref_line(_COMMENTED_CROSS_REF_YAML) == client_line
+    assert _cross_ref_line() != client_line  # without it the line comes from the re-dumped text
+
+
+_HEADROOM_STATES = """
+    states:
+      - id: s1
+        assistant_id: asst-1
+        task: ""
+        next:
+          state_id: end
+"""
+
+
+def _headroom_errors(text):
+    return _validate_workflow_execution_config_schema(WORKFLOW_EXECUTION_CONFIG_SCHEMA, yaml.safe_load(text))
+
+
+def test_headroom_blocks_pass_schema():
+    errors = _headroom_errors(
+        """
+    headroom:
+      enabled: true
+      compress_user_messages: false
+      compress_tool_outputs: true
+      strategy: aggressive
+    assistants:
+      - id: a1
+        system_prompt: hi
+        headroom:
+          enabled: false
+          strategy: lossless
+"""
+        + _HEADROOM_STATES
+    )
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        "headroom:\n      bogus: 1",
+        "headroom:\n      strategy: turbo",
+        "headroom:\n      enabled: maybe",
+    ],
+)
+def test_top_level_headroom_invalid_rejected(block):
+    assert _headroom_errors("    " + block + "\n" + _HEADROOM_STATES) != []
+
+
+@pytest.mark.parametrize("inner", ["bogus: 1", "strategy: turbo"])
+def test_node_headroom_invalid_rejected(inner):
+    errors = _headroom_errors(
+        f"""
+    assistants:
+      - id: a1
+        system_prompt: hi
+        headroom:
+          {inner}
+"""
+        + _HEADROOM_STATES
+    )
+    assert errors != []
+
+
+def test_unknown_keys_elsewhere_still_accepted():
+    errors = _headroom_errors(
+        """
+    some_unknown_key: 1
+    assistants:
+      - id: a1
+        system_prompt: hi
+        unknown_node_key: 2
+"""
+        + _HEADROOM_STATES
+    )
+    assert errors == []
+
+
+def test_schema_strategy_enum_matches_headroom_strategy():
+    from codemie.service.headroom.models import HeadroomStrategy
+
+    ref = {"$ref": "#/$defs/HeadroomOverride"}
+    assert WORKFLOW_EXECUTION_CONFIG_SCHEMA["properties"]["headroom"] == ref
+    assert WORKFLOW_EXECUTION_CONFIG_SCHEMA["$defs"]["Assistant"]["properties"]["headroom"] == ref
+    strategy = WORKFLOW_EXECUTION_CONFIG_SCHEMA["$defs"]["HeadroomOverride"]["properties"]["strategy"]
+    assert set(strategy["enum"]) == {s.value for s in HeadroomStrategy}
+
+
+# ============================================================================
+# MCP server line lookup
+# ============================================================================
+
+_MCP_YAML = """assistants:
+  - id: a1
+    model: gpt-4
+    mcp_servers:
+      - name: s1
+        mcp_config_id: c1
+      - {name: s2, mcp_config_id: c2}
+  - id: a2
+    model: gpt-4
+    mcp_servers: []
+  - id: a3
+    model: gpt-4
+  - &shared
+    id: a4
+    model: gpt-4
+    mcp_servers:
+      - &srv
+        name: s4
+        mcp_config_id: c4
+  - id: a5
+    model: gpt-4
+    mcp_servers:
+      - *srv
+tools:
+  - id: t1
+    tool: plain
+  - id: t2
+    tool: mcp
+    mcp_server:
+      name: ts
+      mcp_config_id: c5
+  - id: t3
+    tool: mcp
+    mcp_server: {name: tf, mcp_config_id: c6}
+"""
+
+
+def _mcp_finder(yaml_text=_MCP_YAML):
+    return YamlLineFinder.from_yaml(yaml_text, yaml.safe_load(yaml_text))
+
+
+def _collect(workflow):
+    from codemie.service.mcp.access_control import MCPAccessControlService
+
+    return MCPAccessControlService.collect_workflow_mcp_nodes(workflow)
+
+
+def _mcp_nodes(yaml_text=_MCP_YAML):
+    from codemie.core.workflow_models import WorkflowConfig
+
+    workflow = WorkflowConfig(name="wf", description="d", yaml_config=yaml_text)
+    workflow.parse_execution_config()
+    return _collect(workflow)
+
+
+@pytest.mark.parametrize(
+    "kind, index, server_index, node_id, line",
+    [
+        ("assistant", 0, 0, "a1", 5),
+        ("assistant", 0, 1, "a1", 7),  # flow style
+        ("assistant", 3, 0, "a4", 17),  # anchor definition line
+        ("assistant", 4, 0, "a5", 17),  # alias resolves to anchor definition
+        ("tool", 1, None, "t2", 30),
+        ("tool", 2, None, "t3", 34),  # flow style
+    ],
+)
+def test_find_line_for_mcp_server(kind, index, server_index, node_id, line):
+    assert _mcp_finder().find_line_for_mcp_server(kind, index, server_index, node_id) == line
+
+
+def test_find_line_for_mcp_server_empty_and_missing_lists_give_node_line_or_none():
+    finder = _mcp_finder()
+    assert finder.find_line_for_mcp_server("assistant", 1, 0, "a2") == 8
+    assert finder.find_line_for_mcp_server("assistant", 2, 0, "a3") == 11
+    assert finder.find_line_for_mcp_server("tool", 0, None, "t1") == 25
+    assert finder.find_line_for_mcp_server("assistant", 9, 0, None) is None
+
+
+def test_find_line_for_mcp_server_mismatched_id_gives_node_line():
+    # position assistants[0] holds a1, but the node is a3: its own line wins, not that position's server line
+    assert _mcp_finder().find_line_for_mcp_server("assistant", 0, 0, "a3") == 11
+
+
+def test_null_finder_find_line_for_mcp_server_returns_none():
+    assert NullYamlLineFinder().find_line_for_mcp_server("assistant", 0, 0, "a1") is None
+
+
+def test_every_collected_mcp_node_resolves_to_its_entry_line():
+    finder = _mcp_finder()
+    lines = {
+        (a.kind, a.index, a.server_index): finder.find_line_for_mcp_server(a.kind, a.index, a.server_index, a.node_id)
+        for a, _ in _mcp_nodes()
+    }
+    assert lines == {
+        ("assistant", 0, 0): 5,
+        ("assistant", 0, 1): 7,
+        ("assistant", 3, 0): 17,
+        ("assistant", 4, 0): 17,
+        ("tool", 1, None): 30,
+        ("tool", 2, None): 34,
+    }
+
+
+def test_mcp_lookup_resolves_against_source_yaml_after_model_rewrite():
+    from codemie.core.workflow_models import WorkflowConfig
+
+    workflow = WorkflowConfig(name="wf", description="d", yaml_config=_MCP_YAML)
+    workflow._source_yaml_config = _MCP_YAML
+    workflow.yaml_config = "# rewritten\n" + _MCP_YAML.replace("model: gpt-4", "model: other")
+    workflow.parse_execution_config()
+    source = workflow._source_yaml_config or workflow.yaml_config
+    finder = YamlLineFinder.from_yaml(source, yaml.safe_load(source))
+    address, _ = _collect(workflow)[0]
+    assert finder.find_line_for_mcp_server(address.kind, address.index, address.server_index, address.node_id) == 5

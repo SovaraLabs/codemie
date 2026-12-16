@@ -78,8 +78,8 @@ BELOW_FLOOR_ONLY = datetime(2026, 9, 1, tzinfo=timezone.utc)
 ABOVE_FLOOR_ONLY = datetime(2026, 7, 1, tzinfo=timezone.utc)
 
 #: The boundary the `mock_user` fixture below is entitled to: a plain member of no project at all.
-#: **Restricted with an empty project set, which matches nothing rather than everything** - the rule
-#: `AccessScope` holds and `SecureQueryBuilder`'s `minimum_should_match=0` already applied to the rows
+#: **Restricted with an empty project set, which still narrows** - the rule
+#: `AccessScope` holds and `SecureQueryBuilder`'s clause already applied to the rows
 #: this table's figures foot.
 _EXPECTED_SCOPE = AccessScope(unrestricted=False, user_id="test-user-id")
 
@@ -212,9 +212,8 @@ class TestTheAggregationsGroupOnTheNameAndCarryMoneyOnlyBelowTheFloor:
 
         assert agg["terms"]["field"] == WORKFLOW_NAME_KEYWORD_FIELD
         assert agg["terms"]["size"] == 100
-        # Candidate order stays document count: it is the only activity proxy Elasticsearch still
-        # holds now that the money it could have ranked by lives in the ledger.
-        assert agg["terms"]["order"] == {"_count": "desc"}
+        # Candidates rank by unique executions, then name, so the bucket cap keeps the busiest workflows.
+        assert agg["terms"]["order"] == [{"unique_executions": "desc"}, {"_key": "asc"}]
 
     def test_without_a_floor_the_workflows_aggregation_names_no_money_field_at_all(self, handler):
         """Asserted on the serialised body, because that is where the rule can be broken silently:
@@ -864,8 +863,8 @@ class TestTopWorkflowUsageMoneyComesFromTheSpendPort:
     """The second surface: one money column, no ratio."""
 
     @staticmethod
-    def _candidate(name: str) -> dict:
-        return {"workflow_name": name, "invocations": 7, PRE_FLOOR_MONEY_KEY: render_spend(None)}
+    def _candidate(name: str, *, invocations: int = 7) -> dict:
+        return {"workflow_name": name, "invocations": invocations, PRE_FLOOR_MONEY_KEY: render_spend(None)}
 
     @pytest.mark.asyncio
     async def test_the_port_is_keyed_on_the_resolved_id(self, handler):
@@ -911,18 +910,92 @@ class TestTopWorkflowUsageMoneyComesFromTheSpendPort:
         assert enriched.rows[0]["money_spent"] == 0.0
 
     @pytest.mark.asyncio
-    async def test_the_money_order_puts_an_absent_figure_last_rather_than_at_zero(self, handler):
-        rows = [self._candidate("absent"), self._candidate("zero"), self._candidate("large")]
+    async def test_rows_are_ordered_by_invocations_then_name_whatever_they_cost(self, handler):
+        """Money is totalled but never ranks the table: the busiest workflow leads even when it costs
+        least, a tie on invocations falls back to the name, and an absent figure keeps its place while
+        the footer says it is short."""
+        rows = [
+            self._candidate("beta", invocations=5),
+            self._candidate("busy", invocations=9),
+            self._candidate("alpha", invocations=5),
+        ]
         answers = {
-            "id-absent": SpendResult.no_figure(PERIOD),
-            "id-zero": SpendResult(figure=Decimal("0")),
-            "id-large": SpendResult(figure=Decimal("9")),
+            "id-beta": SpendResult(figure=Decimal("9")),
+            "id-busy": SpendResult(figure=Decimal("1")),
+            "id-alpha": SpendResult.no_figure(PERIOD),
         }
 
-        with _directory(absent="id-absent", zero="id-zero", large="id-large"), _patched_port(answers):
+        with _directory(beta="id-beta", busy="id-busy", alpha="id-alpha"), _patched_port(answers):
             enriched = await handler._enrich_top_workflow_usage_spending(rows, PERIOD_START, PERIOD_END)
 
-        assert [row["workflow_name"] for row in enriched.rows] == ["large", "zero", "absent"]
+        assert [row["workflow_name"] for row in enriched.rows] == ["busy", "alpha", "beta"]
+        assert enriched.totals["money_spent"] == 10.0
+        assert enriched.totals["money_spent_spend_partial"] is True
+
+
+class TestWorkflowsAreOrderedByCost:
+    """The workflows table reads by what each workflow cost, highest first, and the page is cut from
+    that order, so a later page continues the same ranking rather than restarting it."""
+
+    @staticmethod
+    async def _enrich_and_page(handler, candidates: list[dict], *, page: int = 0, per_page: int = 20):
+        return await handler._pipeline._enrich_and_page(
+            candidates=candidates,
+            columns=handler._get_workflows_columns(),
+            row_enricher=handler._enrich_workflows_spending,
+            window=(PERIOD_START, PERIOD_END),
+            page=page,
+            per_page=per_page,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_workflow_that_costs_more_leads_the_page_even_when_it_ran_less(self, handler):
+        candidates = [_candidate("X", total_runs=9), _candidate("Y", total_runs=2)]
+        answers = {"id-x": SpendResult(figure=Decimal("3")), "id-y": SpendResult(figure=Decimal("12"))}
+
+        with _directory(X="id-x", Y="id-y"), _patched_port(answers):
+            page, total_count, totals = await self._enrich_and_page(handler, candidates)
+
+        assert [row["workflow_name"] for row in page] == ["Y", "X"]
+        assert [row["total_cost_usd"] for row in page] == [12.0, 3.0]
+        assert total_count == 2
+        assert totals["total_cost_usd"] == 15.0
+
+    @pytest.mark.asyncio
+    async def test_a_later_page_slices_the_cost_order_not_the_run_order(self, handler):
+        candidates = [_candidate("A", total_runs=10), _candidate("B", total_runs=5), _candidate("C", total_runs=2)]
+        answers = {
+            "id-a": SpendResult(figure=Decimal("1")),
+            "id-b": SpendResult(figure=Decimal("9")),
+            "id-c": SpendResult(figure=Decimal("5")),
+        }
+
+        with _directory(A="id-a", B="id-b", C="id-c"), _patched_port(answers):
+            page, total_count, _ = await self._enrich_and_page(handler, candidates, page=1, per_page=1)
+
+        assert [row["workflow_name"] for row in page] == ["C"]
+        assert total_count == 3
+
+
+class TestTopWorkflowUsageIsOrderedByInvocations:
+    """The top-usage table ranks by how often a workflow was invoked, and the cost ordering that
+    `get_workflows` uses must not have leaked into it."""
+
+    @pytest.mark.asyncio
+    async def test_the_top_usage_table_is_ordered_by_invocations_not_by_cost(self, handler, mock_repository):
+        mock_repository.execute_aggregation_query.return_value = _as_result(
+            [_top_usage_bucket("Costly", invocations=1), _top_usage_bucket("Busy", invocations=20)]
+        )
+        answers = {"wf-busy": SpendResult(figure=Decimal("1")), "wf-costly": SpendResult(figure=Decimal("9"))}
+
+        with (
+            _cutover_at(ABOVE_FLOOR_ONLY),
+            _directory(Busy="wf-busy", Costly="wf-costly"),
+            _patched_port(answers),
+        ):
+            result = await handler.get_top_workflow_usage(start_date=PERIOD_START, end_date=PERIOD_END)
+
+        assert [row["workflow_name"] for row in result["data"]["rows"]] == ["Busy", "Costly"]
 
 
 class TestAClientSourceFilterReadsNoMoney:
@@ -1017,7 +1090,17 @@ class TestTheDashboardFilterReachesTheMoneyRead:
             await getattr(handler, entry)(time_period="last_30_days", users=["u1"], projects=["p1"])
 
         build.assert_awaited_once_with(["u1"], ["p1"])
-        rows = [_candidate("Nightly Report", pre_floor=_measured(10.0))]
+        # The top-usage enricher also reads `invocations`, which the workflows candidate does not carry.
+        rows = [{**_candidate("Nightly Report", pre_floor=_measured(10.0)), "invocations": 7}]
         with _directory(**{"Nightly Report": "wf-42"}), _patched_port({}, expect_period=AT_OR_ABOVE_FLOOR_LEG) as port:
             await captured["enricher"](rows, PERIOD_START, PERIOD_END)
         assert port.await_args.kwargs["report_filter"] is self.ASKED
+
+
+def test_workflows_request_uses_unique_executions_then_key_order(handler):
+    """Workflows terms agg orders by unique executions desc, then name asc, for a single global order."""
+    agg_body = handler._build_workflows_aggregation({"bool": {"filter": []}}, fetch_size=20)
+
+    order = agg_body["aggs"]["paginated_results"]["terms"]["order"]
+
+    assert order == [{"unique_executions": "desc"}, {"_key": "asc"}]

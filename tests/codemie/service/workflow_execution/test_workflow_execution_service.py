@@ -250,6 +250,75 @@ class TestResumeStates:
         state_a.save.assert_not_called()
 
 
+class TestStartProgress:
+    def test_interrupted_becomes_in_progress_and_returns_previous(self, service):
+        service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.INTERRUPTED
+
+        with patch.object(service, "_refresh_workflow_execution"):
+            previous = service.start_progress()
+
+        assert previous == WorkflowExecutionStatusEnum.INTERRUPTED
+        assert service.workflow_execution.overall_status == WorkflowExecutionStatusEnum.IN_PROGRESS
+        service.workflow_execution.update.assert_called_once_with(refresh=True)
+
+    def test_aborted_is_not_overwritten(self, service):
+        service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.ABORTED
+
+        with patch.object(service, "_refresh_workflow_execution"):
+            previous = service.start_progress()
+
+        assert previous is None
+        assert service.workflow_execution.overall_status == WorkflowExecutionStatusEnum.ABORTED
+        service.workflow_execution.update.assert_not_called()
+
+    def test_already_in_progress_is_noop(self, service):
+        service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.IN_PROGRESS
+
+        with patch.object(service, "_refresh_workflow_execution"):
+            previous = service.start_progress()
+
+        assert previous == WorkflowExecutionStatusEnum.IN_PROGRESS
+        assert service.workflow_execution.overall_status == WorkflowExecutionStatusEnum.IN_PROGRESS
+        service.workflow_execution.update.assert_not_called()
+
+    def test_missing_execution_returns_none(self, service):
+        service.workflow_execution = None
+
+        with patch.object(service, "_refresh_workflow_execution"):
+            assert service.start_progress() is None
+
+
+class TestRevertProgress:
+    def test_restores_previous_status_when_still_in_progress(self, service):
+        service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.IN_PROGRESS
+
+        with patch.object(service, "_refresh_workflow_execution"):
+            service.revert_progress(WorkflowExecutionStatusEnum.INTERRUPTED)
+
+        assert service.workflow_execution.overall_status == WorkflowExecutionStatusEnum.INTERRUPTED
+        service.workflow_execution.update.assert_called_once_with(refresh=True)
+
+    def test_keeps_aborted(self, service):
+        service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.ABORTED
+
+        with patch.object(service, "_refresh_workflow_execution"):
+            service.revert_progress(WorkflowExecutionStatusEnum.INTERRUPTED)
+
+        assert service.workflow_execution.overall_status == WorkflowExecutionStatusEnum.ABORTED
+        service.workflow_execution.update.assert_not_called()
+
+    @pytest.mark.parametrize("previous", [None, WorkflowExecutionStatusEnum.IN_PROGRESS])
+    def test_noop_without_a_status_to_restore(self, service, previous):
+        service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.IN_PROGRESS
+
+        with patch.object(service, "_refresh_workflow_execution") as mock_refresh:
+            service.revert_progress(previous)
+
+        mock_refresh.assert_not_called()
+        assert service.workflow_execution.overall_status == WorkflowExecutionStatusEnum.IN_PROGRESS
+        service.workflow_execution.update.assert_not_called()
+
+
 class TestStartState:
     @patch("codemie.service.workflow_execution.workflow_execution_service.WorkflowExecutionState")
     def test_saves_preceding_state_id_when_provided(self, mock_state_cls, service):
@@ -927,6 +996,32 @@ class TestFinishState:
 
         service.thought_queue.send.assert_not_called()
 
+    @pytest.mark.parametrize("late_status", [WorkflowExecutionStatusEnum.FAILED, WorkflowExecutionStatusEnum.SUCCEEDED])
+    @patch("codemie.service.workflow_execution.workflow_execution_service.WorkflowExecutionState.find_by_id")
+    def test_a_state_aborted_while_the_node_finished_stays_aborted(self, mock_find_by_id, service, late_status):
+        """An abort that lands after the node read the abort flag (e.g. during a strict contract check) wins."""
+        state = MagicMock(status=WorkflowExecutionStatusEnum.ABORTED, started_at=None, id="exec-state-4", task="t")
+        state.name = "state_a"
+        mock_find_by_id.return_value = state
+        service.thought_queue = MagicMock()
+
+        service.finish_state(execution_state_id="exec-state-4", output="contract violation", status=late_status)
+
+        assert state.status == WorkflowExecutionStatusEnum.ABORTED
+        state.save.assert_called_once()
+        payload = json.loads(service.thought_queue.send.call_args[0][0])
+        assert payload["workflow_state"]["status"] == WorkflowExecutionStatusEnum.ABORTED.value
+
+    @patch("codemie.service.workflow_execution.workflow_execution_service.WorkflowExecutionState.find_by_id")
+    def test_an_in_progress_state_takes_the_failed_status(self, mock_find_by_id, service):
+        state = MagicMock(status=WorkflowExecutionStatusEnum.IN_PROGRESS)
+        mock_find_by_id.return_value = state
+        service.thought_queue = None
+
+        service.finish_state(execution_state_id="exec-state-5", output="x", status=WorkflowExecutionStatusEnum.FAILED)
+
+        assert state.status == WorkflowExecutionStatusEnum.FAILED
+
 
 class TestWorkflowExecutionLockReentrant:
     def test_record_transition_does_not_deadlock_inside_lock(self, service):
@@ -1012,3 +1107,148 @@ class TestRunAttributesOnMetrics:
         call = mock_monitoring.send_workflow_execution_metric.call_args.kwargs
         assert call["workflow_execution_config"] is None
         assert call["run_attributes"] == {"team": "core"}
+
+
+class TestHeadroomMetric:
+    HEADROOM = "codemie.service.workflow_execution.workflow_execution_service.HeadroomMonitoringService"
+    SUMMARY_MANAGER = "codemie.service.workflow_execution.workflow_execution_service.request_summary_manager"
+
+    @staticmethod
+    def _summary(events):
+        from codemie.core.headroom_savings import HeadroomSavings
+        from codemie.service.request_summary_manager import RequestSummary
+
+        summary = RequestSummary(
+            request_id=EXECUTION_ID,
+            headroom_events=[
+                HeadroomSavings(
+                    tokens_original=o, tokens_compacted=c, tokens_saved=o - c, mode="sdk", strategy="balanced"
+                )
+                for o, c in events
+            ],
+        )
+        summary.calculate()
+        return summary
+
+    def test_names_the_reported_project(self, service):
+        from codemie.core.dependecies import litellm_context
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        token = litellm_context.set(LiteLLMContext(credentials=None, current_project="team-d"))
+        try:
+            with patch(self.HEADROOM) as headroom, patch(self.SUMMARY_MANAGER) as manager:
+                manager.get_summary.return_value = self._summary([(1000, 400)])
+                service._finish_summary()
+        finally:
+            litellm_context.reset(token)
+
+        assert headroom.send_compaction_metric.call_args.kwargs["project"] == "team-d"
+
+    def test_emits_one_event_with_summed_savings_and_consumes_it(self, service):
+        service.workflow_execution.conversation_id = "conv-1"
+        summary = self._summary([(1000, 400), (500, 300)])
+        with patch(self.HEADROOM) as headroom, patch(self.SUMMARY_MANAGER) as manager:
+            # the real manager recalculates on every get_summary
+            manager.get_summary.side_effect = lambda _id: (summary.calculate(), summary)[1]
+            service._finish_summary()
+            service._finish_summary()
+
+        headroom.send_compaction_metric.assert_called_once()
+        kwargs = headroom.send_compaction_metric.call_args.kwargs
+        assert kwargs["savings"].tokens_saved == 800
+        assert kwargs["conversation_id"] == "conv-1"
+        assert kwargs["request_id"] == EXECUTION_ID
+        assert kwargs["assistant_id"] is None
+        assert manager.clear_summary.call_count == 2
+
+    def test_no_event_without_savings(self, service):
+        with patch(self.HEADROOM) as headroom, patch(self.SUMMARY_MANAGER) as manager:
+            manager.get_summary.return_value = self._summary([])
+            service._finish_summary()
+
+        headroom.send_compaction_metric.assert_not_called()
+        manager.clear_summary.assert_called_once_with(EXECUTION_ID)
+
+    def test_emission_failure_never_blocks_cleanup(self, service):
+        with patch(self.HEADROOM) as headroom, patch(self.SUMMARY_MANAGER) as manager:
+            manager.get_summary.return_value = self._summary([(100, 50)])
+            headroom.send_compaction_metric.side_effect = RuntimeError("es down")
+            service._finish_summary()
+
+        manager.clear_summary.assert_called_once_with(EXECUTION_ID)
+
+
+class TestHeadroomMetricOnTerminalPaths:
+    """Every way an execution ends must go through _finish_summary so the Headroom saving is emitted once."""
+
+    MODULE = "codemie.service.workflow_execution.workflow_execution_service"
+
+    @staticmethod
+    def _summary():
+        from codemie.core.headroom_savings import HeadroomSavings
+        from codemie.service.request_summary_manager import RequestSummary
+
+        summary = RequestSummary(
+            request_id=EXECUTION_ID,
+            headroom_events=[
+                HeadroomSavings(tokens_original=1000, tokens_compacted=400, tokens_saved=600, mode="sdk", strategy="x")
+            ],
+        )
+        summary.calculate()
+        return summary
+
+    def _run(self, service, action, *, record_present: bool):
+        from contextlib import ExitStack
+
+        summary = self._summary()
+        if not record_present:
+            service.workflow_execution = None
+        with ExitStack() as stack:
+            headroom = stack.enter_context(patch(f"{self.MODULE}.HeadroomMonitoringService"))
+            manager = stack.enter_context(patch(f"{self.MODULE}.request_summary_manager"))
+            stack.enter_context(patch(f"{self.MODULE}.WorkflowMonitoringService"))
+            stack.enter_context(patch(f"{self.MODULE}.WorkflowExecutionState.get_all_by_fields", return_value=[]))
+            stack.enter_context(patch.object(service, "_refresh_workflow_execution"))
+            stack.enter_context(patch.object(service, "_calculate_tokens_usage", return_value={}))
+            stack.enter_context(patch.object(service, "_update_assistant_response_in_history"))
+            stack.enter_context(patch.object(service, "_abort_active_sub_execution"))
+            manager.get_summary.side_effect = lambda _id: (summary.calculate(), summary)[1]
+            action(service)
+        return headroom
+
+    @pytest.mark.parametrize("record_present", [True, False])
+    @pytest.mark.parametrize(
+        "action",
+        [
+            lambda svc: svc.fail(error_class="RuntimeError", error_message="boom"),
+            lambda svc: svc.abort(),
+            lambda svc: svc.finish(),
+        ],
+        ids=["fail", "abort", "finish"],
+    )
+    def test_each_ending_emits_the_headroom_metric_once(self, service, action, record_present):
+        service.workflow_execution_id = EXECUTION_ID
+        if record_present:
+            service.workflow_execution.overall_status = WorkflowExecutionStatusEnum.IN_PROGRESS
+
+        headroom = self._run(service, action, record_present=record_present)
+
+        headroom.send_compaction_metric.assert_called_once()
+        assert headroom.send_compaction_metric.call_args.kwargs["savings"].tokens_saved == 600
+
+
+def test_final_history_message_carries_workflow_cache_counts(service):
+    from codemie.core.models import TokensUsage
+    from codemie.rest_api.models.conversation import GeneratedMessage
+
+    assistant_message = GeneratedMessage(role="Assistant", message="")
+    service.workflow_execution.history = [GeneratedMessage(role="User", message="Say ok."), assistant_message]
+    service.workflow_execution.tokens_usage = TokensUsage(
+        input_tokens=5141, output_tokens=6, cached_tokens=5131, cache_creation_tokens=8, money_spent=0.0
+    )
+
+    with patch.object(service, "_get_thoughts_from_states", return_value=[]):
+        service._update_assistant_response_in_history("ok")
+
+    assert assistant_message.cache_read_input_tokens == 5131
+    assert assistant_message.cache_creation_input_tokens == 8

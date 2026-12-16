@@ -39,6 +39,13 @@ from codemie.rest_api.security.user import User
 from codemie.service.permission.permission_exceptions import PermissionAccessDenied
 
 
+@pytest.fixture(autouse=True)
+def _katas_enabled():
+    """Katas ship disabled; these tests exercise the enabled feature."""
+    with patch("codemie.configs.customer_config.CustomerConfig.is_feature_enabled", return_value=True):
+        yield
+
+
 @pytest.fixture
 def regular_user():
     """Regular non-admin user fixture."""
@@ -48,7 +55,7 @@ def regular_user():
 @pytest.fixture
 def admin_user():
     """Admin user fixture."""
-    return User(id="admin123", username="adminuser", name="Admin User", roles=["admin"])
+    return User(id="admin123", username="adminuser", name="Admin User", roles=["admin"], is_admin=True)
 
 
 @pytest.fixture

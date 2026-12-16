@@ -242,6 +242,32 @@ def test_sync_uploaded_files_skips_unsafe_token_and_registers_safe_one(
     assert len(synced) == 1
 
 
+def _foreign_tokens() -> list[str]:
+    """Another user's upload and a file of another user's workspace, as the reviewer reproduced them."""
+    return [_token("victim", "1b4e28ba_salaries.xlsx"), _token("workspace-ws-victim", "out/salaries.xlsx")]
+
+
+def test_sync_uploaded_files_skips_blobs_the_user_may_not_open(
+    service: AgentWorkspaceService, repository: _FakeRepository
+) -> None:
+    repository.get_by_id_for_user = MagicMock(return_value=None)  # type: ignore[method-assign]
+
+    service.sync_uploaded_files("conv-1", [*_foreign_tokens(), _token(USER_ID, "ok.pdf")], _user())
+
+    assert [f.blob_name for f in repository.files] == ["ok.pdf"]
+
+
+def test_register_generated_files_skips_blobs_the_user_may_not_open(
+    service: AgentWorkspaceService, repository: _FakeRepository
+) -> None:
+    repository.get_by_id_for_user = MagicMock(return_value=None)  # type: ignore[method-assign]
+    reply_links = [f"sandbox:/v1/files/{token}" for token in [*_foreign_tokens(), _token(USER_ID, "ok.pdf")]]
+
+    service.register_generated_files("conv-1", reply_links, _user())
+
+    assert [f.blob_name for f in repository.files] == ["ok.pdf"]
+
+
 def test_validate_run_files_rejects_a_source_owned_token(
     service: AgentWorkspaceService, repository: _FakeRepository
 ) -> None:
@@ -279,3 +305,32 @@ def test_workspace_reference_writes_refuse_unsafe_blobs(service: AgentWorkspaceS
         service._upsert_workspace_file_reference("ws-1", "secret.pdf", unsafe)
 
     service.file_repository.read_file.assert_not_called()
+
+
+def test_sync_uploaded_files_tolerates_a_concurrent_insert_of_the_same_path(
+    service: AgentWorkspaceService, repository: _FakeRepository
+) -> None:
+    """Two subagent builds sync the same upload at once; the loser hits uq_agent_workspace_files_workspace_path."""
+    from sqlalchemy.exc import IntegrityError
+
+    winner_row: list[AgentWorkspaceFile] = []
+
+    def save_file_losing_the_race(workspace_file: AgentWorkspaceFile) -> AgentWorkspaceFile:
+        winner = AgentWorkspaceFile(
+            workspace_id=workspace_file.workspace_id,
+            path=workspace_file.path,
+            blob_owner=workspace_file.blob_owner,
+            blob_name=workspace_file.blob_name,
+            mime_type=workspace_file.mime_type,
+            checksum=workspace_file.checksum,
+            size=workspace_file.size,
+        )
+        repository.files.append(winner)
+        winner_row.append(winner)
+        raise IntegrityError("insert", {}, Exception("uq_agent_workspace_files_workspace_path"))
+
+    repository.save_file = save_file_losing_the_race  # type: ignore[method-assign]
+
+    synced = service.sync_uploaded_files(EXECUTION_ID, [_token(USER_ID)], _entity())
+
+    assert [f.path for f in synced] == [winner_row[0].path]

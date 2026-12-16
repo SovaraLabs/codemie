@@ -25,6 +25,7 @@ from datetime import UTC, datetime, timezone
 
 from sqlmodel import Session, select
 
+from codemie.clients.postgres import get_async_session
 from codemie.configs.logger import logger
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.core.models import Application
@@ -33,6 +34,7 @@ from codemie.repository.user_repository import user_repository
 from codemie.service.user.active_user import require_active_user
 from codemie.rest_api.models.user_management import UserProject
 from codemie.rest_api.security.user import User
+from codemie.service.project.default_project_assignment import assign_users_as_default
 from codemie.service.activity.activity_models import (
     ActivityDomain,
     ActivityEntityType,
@@ -90,6 +92,31 @@ class ProjectAssignmentService:
             future.cancel()
             logger.warning("Project budget provider sync timed out after 30s; skipping")
             return None
+
+    @staticmethod
+    def refresh_member_shares(project_name: str) -> None:
+        """Re-split equal member shares after a membership change. Call after the membership commit.
+
+        Fail-open: a failure is logged and never fails the membership request.
+        """
+
+        async def _refresh() -> None:
+            from codemie.service.budget.project_budget_service import project_budget_service  # noqa: PLC0415
+
+            async with get_async_session() as session:
+                await project_budget_service.recompute_equal_shares(session, project_name)
+                await session.commit()
+            for key in list(_resolution_cache.keys()):
+                if key[0] == project_name:
+                    _resolution_cache.pop(key, None)
+
+        try:
+            ProjectAssignmentService._run_budget_provider_coro(_refresh())
+        except Exception as e:
+            logger.warning(
+                f"budget_event=member_share_refresh_failed component=project_assignment_service "
+                f"project_name={project_name!r} error={e!r}"
+            )
 
     @staticmethod
     def _build_member_provider_metadata(member_state) -> dict:
@@ -291,7 +318,7 @@ class ProjectAssignmentService:
         ProjectAssignmentService._validate_user_id_format(user_id)
 
         # Validate target user exists and is active
-        require_active_user(session, user_id, user_repository)
+        target_user = require_active_user(session, user_id, user_repository)
 
         # Check if already assigned
         existing = user_project_repository.get_by_user_and_project(session, user_id, project_name)
@@ -317,8 +344,12 @@ class ProjectAssignmentService:
                 event_type=UserManagementEvent.USER_PROJECT_ASSIGNED,
                 entity_type=ActivityEntityType.USER,
                 entity_id=user_id,
+                entity_label=target_user.name or target_user.username or user_id,
                 actor_id=actor.id,
                 attributes={"project_name": project_name, "is_project_admin": is_project_admin},
+                project_name=project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -368,7 +399,7 @@ class ProjectAssignmentService:
         ProjectAssignmentService._validate_user_id_format(user_id)
 
         # Validate target user exists and is active
-        require_active_user(session, user_id, user_repository)
+        target_user = require_active_user(session, user_id, user_repository)
 
         # Check if user is assigned to project
         membership = user_project_repository.get_by_user_and_project(session, user_id, project_name)
@@ -388,8 +419,12 @@ class ProjectAssignmentService:
                 event_type=UserManagementEvent.USER_PROJECT_ROLE_UPDATED,
                 entity_type=ActivityEntityType.USER,
                 entity_id=user_id,
+                entity_label=target_user.name or target_user.username or user_id,
                 actor_id=actor.id,
                 attributes={"project_name": project_name, "is_project_admin": is_project_admin},
+                project_name=project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -405,13 +440,14 @@ class ProjectAssignmentService:
         }
 
     @staticmethod
-    def bulk_assign_users_to_project(
+    def bulk_assign_users_to_project(  # noqa: PLR0913 - set_as_default extends an already-wide, callers-fixed signature
         session: Session,
         project: Application,
         users: list[dict],
         project_name: str,
         actor: User,
         action: str,
+        set_as_default: bool = False,
     ) -> list[dict]:
         """Bulk assign/upsert users to a project (all-or-nothing).
 
@@ -432,6 +468,7 @@ class ProjectAssignmentService:
             project_name: Project name
             actor: User performing the request
             action: Action string for logging
+            set_as_default: Also make the project each listed user's default project
 
         Returns:
             List of per-user result dicts
@@ -478,6 +515,16 @@ class ProjectAssignmentService:
                 help="Verify all user IDs and try again",
             )
 
+        labels = user_repository.get_display_labels(session, user_ids)
+
+        if set_as_default:
+            # Memberships are read inside, after the user rows are locked.
+            results = assign_users_as_default(session, users, project_name, actor, labels)
+            logger.info(
+                f"Bulk assignment with default completed: project={project_name}, total={len(users)}, by={actor.id}"
+            )
+            return results
+
         # Bulk-fetch existing assignments
         existing_assignments = user_project_repository.get_by_users_and_project(session, user_ids, project_name)
 
@@ -519,8 +566,12 @@ class ProjectAssignmentService:
                     event_type=event_type,
                     entity_type=ActivityEntityType.USER,
                     entity_id=user_id,
+                    entity_label=labels.get(user_id, user_id),
                     actor_id=actor.id,
                     attributes={"project_name": project_name, "is_project_admin": is_project_admin},
+                    project_name=project_name,
+                    actor_email=actor.email,
+                    actor_display_name=actor.name or None,
                 ),
                 session,
             )
@@ -529,6 +580,7 @@ class ProjectAssignmentService:
                     "user_id": user_id,
                     "action": action_taken,
                     "is_project_admin": is_project_admin,
+                    "is_default": False,
                 }
             )
 
@@ -620,6 +672,7 @@ class ProjectAssignmentService:
             )
 
         # Execute: bulk delete using pre-fetched records (avoids redundant query)
+        labels = user_repository.get_display_labels(session, user_ids)
         for record in existing_assignments.values():
             session.delete(record)
             ProjectAssignmentService._sync_project_budget_member_removed(session, project_name, record.user_id)
@@ -629,8 +682,12 @@ class ProjectAssignmentService:
                     event_type=UserManagementEvent.USER_PROJECT_REMOVED,
                     entity_type=ActivityEntityType.USER,
                     entity_id=record.user_id,
+                    entity_label=labels.get(record.user_id, record.user_id),
                     actor_id=actor.id,
                     attributes={"project_name": project_name},
+                    project_name=project_name,
+                    actor_email=actor.email,
+                    actor_display_name=actor.name or None,
                 ),
                 session,
             )
@@ -698,8 +755,12 @@ class ProjectAssignmentService:
                 event_type=UserManagementEvent.USER_PROJECT_REMOVED,
                 entity_type=ActivityEntityType.USER,
                 entity_id=user_id,
+                entity_label=target_user.name or target_user.username or user_id,
                 actor_id=actor.id,
                 attributes={"project_name": project_name},
+                project_name=project_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )

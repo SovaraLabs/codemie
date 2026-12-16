@@ -14,6 +14,7 @@
 
 from typing import Any, List, Optional
 
+from codemie_tools.base.artifact_publishing import PublishContext
 from codemie_tools.base.file_object import FileObject
 from codemie_tools.base.models import ToolKit, ToolSet
 from codemie_tools.data_management.file_system.toolkit import FileSystemToolkit
@@ -23,12 +24,15 @@ from codemie_tools.git.toolkit import GitToolkit
 
 from codemie.agents.tools.code.code_toolkit import CodeToolkit
 from codemie.configs import config, logger
+from codemie.configs.llm_config import is_unavailable
 from codemie.core.dependecies import get_indexed_repo, get_llm_by_credentials
 from codemie.core.models import CodeFields, CodeRepoType, GitRepo, ToolConfig
 from codemie.repository.repository_factory import FileRepositoryFactory
 from codemie.rest_api.models.assistant import Assistant, ContextType
 from codemie.rest_api.models.index import CodeIndexInfo
 from codemie.rest_api.security.user import User
+from codemie.service.llm_service.llm_service import llm_service
+from codemie.service.artifact_publisher import ArtifactPublisherService
 
 
 class ToolkitSettingService:
@@ -36,19 +40,28 @@ class ToolkitSettingService:
     def _resolve_image_generation_model(
         assistant: Optional[Assistant] = None, request: Optional[object] = None
     ) -> Optional[str]:
-        request_model = getattr(request, "image_generation_model", None)
-        if isinstance(request_model, str) and request_model.strip():
-            return request_model
+        """Use the first configured image model that is not administratively disabled."""
+        candidates = [
+            model
+            for model in (
+                getattr(request, "image_generation_model", None),
+                getattr(assistant, "image_generation_model", None),
+                config.IMAGE_GENERATION_MODEL,
+            )
+            if isinstance(model, str) and model.strip()
+        ]
+        if not candidates:
+            return None
 
-        assistant_model = getattr(assistant, "image_generation_model", None)
-        if isinstance(assistant_model, str) and assistant_model.strip():
-            return assistant_model
-
-        global_model = config.IMAGE_GENERATION_MODEL
-        if isinstance(global_model, str) and global_model.strip():
-            return global_model
-
-        return None
+        # Read persisted statuses through the shared cache, matching either catalog name.
+        # Legacy direct deployments absent from the catalog retain their existing behavior.
+        disabled_names = {
+            name.strip()
+            for model in llm_service.get_all_llm_model_info()
+            if is_unavailable(model.status)
+            for name in (model.base_name, model.deployment_name)
+        }
+        return next((model for model in candidates if model.strip() not in disabled_names), None)
 
     @staticmethod
     def _build_image_generator(
@@ -187,7 +200,7 @@ class ToolkitSettingService:
         return tools
 
     @classmethod
-    def get_file_system_toolkit(
+    def get_file_system_toolkit(  # noqa: PLR0913 - request-scoped dependencies of the toolkit
         cls,
         assistant: Assistant,
         project_name: str,
@@ -196,6 +209,7 @@ class ToolkitSettingService:
         request_uuid: str,
         tools_config: Optional[List[ToolConfig]] = None,
         input_files: Optional[List[FileObject]] = None,
+        conversation_id: str | None = None,
     ):
         from codemie.service.settings.settings import SettingsService
 
@@ -222,12 +236,15 @@ class ToolkitSettingService:
             configs["root_directory"] = file_config.root_directory
             configs["activate_command"] = file_config.activate_command
         chat_model = get_llm_by_credentials(llm_model=llm_model, request_id=request_uuid, fallback_to_default=True)
+        file_repository = FileRepositoryFactory.get_current_repository()
         return FileSystemToolkit.get_toolkit(
             configs=configs,
-            file_repository=FileRepositoryFactory.get_current_repository(),
+            file_repository=file_repository,
             chat_model=chat_model,
             image_generator=image_generator,
             input_files=input_files,
+            artifact_publisher=ArtifactPublisherService(file_repository),
+            publish_context=PublishContext.for_turn(user.id, conversation_id, request_uuid),
         ).get_tools()
 
     @classmethod

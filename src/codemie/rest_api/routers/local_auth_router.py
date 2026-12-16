@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from fastapi import APIRouter, Request, Response, Depends
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from codemie.clients.postgres import get_async_session
@@ -94,10 +95,6 @@ async def register(request: Request, response: Response, data: RegistrationReque
     - EMAIL_VERIFICATION_ENABLED=True: {message} and sends verification email
     - EMAIL_VERIFICATION_ENABLED=False: {access_token, user} (instant login)
     """
-    # Check feature flag
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message="User registration not available")
-
     # Check local auth mode
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="Registration only available in local auth mode")
@@ -129,16 +126,12 @@ async def verify_email(request: Request, response: Response, data: VerifyEmailRe
 
     Rate limit: 10/hour
     """
-    # Check feature flag
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message="Email verification not available")
-
     # Check local auth mode
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="Email verification only available in local auth mode")
 
     # Delegate to service layer
-    result = registration_service.verify_email_and_login(data.token)
+    result = await run_in_threadpool(registration_service.verify_email_and_login, data.token)
 
     _set_auth_cookie(response, result["access_token"])
     return VerifyEmailResponse(message=result["message"], access_token=result["access_token"])
@@ -151,9 +144,6 @@ async def login(request: Request, response: Response, data: LoginRequest):
 
     Rate limit: 5/15min
     """
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message="Local login not available")
-
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="Login only available in local auth mode")
 
@@ -173,10 +163,6 @@ async def forgot_password(request: Request, data: ForgotPasswordRequest):
 
     Always returns success for privacy (doesn't reveal if email exists)
     """
-    # Check feature flag
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message="Password reset not available")
-
     # Check local auth mode
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="Password reset only available in local auth mode")
@@ -194,10 +180,6 @@ async def reset_password(request: Request, data: PasswordResetRequest):
 
     Rate limit: 5/hour
     """
-    # Check feature flag
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message="Password reset not available")
-
     # Check local auth mode
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="Password reset only available in local auth mode")
@@ -214,10 +196,6 @@ async def change_password(data: PasswordChangeRequest, user: User = Depends(auth
 
     Requires current password for verification.
     """
-    # Check feature flag
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=400, message="Password change not available")
-
     # Check local auth mode
     if config.IDP_PROVIDER != "local":
         raise ExtendedHTTPException(code=400, message="Password change only available in local auth mode")
@@ -251,7 +229,11 @@ async def logout(request: Request, response: Response, _user: User = Depends(aut
                 event_type=UserManagementEvent.USER_LOGOUT,
                 entity_type=ActivityEntityType.USER,
                 entity_id=_user.id,
+                entity_label=_user.name or _user.email,
                 actor_id=_user.id,
+                project_name=None,
+                actor_email=_user.email,
+                actor_display_name=_user.name or None,
             ),
             session,
         )

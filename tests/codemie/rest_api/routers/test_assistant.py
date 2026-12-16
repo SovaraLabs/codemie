@@ -18,8 +18,9 @@ from unittest.mock import patch, MagicMock
 import pytest
 from sqlalchemy.exc import IntegrityError
 
+from codemie.configs.llm_config import LLMModel, ModelStatus
 from codemie.core.constants import SENSITIVE_VALUE_MASK
-from codemie.core.exceptions import ExtendedHTTPException, MCPAuthenticationRequiredException
+from codemie.core.exceptions import ExtendedHTTPException, MCPAuthenticationRequiredException, ModelNotSelectableError
 from codemie.service.security.token_providers.base_provider import BrokerAuthRequiredException
 from codemie.core.models import AssistantChatRequest
 from codemie.rest_api.models.assistant import Assistant
@@ -520,7 +521,7 @@ class TestAskAssistantWithGuardrails:
 class TestPrepareAssistantForExecutionWithSkills:
     """Tests for _prepare_assistant_for_execution with runtime skill_ids."""
 
-    def test_runtime_skill_ids_do_not_modify_original_assistant(self):
+    def test_runtime_skill_ids_do_not_modify_original_assistant(self, mock_user):
         """
         Test that runtime skill_ids from request are not persisted to the original assistant object.
 
@@ -558,7 +559,7 @@ class TestPrepareAssistantForExecutionWithSkills:
         )
 
         # Call the function
-        execution_assistant = _prepare_assistant_for_execution(original_assistant, request)
+        execution_assistant = _prepare_assistant_for_execution(original_assistant, request, mock_user)
 
         # Verify that the execution assistant has merged skill_ids
         assert "skill-1" in execution_assistant.skill_ids
@@ -575,7 +576,7 @@ class TestPrepareAssistantForExecutionWithSkills:
         # Verify that execution_assistant is a different object
         assert execution_assistant is not original_assistant
 
-    def test_no_skill_ids_in_request_preserves_original(self):
+    def test_no_skill_ids_in_request_preserves_original(self, mock_user):
         """Test that when no skill_ids are in the request, the original assistant is used."""
         from codemie.rest_api.routers.assistant._ask import _prepare_assistant_for_execution
 
@@ -587,14 +588,14 @@ class TestPrepareAssistantForExecutionWithSkills:
         # Create a request without skill_ids
         request = AssistantChatRequest(text="Test request", skill_ids=None)
 
-        execution_assistant = _prepare_assistant_for_execution(original_assistant, request)
+        execution_assistant = _prepare_assistant_for_execution(original_assistant, request, mock_user)
 
         # When no skill_ids are in the request, the original object should be returned
         assert execution_assistant is original_assistant
         assert execution_assistant.skill_ids == ["skill-1", "skill-2"]
 
     @patch("codemie.rest_api.routers.assistant._ask.AssistantVersionService.apply_version_to_assistant")
-    def test_version_request_with_skill_ids_creates_copy(self, mock_apply_version):
+    def test_version_request_with_skill_ids_creates_copy(self, mock_apply_version, mock_user):
         """Test that when a version is requested AND skill_ids are provided, a copy is created."""
         from codemie.rest_api.routers.assistant._ask import _prepare_assistant_for_execution
 
@@ -628,7 +629,7 @@ class TestPrepareAssistantForExecutionWithSkills:
         # Create a request with version and skill_ids
         request = AssistantChatRequest(text="Test request", version=2, skill_ids=["skill-2", "skill-3"])
 
-        execution_assistant = _prepare_assistant_for_execution(original_assistant, request)
+        execution_assistant = _prepare_assistant_for_execution(original_assistant, request, mock_user)
 
         # Verify version service was called
         mock_apply_version.assert_called_once_with(original_assistant, 2)
@@ -685,7 +686,6 @@ class TestCreateAssistantSlug:
             patch(
                 "codemie.rest_api.routers.assistant.management.GuardrailService.sync_guardrail_assignments_for_entity"
             ),
-            patch("codemie.rest_api.routers.assistant.management._track_mcp_usage_on_create"),
             patch("codemie.rest_api.routers.assistant.management._track_assistant_management_metric"),
             patch.object(Application, "get_by_id", return_value=mock_app),
         ]
@@ -830,7 +830,16 @@ class TestAssistantMcpGovernance:
         user = MagicMock(spec=User)
         user.id = "u1"
         user.is_admin_or_maintainer = True
-        with patch("codemie.service.mcp.access_control.customer_config", mode):
+        # This test is about MCP governance (Stage 2+), not model whitelisting (Stage 1) -
+        # stub Stage 1 out so the test's outcome never depends on the real projectModelOverride
+        # customer-config flag or on the "demo" project's actual DB-configured allowed_models.
+        with (
+            patch("codemie.service.mcp.access_control.customer_config", mode),
+            patch(
+                "codemie.service.llm.model_availability_service.ModelAvailabilityService."
+                "validate_model_for_asset_creation"
+            ),
+        ):
             with pytest.raises(ValidationException, match="rogue") as exc:
                 create_assistant(request, user=user)
             assert "mcp_config_id" not in str(exc.value)
@@ -849,7 +858,14 @@ class TestAssistantMcpGovernance:
         user.is_admin = True
         user.is_maintainer = True
         user.is_admin_or_maintainer = True
-        with patch("codemie.service.mcp.access_control.customer_config", mode):
+        # Same isolation from Stage 1 model whitelisting as the test above.
+        with (
+            patch("codemie.service.mcp.access_control.customer_config", mode),
+            patch(
+                "codemie.service.llm.model_availability_service.ModelAvailabilityService."
+                "validate_model_for_asset_creation"
+            ),
+        ):
             with pytest.raises(ValidationException, match="rogue") as exc:
                 create_assistant(request, user=user)
             assert "mcp_config_id" not in str(exc.value)
@@ -864,6 +880,7 @@ class TestAssistantMcpGovernance:
         mode.is_component_enabled.return_value = True
         existing = MagicMock(spec=Assistant)
         existing.project = "demo"
+        existing.codeminion = None
         user = MagicMock(spec=User)
         user.id = "u1"
         user.is_admin_or_maintainer = True
@@ -894,7 +911,6 @@ class TestAssistantMcpGovernance:
             patch(
                 "codemie.rest_api.routers.assistant.management.GuardrailService.sync_guardrail_assignments_for_entity"
             ),
-            patch("codemie.rest_api.routers.assistant.management._track_mcp_usage_on_create"),
             patch("codemie.rest_api.routers.assistant.management._track_assistant_management_metric"),
         ]
         for p in patches:
@@ -903,6 +919,13 @@ class TestAssistantMcpGovernance:
             with (
                 patch("codemie.service.mcp.access_control.customer_config", mode),
                 patch.object(Assistant, "save", new=lambda self, *a, **kw: None),
+                # Isolate from Stage 1 model whitelisting (not under test here) the same way
+                # as the restricted-mode tests above - the real projectModelOverride flag/DB
+                # state must never decide whether this MCP-governance test passes.
+                patch(
+                    "codemie.service.llm.model_availability_service.ModelAvailabilityService."
+                    "validate_model_for_asset_creation"
+                ),
             ):
                 user = MagicMock(spec=User, id="u1", username="u1")
                 user.name = "u1"
@@ -944,7 +967,6 @@ class TestCreateAssistantCloneTracking:
             patch(
                 "codemie.rest_api.routers.assistant.management.GuardrailService.sync_guardrail_assignments_for_entity"
             ),
-            patch("codemie.rest_api.routers.assistant.management._track_mcp_usage_on_create"),
             patch("codemie.rest_api.routers.assistant.management._track_assistant_management_metric"),
             patch.object(Application, "get_by_id", return_value=mock_app),
         ]
@@ -1083,7 +1105,6 @@ class TestAssistantDetailEnrichment:
             patch("codemie.rest_api.routers.assistant.catalog.ToolsInfoService.get_tools_info", return_value=[]),
             patch("codemie.rest_api.routers.assistant.catalog.Assistant.get_by_ids", return_value=[]),
             patch("codemie.rest_api.routers.assistant.catalog._get_categories_data"),
-            patch("codemie.rest_api.routers.assistant.catalog.mask_sensitive_prompt_variables"),
             patch("codemie.rest_api.routers.assistant.catalog.AssistantRepository"),
             patch(
                 "codemie.rest_api.routers.assistant.catalog.GuardrailService.get_entity_guardrail_assignments",
@@ -1098,7 +1119,7 @@ class TestAssistantDetailEnrichment:
             ),
             patch(
                 "codemie.service.llm.model_availability_service.customer_config",
-                is_feature_enabled=MagicMock(return_value=True),
+                is_feature_enabled=MagicMock(side_effect=lambda feature: feature != "userModelOverride"),
             ),
         ]
 
@@ -1113,6 +1134,7 @@ class TestAssistantDetailEnrichment:
         mock_ability.return_value.list.return_value = [Action.READ, Action.WRITE, Action.DELETE]
 
         user = MagicMock(spec=User)
+        user.id = "user-1"
 
         context_managers = self._enrichment_patches()
         for cm in context_managers:
@@ -1173,7 +1195,7 @@ class TestAskAssistantSingleUserInvariant:
 
 class TestAskVirtualAssistantSingleUserInvariant:
     @pytest.mark.asyncio
-    @patch("codemie.rest_api.routers.assistant.execution.asyncio.to_thread")
+    @patch("codemie.rest_api.routers.assistant.execution.run_in_assistant_chat_executor")
     async def test_virtual_assistant_uses_single_user_throughout(
         self,
         mock_to_thread,
@@ -1203,6 +1225,27 @@ class TestAskVirtualAssistantSingleUserInvariant:
         passed_user = call_args[4]
         assert passed_assistant.project == "caller-project"  # project scoping stays on the original caller
         assert passed_user is mock_user  # budget resolution uses the resolved user
+
+    @pytest.mark.asyncio
+    @patch("codemie.rest_api.routers.assistant.execution.run_in_assistant_chat_executor")
+    async def test_virtual_assistant_forwards_effort(self, mock_to_thread, mock_user):
+        from codemie.rest_api.routers.assistant.execution import ask_virtual_assistant
+        from codemie.rest_api.models.assistant import VirtualAssistantChatRequest
+
+        mock_user.current_project = "caller-project"
+        mock_to_thread.return_value = {"response": "ok"}
+
+        async def _noop():
+            return None
+
+        raw_request = MagicMock()
+        raw_request.state.wait_for_disconnect = MagicMock(return_value=_noop())
+        request = VirtualAssistantChatRequest(effort="high")
+
+        await ask_virtual_assistant(raw_request, MagicMock(), request, mock_user)
+
+        passed_assistant = mock_to_thread.call_args.args[1]
+        assert passed_assistant.effort == "high"
 
 
 class TestAskVirtualAssistantMcpGovernance:
@@ -1251,7 +1294,10 @@ class TestAskVirtualAssistantMcpGovernance:
 
         with (
             patch("codemie.service.mcp.access_control.customer_config", mode),
-            patch("codemie.rest_api.routers.assistant.execution.asyncio.to_thread", return_value={"response": "ok"}),
+            patch(
+                "codemie.rest_api.routers.assistant.execution.run_in_assistant_chat_executor",
+                return_value={"response": "ok"},
+            ),
         ):
             await ask_virtual_assistant(raw_request, MagicMock(), request, user)
 
@@ -1347,6 +1393,14 @@ class TestResolveModelProjectLookup:
     restrictions were never applied when resolving the effective/chosen model. Application.id
     is set equal to Application.name on save(), so get_by_id(assistant.project) is correct."""
 
+    @pytest.fixture(autouse=True)
+    def _no_user_model_override(self):
+        with patch(
+            "codemie.service.llm.model_availability_service.ModelAvailabilityService.resolve_user_override_model",
+            return_value=None,
+        ):
+            yield
+
     def _build_assistant(self, project="test-project", is_global=False, llm_model_type="gpt-4"):
         return Assistant(
             id="assistant-123",
@@ -1367,7 +1421,7 @@ class TestResolveModelProjectLookup:
         with (
             patch(
                 "codemie.service.llm.model_availability_service.customer_config",
-                is_feature_enabled=MagicMock(return_value=True),
+                is_feature_enabled=MagicMock(side_effect=lambda feature: feature != "userModelOverride"),
             ),
             patch(
                 "codemie.service.llm.model_availability_service.Application.get_by_id",
@@ -1378,13 +1432,29 @@ class TestResolveModelProjectLookup:
             ) as mock_send_metric,
         ):
             response_data = {}
-            model, source = _resolve_effective_llm_model(assistant, response_data)
+            model, source = _resolve_effective_llm_model(assistant, response_data, MagicMock(id="user-1"))
 
         assert model == "gpt-4"
         assert source == "project_default"
         assert response_data["llm_model_type"] == "gpt-4"
         # Display-only: the detail page must not count a fallback.
         mock_send_metric.assert_not_called()
+
+    def test_resolve_effective_llm_model_shows_own_model_when_override_leaves_no_model(self):
+        from codemie.core.exceptions import ModelNotWhitelistedException
+        from codemie.rest_api.routers.assistant.catalog import _resolve_effective_llm_model
+
+        assistant = self._build_assistant(llm_model_type="own-model")
+
+        with patch(
+            "codemie.rest_api.routers.assistant.catalog.ModelAvailabilityService.resolve_user_override_model",
+            side_effect=ModelNotWhitelistedException("own-model", "proj"),
+        ):
+            response_data = {}
+            model, source = _resolve_effective_llm_model(assistant, response_data, MagicMock(id="user-1"))
+
+        assert (model, source) == ("own-model", "assistant")
+        assert response_data == {}
 
     def test_resolve_effective_llm_model_empty_whitelist_shows_own_model_without_marker(self):
         from codemie.rest_api.routers.assistant.catalog import _resolve_effective_llm_model
@@ -1403,7 +1473,7 @@ class TestResolveModelProjectLookup:
             ),
         ):
             response_data = {}
-            model, source = _resolve_effective_llm_model(assistant, response_data)
+            model, source = _resolve_effective_llm_model(assistant, response_data, MagicMock(id="user-1"))
 
         assert model == "own-model"
         assert source == "assistant"
@@ -1417,14 +1487,14 @@ class TestResolveModelProjectLookup:
         with (
             patch(
                 "codemie.service.llm.model_availability_service.customer_config",
-                is_feature_enabled=MagicMock(return_value=True),
+                is_feature_enabled=MagicMock(side_effect=lambda feature: feature != "userModelOverride"),
             ),
             patch(
                 "codemie.service.llm.model_availability_service.Application.get_by_id",
                 side_effect=KeyError("not found"),
             ),
         ):
-            model, source = _resolve_effective_llm_model(assistant, {})
+            model, source = _resolve_effective_llm_model(assistant, {}, MagicMock(id="user-1"))
 
         assert model == "gpt-4"
         assert source == "assistant"
@@ -1486,7 +1556,7 @@ class TestResolveModelProjectLookup:
 
         assert model == "picked-model"
 
-    def test_prepare_assistant_for_execution_keeps_configured_model(self):
+    def test_prepare_assistant_for_execution_keeps_configured_model(self, mock_user):
         """The router no longer pre-resolves the model; build_agent resolves it without mutation."""
         from codemie.rest_api.routers.assistant._ask import _prepare_assistant_for_execution
 
@@ -1502,8 +1572,9 @@ class TestResolveModelProjectLookup:
                 "codemie.service.llm.model_availability_service.Application.get_by_id",
                 return_value=MagicMock(allowed_models=["gpt-4"], default_model="gpt-4"),
             ),
+            patch("codemie.core.ability.Ability.can", return_value=True),
         ):
-            execution_assistant = _prepare_assistant_for_execution(assistant, request)
+            execution_assistant = _prepare_assistant_for_execution(assistant, request, mock_user)
 
         assert execution_assistant.llm_model_type == "own-model"
         assert request.llm_model == "picked-model"
@@ -1640,6 +1711,7 @@ class TestUpdateAssistantReReview:
         a.marketplace_version = marketplace_version
         a.is_global = marketplace_status == "APPROVED"
         a.is_verified = marketplace_status == "APPROVED"
+        a.codeminion = None
         a.project = "test-project"
         a.context = []
         a.mcp_servers = []
@@ -1663,7 +1735,6 @@ class TestUpdateAssistantReReview:
             patch(f"{_ASSISTANT_MOD}._validate_remote_entities_and_raise"),
             patch(f"{_ASSISTANT_MOD}.MCPAccessControlService"),
             patch(f"{_ASSISTANT_MOD}.category_service"),
-            patch(f"{_ASSISTANT_MOD}._track_mcp_usage_changes"),
             patch(f"{_ASSISTANT_MOD}.GuardrailService"),
             patch(f"{_ASSISTANT_MOD}._track_assistant_management_metric"),
             patch(f"{_ASSISTANT_MOD}.AssistantRepository"),
@@ -2024,6 +2095,58 @@ class TestSkipIntegrationValidationAuthorization:
         assert result is None
 
 
+class TestIntegrationValidationDatabaseError:
+    """A database error during the integration check reports the integrations as valid on the assistant routes."""
+
+    _GET_CONFIG = "codemie.service.tools.tool_metadata_service.SettingsService.get_config"
+
+    @staticmethod
+    def _jira_request():
+        from codemie.rest_api.models.assistant import AssistantRequest, ToolDetails, ToolKitDetails
+
+        return AssistantRequest(
+            name="My Assistant",
+            description="d",
+            system_prompt="p",
+            project="demo",
+            llm_model_type="gpt-4o",
+            toolkits=[ToolKitDetails(toolkit="Project Management", tools=[ToolDetails(name="generic_jira_tool")])],
+        )
+
+    @staticmethod
+    def _database_failure():
+        from sqlalchemy.exc import StatementError
+
+        return StatementError("database failure", "SELECT secret", {"bind": "secret"}, None)
+
+    def test_missing_integration_is_still_reported_without_a_database_error(self):
+        from codemie.rest_api.routers.assistant.management import _validate_assistant_integrations
+
+        with patch(self._GET_CONFIG, return_value=None):
+            result = _validate_assistant_integrations(self._jira_request(), MagicMock(id="user-1"))
+
+        assert result.has_missing_integrations is True
+
+    def test_database_error_reports_integrations_as_valid(self):
+        from codemie.rest_api.routers.assistant.management import _validate_assistant_integrations
+
+        with patch(self._GET_CONFIG, side_effect=self._database_failure()):
+            result = _validate_assistant_integrations(self._jira_request(), MagicMock(id="user-1"))
+
+        assert result.has_missing_integrations is False
+
+    def test_create_and_update_proceed_on_database_error(self):
+        from codemie.rest_api.routers.assistant.management import (
+            _update_validation_response,
+            _validate_integrations_or_response,
+        )
+
+        user = MagicMock(id="user-1")
+        with patch(self._GET_CONFIG, side_effect=self._database_failure()):
+            assert _validate_integrations_or_response(self._jira_request(), user) is None
+            assert _update_validation_response(self._jira_request(), user, "asst-abc") is None
+
+
 from types import SimpleNamespace  # noqa: E402
 
 from codemie.rest_api.routers.assistant.catalog import _apply_template_filters  # noqa: E402
@@ -2077,3 +2200,545 @@ class TestApplyTemplateFiltersSearchRelevance:
         templates = [_tmpl("Solar A", "x"), _tmpl("Renewable", "solar")]
         result = _apply_template_filters(templates, {"name": "solar"})
         assert [t.name for t in result] == ["Solar A", "Renewable"]
+
+
+class TestAssistantIconLocalizationWiring:
+    """create/update call AssistantIconService.localize_icon (EPMCDME-16095)."""
+
+    _MGMT = "codemie.rest_api.routers.assistant.management"
+
+    def _request(self, icon_url):
+        from codemie.rest_api.models.assistant import AssistantRequest
+
+        return AssistantRequest(
+            name="Icon Assistant",
+            description="d",
+            system_prompt="p",
+            project="demo",
+            llm_model_type="gpt-4o",
+            skip_integration_validation=True,
+            icon_url=icon_url,
+        )
+
+    def _user(self):
+        user = MagicMock(spec=User)
+        user.id = "user-123"
+        user.username = "testuser"
+        user.name = "Test User"
+        return user
+
+    def _run_create(self, request, localize):
+        from codemie.core.models import Application
+        from codemie.rest_api.routers.assistant.management import create_assistant
+
+        app = MagicMock(allowed_models=None, default_model=None)
+        calls = MagicMock()
+
+        def fake_save(self, *args, **kwargs):
+            self.id = "new-id"
+            calls.save()
+
+        with (
+            patch(f"{self._MGMT}.project_access_check"),
+            patch(f"{self._MGMT}.ensure_application_exists"),
+            patch(
+                "codemie.service.assistant.assistant_version_service.AssistantVersionService.create_initial_version",
+                side_effect=lambda **kw: calls.create_initial_version(kw["request"].icon_url),
+            ),
+            patch(f"{self._MGMT}.GuardrailService.sync_guardrail_assignments_for_entity"),
+            patch(f"{self._MGMT}._track_assistant_management_metric"),
+            patch.object(Application, "get_by_id", return_value=app),
+            patch.object(Assistant, "save", new=fake_save),
+            patch.object(Assistant, "update", new=lambda self: calls.update(self.icon_url)),
+            patch.object(Assistant, "delete", new=lambda self: calls.delete()),
+            patch(f"{self._MGMT}.AssistantIconService.localize_icon", side_effect=localize) as mock_localize,
+        ):
+            try:
+                response = create_assistant(request, user=self._user())
+            except ExtendedHTTPException as e:
+                return e, mock_localize, calls
+        return response, mock_localize, calls
+
+    def test_create_localizes_after_save_and_before_initial_version(self):
+        request = self._request("https://h/api/v1/files/TOKEN")
+
+        _response, mock_localize, calls = self._run_create(request, lambda *a, **kw: "https://h/api/v1/files/NEW")
+
+        args = mock_localize.call_args.args
+        assert args[0] == "new-id" and args[1] == "https://h/api/v1/files/TOKEN" and args[2] is None
+        assert [c[0] for c in calls.mock_calls] == ["save", "update", "create_initial_version"]
+        calls.update.assert_called_once_with("https://h/api/v1/files/NEW")
+        calls.create_initial_version.assert_called_once_with("https://h/api/v1/files/NEW")
+
+    def test_create_clone_copies_source_entity_icon_to_new_id(self):
+        request = self._request("https://h/api/v1/files/SRC_ENTITY_ICON")
+
+        _response, mock_localize, _calls = self._run_create(request, lambda *a, **kw: "https://h/api/v1/files/COPY")
+
+        assert mock_localize.call_args.args[0] == "new-id"
+        assert mock_localize.call_args.args[1] == "https://h/api/v1/files/SRC_ENTITY_ICON"
+
+    def _run_clone(self, request_icon, source_icon, can_read):
+        request = self._request(request_icon)
+        request.source_assistant_id = "src-id"
+        source = MagicMock(spec=Assistant)
+        source.icon_url = source_icon
+        with (
+            patch.object(Assistant, "find_by_id", return_value=source),
+            patch(f"{self._MGMT}.Ability") as ability,
+            patch(f"{self._MGMT}._update_source_clone_count"),
+        ):
+            ability.return_value.can.return_value = can_read
+            return self._run_create(request, lambda *a, **kw: a[1])
+
+    def test_clone_keeps_the_readable_source_icon_unchanged(self):
+        legacy = "https://h/api/v1/files/LEGACY"
+
+        _response, mock_localize, _calls = self._run_clone(legacy, legacy, can_read=True)
+
+        assert mock_localize.call_args.args[1:3] == (legacy, legacy)
+
+    def test_clone_does_not_inherit_from_an_unreadable_source(self):
+        legacy = "https://h/api/v1/files/LEGACY"
+
+        _response, mock_localize, _calls = self._run_clone(legacy, legacy, can_read=False)
+
+        assert mock_localize.call_args.args[2] is None
+
+    def test_clone_with_a_different_icon_than_the_source_is_validated(self):
+        _response, mock_localize, _calls = self._run_clone(
+            "https://h/api/v1/files/OTHER", "https://h/api/v1/files/LEGACY", can_read=True
+        )
+
+        assert mock_localize.call_args.args[2] is None
+
+    def test_create_rejection_removes_saved_row_and_surfaces_400(self):
+        def reject(*a, **kw):
+            raise ExtendedHTTPException(code=400, message="Invalid assistant icon", details="x")
+
+        error, _mock_localize, calls = self._run_create(self._request("https://h/api/v1/files/T"), reject)
+
+        assert isinstance(error, ExtendedHTTPException) and error.code == 400
+        calls.delete.assert_called_once()
+        calls.create_initial_version.assert_not_called()
+
+    def _run_update(self, request, localize):
+        from codemie.rest_api.routers.assistant.management import update_assistant
+
+        existing = MagicMock(spec=Assistant)
+        existing.project = "demo"
+        existing.icon_url = "https://h/api/v1/files/STORED"
+        existing.codeminion = None
+        # Unchanged from the request's own model: the selectability guard's "retained
+        # selection" short-circuit applies, so this icon-focused test never has to care
+        # about the real model catalog's current status for "gpt-4o".
+        existing.llm_model_type = "gpt-4o"
+        repo = MagicMock()
+        with (
+            patch(f"{self._MGMT}.project_access_check"),
+            patch(f"{self._MGMT}.get_assistant_by_id_or_raise", return_value=existing),
+            patch(f"{self._MGMT}.check_user_can_access_assistant"),
+            patch(f"{self._MGMT}._validate_remote_entities_and_raise"),
+            patch(f"{self._MGMT}.AssistantRepository", return_value=repo),
+            patch(f"{self._MGMT}.category_service"),
+            patch(f"{self._MGMT}._filter_invalid_datasources"),
+            patch(f"{self._MGMT}.GuardrailService.sync_guardrail_assignments_for_entity"),
+            patch(f"{self._MGMT}._track_assistant_management_metric"),
+            patch(f"{self._MGMT}.AssistantIconService.localize_icon", side_effect=localize) as mock_localize,
+        ):
+            try:
+                update_assistant("a1", request, background_tasks=MagicMock(), user=self._user())
+            except ExtendedHTTPException as e:
+                return e, mock_localize, repo
+        return None, mock_localize, repo
+
+    def test_update_passes_stored_icon_url_as_current(self):
+        request = self._request("https://h/api/v1/files/NEWTOKEN")
+
+        _err, mock_localize, repo = self._run_update(request, lambda *a, **kw: "https://h/api/v1/files/LOCALIZED")
+
+        assert mock_localize.call_args.args[:3] == (
+            "a1",
+            "https://h/api/v1/files/NEWTOKEN",
+            "https://h/api/v1/files/STORED",
+        )
+        assert repo.update.call_args.args[1].icon_url == "https://h/api/v1/files/LOCALIZED"
+
+    def test_update_rejection_leaves_assistant_unmodified(self):
+        def reject(*a, **kw):
+            raise ExtendedHTTPException(code=400, message="Invalid assistant icon", details="x")
+
+        err, _mock_localize, repo = self._run_update(self._request("https://h/api/v1/files/T"), reject)
+
+        assert err is not None and err.code == 400
+        repo.update.assert_not_called()
+
+    def test_update_without_icon_url_does_not_touch_the_stored_icon(self):
+        from codemie.rest_api.models.assistant import AssistantRequest
+
+        request = AssistantRequest(
+            name="Icon Assistant",
+            description="d",
+            system_prompt="p",
+            project="demo",
+            llm_model_type="gpt-4o",
+            skip_integration_validation=True,
+        )
+
+        err, mock_localize, repo = self._run_update(request, lambda *a, **kw: "https://h/api/v1/files/LOCALIZED")
+
+        assert err is None
+        mock_localize.assert_not_called()
+        assert "icon_url" not in request.model_fields_set
+        repo.update.assert_called_once()
+
+
+class TestCreateAssistantModelSelectability:
+    """create_assistant must reject an unselectable llm_model_type with a 400."""
+
+    def _build_request(self, llm_model_type="gpt-4o"):
+        from codemie.rest_api.models.assistant import AssistantRequest
+
+        return AssistantRequest(
+            name="Model Guard Assistant",
+            description="Test Description",
+            system_prompt="Test Prompt",
+            project="demo",
+            slug="model-guard-assistant",
+            llm_model_type=llm_model_type,
+            skip_integration_validation=True,
+        )
+
+    def _patches(self):
+        return [
+            patch("codemie.rest_api.routers.assistant.management.project_access_check"),
+            patch("codemie.rest_api.routers.assistant.management.ensure_application_exists"),
+            patch("codemie.service.assistant.assistant_version_service.AssistantVersionService.create_initial_version"),
+            patch(
+                "codemie.rest_api.routers.assistant.management.GuardrailService.sync_guardrail_assignments_for_entity"
+            ),
+            patch("codemie.rest_api.routers.assistant.management._track_assistant_management_metric"),
+        ]
+
+    def _run_create(self, request):
+        from codemie.rest_api.routers.assistant.management import create_assistant
+
+        def fake_save(self, *args, **kwargs):
+            return MagicMock()
+
+        user = MagicMock(spec=User)
+        user.id = "user-123"
+        user.username = "testuser"
+        user.name = "Test User"
+
+        ctx_managers = self._patches()
+        for cm in ctx_managers:
+            cm.start()
+        try:
+            with patch.object(Assistant, "save", new=fake_save):
+                return create_assistant(request, user=user)
+        finally:
+            for cm in ctx_managers:
+                cm.stop()
+
+    @patch("codemie.rest_api.routers.assistant.management.llm_service.assert_model_selectable")
+    def test_unselectable_model_raises_400_naming_model(self, mock_assert):
+        mock_assert.side_effect = ModelNotSelectableError("bad-model", "model is deprecated")
+        request = self._build_request(llm_model_type="bad-model")
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            self._run_create(request)
+
+        assert exc_info.value.code == 400
+        assert "bad-model" in exc_info.value.details
+
+    @pytest.mark.parametrize("model_name", ["retired-model", "dep-retired-model-2025"])
+    @pytest.mark.parametrize("model_status", [ModelStatus.DEPRECATED, ModelStatus.DISABLED])
+    def test_real_guard_rejects_base_and_deployment_names(self, model_name, model_status):
+        model = LLMModel(
+            base_name="retired-model", deployment_name="dep-retired-model-2025", enabled=True, status=model_status
+        )
+        with patch(
+            "codemie.rest_api.routers.assistant.management.llm_service.get_all_llm_model_info", return_value=[model]
+        ):
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                self._run_create(self._build_request(llm_model_type=model_name))
+
+        assert exc_info.value.code == 400
+        assert model_name in exc_info.value.details
+
+    @patch("codemie.rest_api.routers.assistant.management.llm_service.assert_model_selectable")
+    def test_selectable_model_still_returns_normal_response(self, mock_assert):
+        mock_assert.return_value = None
+        request = self._build_request(llm_model_type="gpt-4o")
+
+        response = self._run_create(request)
+
+        mock_assert.assert_called_once_with("gpt-4o")
+        assert response.message == "Specified assistant saved"
+
+
+class TestUpdateAssistantModelSelectability:
+    """update_assistant must reject an unselectable llm_model_type with a 400,
+    but only when the request changes the selected model."""
+
+    def _build_assistant(self):
+        assistant = Assistant(
+            id="assistant-123",
+            name="Test Assistant",
+            description="Test Description",
+            project="demo",
+            system_prompt="Test Prompt",
+            slug="test-assistant",
+            llm_model_type="gpt-4o",
+        )
+        assistant.is_global = False
+        assistant.context = None
+        assistant.mcp_servers = []
+        return assistant
+
+    def _build_request(self, llm_model_type="gpt-4o", set_llm_model_type=True):
+        from codemie.rest_api.models.assistant import AssistantRequest
+
+        request = AssistantRequest(
+            name="Test Assistant",
+            description="Test Description",
+            system_prompt="Test Prompt",
+            project="demo",
+            llm_model_type=llm_model_type,
+            skip_integration_validation=True,
+        )
+        if not set_llm_model_type:
+            # Simulate a PUT payload that never touched llm_model_type: llm_model_type is
+            # required by AssistantRequest validation when type is Codemie, so we can't omit
+            # it from construction — instead drop it from model_fields_set directly, which is
+            # exactly what the guard inspects to decide whether the field was part of the request.
+            request.__pydantic_fields_set__.discard("llm_model_type")
+        return request
+
+    def _patches(self, assistant):
+        self.repository = MagicMock()
+        return [
+            patch("codemie.rest_api.routers.assistant.management.project_access_check"),
+            patch("codemie.rest_api.routers.assistant.management.get_assistant_by_id_or_raise", return_value=assistant),
+            patch("codemie.rest_api.routers.assistant.management.check_user_can_access_assistant"),
+            patch("codemie.rest_api.routers.assistant.management._validate_remote_entities_and_raise"),
+            patch("codemie.rest_api.routers.assistant.management.AssistantRepository", return_value=self.repository),
+            patch("codemie.rest_api.routers.assistant.management.category_service.validate_category_ids"),
+            patch(
+                "codemie.rest_api.routers.assistant.management.GuardrailService.sync_guardrail_assignments_for_entity"
+            ),
+            patch("codemie.rest_api.routers.assistant.management._track_assistant_management_metric"),
+        ]
+
+    def _run_update(self, request, assistant=None):
+        from codemie.rest_api.routers.assistant.management import update_assistant
+
+        assistant = assistant or self._build_assistant()
+        user = MagicMock(spec=User)
+        user.id = "user-123"
+        user.username = "testuser"
+        user.name = "Test User"
+
+        ctx_managers = self._patches(assistant)
+        for cm in ctx_managers:
+            cm.start()
+        try:
+            return update_assistant(
+                assistant_id="assistant-123",
+                request=request,
+                background_tasks=MagicMock(),
+                user=user,
+            )
+        finally:
+            for cm in ctx_managers:
+                cm.stop()
+
+    @patch("codemie.rest_api.routers.assistant.management.llm_service.assert_model_selectable")
+    def test_unselectable_model_raises_400_naming_model(self, mock_assert):
+        mock_assert.side_effect = ModelNotSelectableError("bad-model", "model is deprecated")
+        assistant = self._build_assistant()
+        request = self._build_request(llm_model_type="bad-model")
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            self._run_update(request, assistant=assistant)
+
+        assert exc_info.value.code == 400
+        assert "bad-model" in exc_info.value.details
+
+    @pytest.mark.parametrize("model_name", ["retired-model", "dep-retired-model-2025"])
+    @pytest.mark.parametrize("model_status", [ModelStatus.DEPRECATED, ModelStatus.DISABLED])
+    def test_real_guard_rejects_base_and_deployment_names(self, model_name, model_status):
+        model = LLMModel(
+            base_name="retired-model", deployment_name="dep-retired-model-2025", enabled=True, status=model_status
+        )
+        with patch(
+            "codemie.rest_api.routers.assistant.management.llm_service.get_all_llm_model_info", return_value=[model]
+        ):
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                self._run_update(self._build_request(llm_model_type=model_name))
+
+        assert exc_info.value.code == 400
+        assert model_name in exc_info.value.details
+
+    @patch("codemie.rest_api.routers.assistant.management.llm_service.assert_model_selectable")
+    def test_selectable_model_still_returns_normal_response(self, mock_assert):
+        mock_assert.return_value = None
+        request = self._build_request(llm_model_type="gpt-4o")
+
+        response = self._run_update(request)
+
+        mock_assert.assert_called_once_with("gpt-4o", previous_model_name="gpt-4o")
+        assert response.message == "Specified assistant updated"
+
+    @pytest.mark.parametrize(
+        "previous_name,requested_name",
+        [
+            ("retired-model", "retired-model"),
+            ("dep-retired-model-2025", "dep-retired-model-2025"),
+            ("retired-model", "dep-retired-model-2025"),
+            ("dep-retired-model-2025", "retired-model"),
+        ],
+    )
+    def test_unrelated_edit_keeps_deprecated_model(self, previous_name, requested_name):
+        model = LLMModel(
+            base_name="retired-model",
+            deployment_name="dep-retired-model-2025",
+            enabled=True,
+            status=ModelStatus.DEPRECATED,
+        )
+        assistant = self._build_assistant()
+        assistant.llm_model_type = previous_name
+        request = self._build_request(llm_model_type=requested_name)
+        request.system_prompt = "Updated prompt with the existing model"
+
+        with patch(
+            "codemie.rest_api.routers.assistant.management.llm_service.get_all_llm_model_info", return_value=[model]
+        ):
+            response = self._run_update(request, assistant=assistant)
+
+        assert response.message == "Specified assistant updated"
+        self.repository.update.assert_called_once()
+        assert self.repository.update.call_args.args[:2] == (assistant, request)
+
+    @patch("codemie.rest_api.routers.assistant.management.llm_service.assert_model_selectable")
+    def test_unselectable_model_does_not_persist_the_update(self, mock_assert):
+        """CR-008: repository.update() must not run before the guard raises - an unselectable
+        model update must not be committed."""
+        mock_assert.side_effect = ModelNotSelectableError("bad-model", "model is deprecated")
+        assistant = self._build_assistant()
+        request = self._build_request(llm_model_type="bad-model")
+
+        with patch("codemie.rest_api.routers.assistant.management.AssistantRepository") as mock_repo_cls:
+            mock_repo_instance = mock_repo_cls.return_value
+            ctx_managers = [
+                patch("codemie.rest_api.routers.assistant.management.project_access_check"),
+                patch(
+                    "codemie.rest_api.routers.assistant.management.get_assistant_by_id_or_raise", return_value=assistant
+                ),
+                patch("codemie.rest_api.routers.assistant.management.check_user_can_access_assistant"),
+                patch("codemie.rest_api.routers.assistant.management._validate_remote_entities_and_raise"),
+                patch("codemie.rest_api.routers.assistant.management.category_service.validate_category_ids"),
+                patch(
+                    "codemie.rest_api.routers.assistant.management.GuardrailService.sync_guardrail_assignments_for_entity"
+                ),
+                patch("codemie.rest_api.routers.assistant.management._track_assistant_management_metric"),
+            ]
+            for cm in ctx_managers:
+                cm.start()
+            try:
+                from codemie.rest_api.routers.assistant.management import update_assistant
+
+                user = MagicMock(spec=User)
+                user.id = "user-123"
+                user.username = "testuser"
+                user.name = "Test User"
+
+                with pytest.raises(ExtendedHTTPException):
+                    update_assistant(
+                        assistant_id="assistant-123",
+                        request=request,
+                        background_tasks=MagicMock(),
+                        user=user,
+                    )
+            finally:
+                for cm in ctx_managers:
+                    cm.stop()
+
+        mock_repo_instance.update.assert_not_called()
+
+    @patch("codemie.rest_api.routers.assistant.management.llm_service.assert_model_selectable")
+    def test_update_not_touching_model_field_skips_guard(self, mock_assert):
+        # llm_model_type absent from the request payload -> guard must not run,
+        # so unrelated updates never get blocked by model selectability.
+        request = self._build_request(set_llm_model_type=False)
+
+        response = self._run_update(request)
+
+        mock_assert.assert_not_called()
+        assert response.message == "Specified assistant updated"
+
+
+def _mcp_user():
+    from codemie.rest_api.security.user import User
+
+    user = MagicMock(spec=User)
+    user.is_admin = False
+    user.is_external_user = False
+    user.project_names = ["demo"]
+    return user
+
+
+def _call_index(filters_value, mock_repo_class):
+    from codemie.rest_api.routers.assistant.catalog import index_assistants
+
+    mock_repo = MagicMock()
+    mock_repo_class.return_value = mock_repo
+    mock_repo.query.return_value = {"data": [], "pagination": {"total": 0}}
+    index_assistants(filters=filters_value, user=_mcp_user())
+    return mock_repo
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ('["a", "b"]', ["a", "b"]),
+        ('["a", "a", " ", "b"]', ["a", "b"]),
+        ('"a"', ["a"]),  # a bare string is one id
+        ('[]', None),  # an empty list is no filter (the UI sends it)
+        ('["  ", ""]', [""]),  # a list of only blanks is a filter that matches nothing
+        ('["known", "unknown"]', ["known", "unknown"]),  # unknown ids are kept, never checked
+    ],
+)
+@patch("codemie.rest_api.models.mcp_config.MCPConfig.find_by_id")
+@patch("codemie.rest_api.routers.assistant.catalog.AssistantRepository")
+def test_index_assistants_normalises_mcp_config_ids(mock_repo_class, mock_find_by_id, raw, expected):
+    mock_repo = _call_index('{"mcp_config_ids": %s}' % raw, mock_repo_class)
+
+    assert mock_repo.query.call_args[1]["filters"]["mcp_config_ids"] == expected
+    mock_find_by_id.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "filters_value",
+    [None, "{}", '{"mcp_config_ids": ""}', '{"mcp_config_ids": null}', '{"mcp_config_id": ["a"]}'],
+)
+@patch("codemie.rest_api.routers.assistant.catalog.AssistantRepository")
+def test_index_assistants_absent_mcp_config_ids_means_no_filter(mock_repo_class, filters_value):
+    mock_repo = _call_index(filters_value, mock_repo_class)
+
+    filters = mock_repo.query.call_args[1]["filters"] or {}
+    assert filters.get("mcp_config_ids") is None
+
+
+@pytest.mark.parametrize("bad", ["5", '["a", 1]', "{}", json.dumps([f"id-{i}" for i in range(401)])])
+@patch("codemie.rest_api.routers.assistant.catalog.AssistantRepository")
+def test_index_assistants_invalid_mcp_config_ids_returns_400(mock_repo_class, bad):
+    from codemie.core.exceptions import ExtendedHTTPException
+
+    with pytest.raises(ExtendedHTTPException) as exc_info:
+        _call_index('{"mcp_config_ids": %s}' % bad, mock_repo_class)
+
+    assert exc_info.value.code == 400
+    assert exc_info.value.message == "Invalid mcp_config_ids format"
+    mock_repo_class.return_value.query.assert_not_called()

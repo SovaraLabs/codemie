@@ -44,6 +44,7 @@ from codemie.core.models import (
     ToolConfig,
 )
 from codemie.rest_api.a2a.types import AgentCard
+from codemie.core.codeminion_config import CodeMinionConfig, CodeMinionRepository  # noqa: F401
 from codemie.rest_api.models.base import (
     CommonBaseModel,
     BaseModelWithSQLSupport,
@@ -53,17 +54,22 @@ from codemie.rest_api.models.base import (
 from codemie.rest_api.models.guardrail import GuardrailAssignmentItem, GuardrailEntity
 from codemie.rest_api.models.hedging import HedgingConfig
 from codemie.rest_api.models.index import IndexInfo, IndexTypeByContextTypeMapping
+from codemie.rest_api.models.mcp_rows import McpRowsMixin, apply_delete_rule, attach_mcp_rows
+from codemie.rest_api.models.mcp_server_rows import AssistantMcpServer
 from codemie.rest_api.models.settings import SettingsBase
 from codemie.rest_api.models.standard import PostResponse
 from codemie.core.models import BaseResponse
 from codemie.rest_api.security.user import User
 from codemie.service.mcp.models import MCPServerConfig, _ALLOWED_MCP_COMMANDS, _ALLOWED_MCP_PATHS
+from codemie.configs.llm_effort import EffortLevel
 from codemie.configs.logger import logger
 from codemie.service.guardrail.guardrail_service import GuardrailService
+from codemie.service.headroom.models import HeadroomConfig
 
 from codemie.service.subagents.builtin_subagents import BuiltinSubagent
 
 from codemie.rest_api.models.assistant_generator import RefineGeneratorResponse
+from codemie.service.default_tool_names import DEFAULT_CONTEXT_TOOL_NAMES
 
 PROMPT_DATE_FORMAT = '%a, %d %b %Y %H:%M:%S'
 LANGCHAIN_VARS_REGEXP = r'{.*?}'
@@ -86,6 +92,15 @@ class AssistantType(str, Enum):
     A2A = "A2A"
     BEDROCK_AGENT = "bedrock_agent"
     BEDROCK_AGENTCORE_RUNTIME = "bedrock_agentcore_runtime"
+    CODEMINION = "codeminion"
+
+
+# The types the assistant side runs itself; any other type belongs to a kind registered in
+# ``service.external_agent.kinds``.
+ASSISTANT_OWNED_TYPES: frozenset[AssistantType] = frozenset(AssistantType) - {AssistantType.CODEMINION}
+
+# Assistant fields that hold a registered kind's config; each is owned by the kind whose ``config_field`` names it.
+RESERVED_CONFIG_FIELDS: tuple[str, ...] = ("codeminion",)
 
 
 class AssistantOrigin(str, Enum):
@@ -280,6 +295,15 @@ class MCPServerDetails(BaseModel):
         }
 
 
+class McpServersFieldMixin(BaseModel):
+    """Plain `mcp_servers` field for the non-persisted assistants (virtual, IDE, prebuilt).
+
+    The table class `Assistant` keeps its servers as rows (see `McpRowsMixin`) instead.
+    """
+
+    mcp_servers: list[MCPServerDetails] = Field(default_factory=list)
+
+
 # PromptVariable model for defining variables in system prompts
 class PromptVariable(BaseModel):
     key: str = Field(..., description="The key that will be replaced in the system prompt", max_length=100)
@@ -319,6 +343,61 @@ class ToolPermissionsConfig(BaseModel):
     allow_override: bool = True
 
 
+def _apply_explicit_type(assistant: Any, explicit_type: AssistantType) -> None:
+    """Set the explicit type and clear every reserved config field its kind does not own."""
+    from codemie.service.external_agent import kinds
+
+    assistant.type = explicit_type
+    own = kinds.kind_of(assistant)
+    own_field = own.config_field if own is not None else None
+    for field in RESERVED_CONFIG_FIELDS:
+        if field != own_field:
+            setattr(assistant, field, None)
+
+
+def _inferred_assistant_type(assistant: Any) -> AssistantType | None:
+    """The type the assistant's reserved config fields point to, or None when none does."""
+    from codemie.service.external_agent import kinds
+
+    if owners := kinds.config_owners(assistant):
+        return AssistantType(owners[0].name)
+    if assistant.agent_card is not None:
+        return AssistantType.A2A
+    if assistant.bedrock and assistant.bedrock.bedrock_agent_id:
+        return AssistantType.BEDROCK_AGENT
+    if assistant.bedrock_agentcore_runtime and assistant.bedrock_agentcore_runtime.runtime_endpoint_id:
+        return AssistantType.BEDROCK_AGENTCORE_RUNTIME
+    return None
+
+
+def derive_assistant_type(assistant: Any, explicit_type: AssistantType | None) -> None:
+    """Set ``type`` from what the assistant carries; works on a request and on a merged row alike.
+
+    An explicit type wins and clears every reserved config field its kind does not own; otherwise a reserved
+    config field holding a value gives its owning kind's type, ``agent_card`` an A2A assistant and the Bedrock ids
+    a Bedrock one, else the type is kept. The resulting kind's ``normalize`` hook then applies its field defaults.
+    """
+    from codemie.service.external_agent import kinds
+
+    if explicit_type is not None:
+        _apply_explicit_type(assistant, explicit_type)
+    elif (inferred := _inferred_assistant_type(assistant)) is not None:
+        assistant.type = inferred
+
+    kind = kinds.kind_of(assistant)
+    if kind is not None and kind.normalize is not None:
+        kind.normalize(assistant)
+
+
+def codemie_requirement_error(assistant: Any) -> str | None:
+    """The message refusing a Codemie assistant without a system prompt or a model, else None."""
+    if assistant.system_prompt is None:
+        return "system_prompt is required when type is Codemie"
+    if assistant.llm_model_type is None:
+        return "llm_model_type is required when type is Codemie"
+    return None
+
+
 class AssistantRequest(BaseModel):
     """
     Model for creating or updating an assistant.
@@ -337,6 +416,7 @@ class AssistantRequest(BaseModel):
     enable_image_generation: Optional[bool] = False
     image_generation_model: Optional[str] = None
     toolkits: list[ToolKitDetails] = Field(default_factory=list)
+    disabled_context_tools: list[str] = Field(default_factory=list)
     conversation_starters: list[str] = Field(default_factory=list)
     shared: bool = True
     is_react: bool = True
@@ -345,12 +425,14 @@ class AssistantRequest(BaseModel):
     slug: Optional[str] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    effort: EffortLevel | None = None
     tools_tokens_size_limit: Optional[int] = Field(
         default=None, gt=0, description="Max token size limit for tool outputs for this assistant"
     )
     smart_tool_selection_enabled: Optional[bool] = False
     file_attachment_enabled: Optional[bool] = None
     hedging_config: Optional[HedgingConfig] = None
+    headroom_config: HeadroomConfig | None = None
     interactive_enabled: bool = False
     hide_tool_outputs: bool = False
     mcp_servers: list[MCPServerDetails] = Field(default_factory=list)
@@ -367,6 +449,7 @@ class AssistantRequest(BaseModel):
     bedrock_agentcore_runtime: Optional[BedrockAgentcoreRuntimeData] = None
     type: AssistantType = Field(default=AssistantType.CODEMIE)
     agent_card: Optional[AgentCard] = Field(default=None)
+    codeminion: CodeMinionConfig | None = None
     categories: list[str] = Field(default_factory=list, max_length=3)
     prompt_variables: Optional[list[PromptVariable]] = Field(
         default_factory=list, description="Optional list of variables that can be used in the system prompt"
@@ -442,29 +525,50 @@ class AssistantRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_and_set_assistant_type(self) -> Self:
-        # If agent_card is provided, automatically set type to A2A
-        if self.agent_card is not None:
-            self.type = AssistantType.A2A
+        fields_set = set(self.model_fields_set)
+        type_is_explicit = "type" in fields_set
+        explicit_type = self.type if type_is_explicit else None
+        # An agent card or Bedrock ids on the request set the type even over an explicit one, as before.
+        derive_assistant_type(self, None if self._has_runtime_config() else explicit_type)
+        self._discard_derived_fields_set(fields_set)
+        self._check_derived_type(fields_set, type_is_explicit)
+        return self
+
+    def _has_runtime_config(self) -> bool:
+        return (
+            self.agent_card is not None
+            or bool(self.bedrock and self.bedrock.bedrock_agent_id)
+            or bool(self.bedrock_agentcore_runtime and self.bedrock_agentcore_runtime.runtime_endpoint_id)
+        )
+
+    def _discard_derived_fields_set(self, fields_set: set[str]) -> None:
+        for derived in ("tool_permissions", "system_prompt"):
+            if derived not in fields_set:
+                # A derived default is not a client value: an update must keep the stored policy and prompt.
+                self.__pydantic_fields_set__.discard(derived)
+
+    def _check_derived_type(self, fields_set: set[str], type_is_explicit: bool) -> None:
+        from codemie.service.external_agent.kinds import kind_of
+
+        kind = kind_of(self)
+        if self.type == AssistantType.A2A and self.agent_card is not None:
             self.system_prompt = ""
             self.description = self.agent_card.description
-
-        elif self.bedrock and self.bedrock.bedrock_agent_id:
-            self.type = AssistantType.BEDROCK_AGENT
-
-        elif self.bedrock_agentcore_runtime and self.bedrock_agentcore_runtime.runtime_endpoint_id:
-            self.type = AssistantType.BEDROCK_AGENTCORE_RUNTIME
-
-        # Validate Codemie type requirements
-        elif self.type == AssistantType.CODEMIE:
-            if self.system_prompt is None:
-                raise ValueError("system_prompt is required when type is Codemie")
-            if self.llm_model_type is None:
-                raise ValueError("llm_model_type is required when type is Codemie")
-        return self
+        elif kind is not None and kind.request_check is not None:
+            # A registered kind's request rules; its ValueError becomes the request's 422.
+            kind.request_check(self, fields_set)
+        elif self.type == AssistantType.CODEMIE and type_is_explicit:
+            # Without an explicit type the validator cannot tell create from update: the create
+            # route and the merged row on update enforce the Codemie requirements instead.
+            error = codemie_requirement_error(self)
+            if error:
+                raise ValueError(error)
 
 
 class MCPServerCheckRequest(BaseModel):
     mcp_server: MCPServerDetails
+    assistant_id: str | None = None
+    skill_id: str | None = None
 
 
 class InlineCredential(BaseModel):
@@ -652,6 +756,7 @@ class NestedAssistantResponse(BaseModel):
     assistant_ids: list[str] = Field(default_factory=list)
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    effort: EffortLevel | None = None
 
 
 def get_current_time():
@@ -678,6 +783,10 @@ class AssistantBase(CommonBaseModel, Owned):
     enable_image_generation: Optional[bool] = False
     image_generation_model: Optional[str] = None
     toolkits: list[ToolKitDetails] = SQLField(default_factory=list, sa_column=Column(PydanticListType(ToolKitDetails)))
+    disabled_context_tools: list[str] = SQLField(
+        default_factory=list,
+        sa_column=Column(JSONB, nullable=False, server_default="[]"),
+    )
     conversation_starters: list[str] = SQLField(default_factory=list, sa_column=Column(JSONB))
     shared: bool = SQLField(default=True, index=True)
     # IMPORTANT: is_react is deprecated and will be removed in future versions. DO NOT USE IT.
@@ -741,17 +850,16 @@ class AssistantBase(CommonBaseModel, Owned):
     slug: Optional[str] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    effort: EffortLevel | None = SQLField(default=None, sa_type=String)
     tools_tokens_size_limit: Optional[int] = None
     smart_tool_selection_enabled: Optional[bool] = False
     file_attachment_enabled: Optional[bool] = SQLField(default=None)
     hedging_config: Optional[HedgingConfig] = SQLField(default=None, sa_column=Column(PydanticType(HedgingConfig)))
+    headroom_config: HeadroomConfig | None = SQLField(default=None, sa_column=Column(PydanticType(HeadroomConfig)))
     interactive_enabled: bool = SQLField(default=False, sa_column_kwargs={"server_default": "false"})
     hide_tool_outputs: bool = SQLField(default=False, sa_column_kwargs={"server_default": "false"})
     context: list[Context] = SQLField(default_factory=list, sa_column=Column(PydanticListType(Context)))
     user_abilities: Optional[list[Action]] = SQLField(default=None, sa_column=Column(JSONB))
-    mcp_servers: list[MCPServerDetails] = SQLField(
-        default_factory=list, sa_column=Column(PydanticListType(MCPServerDetails))
-    )
     assistant_ids: list[str] = SQLField(default_factory=list, sa_column=Column(JSONB))
     enabled_builtin_subagents: list[BuiltinSubagent] = SQLField(
         default_factory=list,
@@ -770,6 +878,7 @@ class AssistantBase(CommonBaseModel, Owned):
         default=AssistantType.CODEMIE, sa_column_kwargs={"server_default": AssistantType.CODEMIE.name}
     )
     agent_card: Optional[AgentCard] = SQLField(None, sa_column=Column(PydanticType(AgentCard)))
+    codeminion: CodeMinionConfig | None = SQLField(None, sa_column=Column(PydanticType(CodeMinionConfig)))
     prompt_variables: list[PromptVariable] = SQLField(
         default_factory=list, sa_column=Column(PydanticListType(PromptVariable))
     )
@@ -794,6 +903,9 @@ class AssistantBase(CommonBaseModel, Owned):
     # Request-scoped precomputed skill contributions (resolved once per request).
     # Kept untyped to avoid service-layer imports in REST API models.
     _runtime_skill_contributions: Any = None
+    # A virtual assistant the caller named no project for: its project only selects credentials, and its LLM
+    # requests are billed as asset-less, to the user's default project (EPMCDME-16625 rows 12 and 14).
+    _runtime_bills_as_asset_less: bool = False
 
     # Custom PostgreSQL indexes
     __table_args__ = (
@@ -1015,26 +1127,24 @@ class AssistantBase(CommonBaseModel, Owned):
         if self._should_update_system_prompt(request, fields_set):
             self.system_prompt = request.system_prompt
 
+        derive_assistant_type(self, request.type if "type" in fields_set else None)
+        if self.type == AssistantType.CODEMIE:
+            error = codemie_requirement_error(self)
+            if error:
+                raise ValueError(error)
+
     def validate_fields(self) -> str:
-        slug_error = self._check_slug_uniqueness()
-        if slug_error:
-            return slug_error
-
-        categories_error = self._check_categories()
-        if categories_error:
-            return categories_error
-
-        assistant_ids_error = self._validate_assistant_ids()
-        if assistant_ids_error:
-            return assistant_ids_error
-
-        prompt_variables_error = self._validate_prompt_variables()
-        if prompt_variables_error:
-            return prompt_variables_error
-
-        mcp_names_error = self._validate_mcp_server_names()
-        if mcp_names_error:
-            return mcp_names_error
+        for check in (
+            self._check_slug_uniqueness,
+            self._check_categories,
+            self._validate_assistant_ids,
+            self._validate_prompt_variables,
+            self._validate_mcp_server_names,
+            self._validate_disabled_context_tools,
+        ):
+            error = check()
+            if error:
+                return error
 
         return ""
 
@@ -1084,6 +1194,12 @@ class AssistantBase(CommonBaseModel, Owned):
         duplicates = {n for n in names if names.count(n) > 1}
         if duplicates:
             return f"Duplicate MCP server names detected: {', '.join(sorted(duplicates))}"
+        return None
+
+    def _validate_disabled_context_tools(self) -> str | None:
+        invalid = {n for n in (self.disabled_context_tools or []) if n not in DEFAULT_CONTEXT_TOOL_NAMES}
+        if invalid:
+            return f"Unknown deselected default tools detected: {', '.join(sorted(invalid))}"
         return None
 
     def _validate_assistant_ids(self) -> Optional[str]:
@@ -1183,13 +1299,23 @@ MARKETPLACE_COLUMNS = (
 )
 
 
-class Assistant(BaseModelWithSQLSupport, AssistantBase, table=True):
+class Assistant(BaseModelWithSQLSupport, AssistantBase, McpRowsMixin, table=True):
     """SQLModel version of Assistant for PostgreSQL storage"""
 
     __tablename__ = "assistants"
 
     # Version tracking field
     version_count: int = SQLField(default=1, index=True, sa_column_kwargs={"server_default": "1"})
+
+    # Same property as McpRowsMixin, re-declared only to give the API schema a typed list.
+    @computed_field(return_type=list[MCPServerDetails])
+    @property
+    def mcp_servers(self) -> list[MCPServerDetails]:
+        return self._read_mcp_servers()
+
+    @mcp_servers.setter
+    def mcp_servers(self, entries: list[MCPServerDetails] | list[dict] | None) -> None:
+        self._write_mcp_servers(entries)
 
     @classmethod
     def get_by_id(cls, id_: str) -> "Assistant":
@@ -1300,7 +1426,9 @@ class Assistant(BaseModelWithSQLSupport, AssistantBase, table=True):
             # Strict audit: a failure here aborts the delete so grants are never dropped unaudited.
             # One transaction for grants + audit + the row itself: any failure rolls all of it back.
             with Session(cls.get_engine()) as session:
-                AssistantShareService.remove_all_grants(user, assistant_internal_id, assistant_project, session)
+                AssistantShareService.remove_all_grants(
+                    user, assistant_internal_id, assistant_project, session, label=assistant.name
+                )
                 session.delete(assistant)
                 session.commit()
             GuardrailService.remove_guardrail_assignments_for_entity(GuardrailEntity.ASSISTANT, assistant_internal_id)
@@ -1403,6 +1531,25 @@ class Assistant(BaseModelWithSQLSupport, AssistantBase, table=True):
             return session.exec(statement).all()
 
     @classmethod
+    def get_global_parents(cls, sub_assistant_id: str) -> List['Assistant']:
+        """Marketplace (is_global) assistants that list ``sub_assistant_id`` in their ``assistant_ids``."""
+        with Session(cls.get_engine()) as session:
+            statement = select(cls).where(
+                cls.is_global == True,  # noqa: E712
+                cls.assistant_ids.contains([sub_assistant_id]),  # type: ignore[attr-defined]
+            )
+            return list(session.exec(statement).all())
+
+    @classmethod
+    def get_uploaded_icon_batch(cls, after_id: str | None, limit: int) -> List['Assistant']:
+        """Assistants whose icon_url references a stored file, ordered by id, strictly after ``after_id``."""
+        with Session(cls.get_engine()) as session:
+            statement = select(cls).where(cls.icon_url.contains("/v1/files/"))  # type: ignore[union-attr]
+            if after_id is not None:
+                statement = statement.where(cls.id > after_id)
+            return list(session.exec(statement.order_by(cls.id).limit(limit)).all())
+
+    @classmethod
     def get_by_bedrock_aws_settings_id(cls, bedrock_aws_settings_id: str):
         """
         Retrieve all assistants filtered by bedrock_aws_settings_id.
@@ -1444,6 +1591,9 @@ class Assistant(BaseModelWithSQLSupport, AssistantBase, table=True):
 # ============================================================================
 
 
+attach_mcp_rows(Assistant, AssistantMcpServer, on_flush=apply_delete_rule)
+
+
 class AssistantConfiguration(BaseModelWithSQLSupport, table=True):
     """
     Version configuration record for an assistant.
@@ -1473,11 +1623,16 @@ class AssistantConfiguration(BaseModelWithSQLSupport, table=True):
     image_generation_model: Optional[str] = None
     temperature: Optional[float] = None
     top_p: Optional[float] = None
+    effort: EffortLevel | None = SQLField(default=None, sa_type=String)
     tools_tokens_size_limit: Optional[int] = None
 
     # Complex configuration (JSONB)
     context: list[Context] = SQLField(default_factory=list, sa_column=Column(PydanticListType(Context)))
     toolkits: list[ToolKitDetails] = SQLField(default_factory=list, sa_column=Column(PydanticListType(ToolKitDetails)))
+    disabled_context_tools: list[str] = SQLField(
+        default_factory=list,
+        sa_column=Column(JSONB, nullable=False, server_default="[]"),
+    )
     mcp_servers: list[MCPServerDetails] = SQLField(
         default_factory=list, sa_column=Column(PydanticListType(MCPServerDetails))
     )
@@ -1490,6 +1645,7 @@ class AssistantConfiguration(BaseModelWithSQLSupport, table=True):
         default=None, sa_column=Column(PydanticType(BedrockAgentcoreRuntimeData))
     )
     agent_card: Optional[AgentCard] = SQLField(default=None, sa_column=Column(PydanticType(AgentCard)))
+    codeminion: CodeMinionConfig | None = SQLField(default=None, sa_column=Column(PydanticType(CodeMinionConfig)))
     custom_metadata: Optional[dict[str, Any]] = SQLField(default=None, sa_column=Column(JSONB))
 
     # Change tracking
@@ -1591,14 +1747,14 @@ class AssistantRollbackRequest(BaseModel):
     change_notes: Optional[str] = Field(default=None, description="Notes explaining why this rollback was performed")
 
 
-class VirtualAssistant(AssistantBase):
+class VirtualAssistant(AssistantBase, McpServersFieldMixin):
     execution_id: Optional[str] = None
     # True only for the temporary assistant of a workflow tool step; set by trusted workflow code, never from a
     # request. A tool step has no model that wrote the script, so its script runs get no savings estimate.
     is_tool_step: bool = False
 
 
-class VirtualIdeAssistant(AssistantBase):
+class VirtualIdeAssistant(AssistantBase, McpServersFieldMixin):
     def save(self, refresh=False, validate=True) -> PostResponse:
         # NOOP, Virtual IDE assistant should not persist
         pass
@@ -1682,6 +1838,10 @@ class VirtualAssistantChatRequest(FileNamesCountValidatorMixin, BaseModel):
         ge=0.0,
         le=1.0,
         description='Top-p nucleus sampling parameter.',
+    )
+    effort: EffortLevel | None = Field(
+        default=None,
+        description='Reasoning effort level. Uses model default if omitted or unsupported.',
     )
     tools_tokens_size_limit: Optional[int] = Field(
         default=None,

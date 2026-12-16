@@ -23,14 +23,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+import re
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from fastapi import status
+
 from codemie.core.exceptions import ExtendedHTTPException
-from codemie.service.usage_attribution import app_db, funding, parsing, queries
+from codemie.service.usage_attribution import app_db, funding, parsing, queries, spend_widgets
 from codemie.service.usage_attribution.analysis import (
     AnalysisHandle,
     AnalysisService,
@@ -40,10 +45,20 @@ from codemie.service.usage_attribution.analysis import (
 )
 from codemie.service.usage_attribution.constants import (
     CACHE_NAMESPACE,
+    CATEGORIES,
+    EXPERIMENTS,
+    LIKELY_PRODUCTION,
+    NO_REPOSITORY,
+    OUTSIDE_LIMITS,
+    PRODUCTION,
+    REASONS,
+    SECTION_CLI_EVIDENCE,
+    UNCLASSIFIED,
     CHARGED,
+    PERSONAL,
+    SHARED,
     DEFAULT_FRAMEWORK_SKILL_REGEX,
     FEATURE_KEY,
-    PERSONAL,
     SECTION_BREAKDOWN,
     SECTION_GROUP_DETAIL,
     SECTION_GROUPS,
@@ -53,7 +68,6 @@ from codemie.service.usage_attribution.constants import (
     SECTION_SHARED,
     SECTION_SHARED_DETAIL,
     SECTION_SUMMARY,
-    SHARED,
     WEB_KIND_BY_METRIC,
 )
 from codemie.service.usage_attribution.people_groups import candidate_ids, group_candidates, median_days
@@ -143,22 +157,53 @@ def load_defaults() -> DefaultSettings:
     return _defaults_cache["value"]
 
 
+def _parses_as_regex(pattern: str) -> bool:
+    """Whether ``pattern`` is at least syntactically well-formed (balanced groups/classes, valid escapes).
+
+    Python's ``re`` grammar isn't identical to Lucene's automaton ``regexp`` grammar, but both build on the
+    same grouping/character-class/escaping syntax, so a pattern Python's parser rejects as malformed is not
+    one we can trust Elasticsearch to accept either.
+    """
+    try:
+        re.compile(pattern)
+    except re.error:
+        return False
+    return True
+
+
+def _usable_rule_body(rule: Any) -> str | None:
+    """The rule's regex, Lucene-portable and well-formed, with its leading ``^`` stripped; else ``None``."""
+    regex = rule.get("regex") if isinstance(rule, dict) else None
+    if not isinstance(regex, str) or not regex:
+        return None
+    body = regex[1:] if regex.startswith("^") else regex
+    if any(token in body for token in ("(?", "\\d", "\\w", "\\s", "$", "\\b")):
+        return None  # not portable to Lucene regexp
+    if not _parses_as_regex(body):
+        logger.warning(
+            "Usage attribution framework_regex(): dropping malformed cliAnalytics.deliveryFramework rule"
+            " regex=%r label=%r",
+            regex,
+            rule.get("label"),
+        )
+        return None
+    return body
+
+
 def framework_regex() -> str:
     """The delivery-framework skills as one Lucene regexp, from features:cliAnalytics.deliveryFramework."""
     from codemie.configs.customer_config import customer_config
 
     raw = customer_config.get_feature_setting("cliAnalytics", "deliveryFramework", default=None)
     rules = (raw or {}).get("rules") if isinstance(raw, dict) else None
-    parts = []
-    for rule in rules or []:
-        regex = rule.get("regex") if isinstance(rule, dict) else None
-        if not isinstance(regex, str) or not regex:
-            continue
-        body = regex[1:] if regex.startswith("^") else regex
-        if any(token in body for token in ("(?", "\\d", "\\w", "\\s", "$", "\\b")):
-            continue  # not portable to Lucene regexp
-        parts.append(body)
-    return f"({'|'.join(parts)}).*" if parts else DEFAULT_FRAMEWORK_SKILL_REGEX
+    parts = [body for rule in rules or [] if (body := _usable_rule_body(rule)) is not None]
+    combined = f"({'|'.join(parts)}).*" if parts else DEFAULT_FRAMEWORK_SKILL_REGEX
+    if _parses_as_regex(combined):
+        return combined
+    logger.warning(
+        "Usage attribution framework_regex(): combined regex=%r is malformed, falling back to the default", combined
+    )
+    return DEFAULT_FRAMEWORK_SKILL_REGEX
 
 
 def user_enrichment_enabled() -> bool:
@@ -260,19 +305,44 @@ def _matches(text: str, search: str | None) -> bool:
     return not search or search.strip().lower() in text.lower()
 
 
-def with_shares(rows: list[dict], spend: Callable[[dict], float], total: float) -> list[dict]:
-    """Copies of the rows with ``share``: their spend as a percentage of all spend in the period (Total Spend)."""
-    return [dict(r, share=round(spend(r) / total * 100.0, 4) if total > 0 else None) for r in rows]
+def with_shares(rows: list[dict], spend: Callable[[dict], float | None], total: float | None) -> list[dict]:
+    """Copies of the rows with ``share``: their spend as a percentage of all spend in the period (Total Spend).
+
+    No share when either side has no value (a ledger figure below the coverage floor), or nothing was spent."""
+
+    def share(r: dict) -> float | None:
+        value = spend(r)
+        return round(value / total * 100.0, 4) if value is not None and total is not None and total > 0 else None
+
+    return [dict(r, share=share(r)) for r in rows]
 
 
-def share_total(rows: list[dict], total: float) -> float | None:
+def share_total(rows: list[dict], total: float | None) -> float | None:
     """The shares of the rows added up: the part of all spend in the period that they cover."""
-    return round(sum(r["share"] for r in rows), 2) if total > 0 else None
+    if total is None or total <= 0:
+        return None
+    return round(sum(r["share"] for r in rows if r["share"] is not None), 2)
 
 
 def _learning_over(r: dict, exp_thr: float) -> bool:
     """Learning and experiments paid from a personal budget over the highlight: the column People shows."""
     return r["personal_learning"] >= exp_thr and r["personal_learning"] > 0
+
+
+def _at_least(value: float | None, threshold: float) -> bool:
+    """A threshold check a value with no figure never meets."""
+    return value is not None and value >= threshold and value > 0
+
+
+def _project_spend(row: dict) -> float | None:
+    """A project's Web Platform and CLI spend, with no value when either part has none."""
+    return None if row["platform"] is None or row["cli"] is None else row["platform"] + row["cli"]
+
+
+def _sum_or_none(values: Iterable[float | None]) -> float | None:
+    """The values that have a figure added up, in cents, or None when none of them has one."""
+    present = [v for v in values if v is not None]
+    return round(sum(present), 2) if present else None
 
 
 def _people_predicates(candidates: set[str], exp_thr: float, web_thr: float) -> dict[str, Callable[[dict], bool]]:
@@ -282,7 +352,7 @@ def _people_predicates(candidates: set[str], exp_thr: float, web_thr: float) -> 
         "prod": lambda r: r["prod_ncb"] > 0.5,
         "exp": lambda r: _learning_over(r, exp_thr),
         "shared": lambda r: r["shared_no_budget"] > 0.5,
-        "platform": lambda r: r["platform"] >= web_thr and r["platform"] > 0,
+        "platform": lambda r: _at_least(r["platform"], web_thr),
     }
 
 
@@ -295,6 +365,7 @@ class UsageAttributionHandler:
         self.service = service or get_analysis_service()
         # CLI analytics reader for the Postgres skill names; resolved lazily when not injected.
         self._reader = reader
+        self._widgets: spend_widgets.WidgetContext | None = None
 
     # ------------------------------------------------------------------ analysis
     async def _analysis(self, rng: RangeInfo, eff: EffectiveSettings) -> AnalysisHandle:
@@ -351,10 +422,36 @@ class UsageAttributionHandler:
         """Total, Web Platform, CLI, Charged Back and Who Pays, without the analysis (A1)."""
         facts = await app_db.project_facts()
         shared = facts["shared"]
+        figures = await spend_widgets.PlatformSpend(self._widget_context()).read(rng.start, rng.end)
+        data, who = await asyncio.gather(self._elastic_totals(rng, shared), self._who_pays(rng, facts))
+        return {
+            **data,
+            "total": figures.total,
+            "cli": {"total": figures.cli},
+            "web": {**data["web"], "total": figures.platform, "datasource": figures.embedding},
+            "charged_back": _charged_back(who),
+            "who_pays": {"web": _who_pays_bars(who.web), "cli": _who_pays_bars(who.cli)},
+            "excluded": {**data["excluded"], "no_customer": who.cli.no_customer},
+        }
+
+    async def _who_pays(self, rng: RangeInfo, facts: dict[str, Any] | None = None) -> spend_widgets.WhoPaysFigures:
+        if facts is None:
+            facts = await app_db.project_facts()
+        shared = facts["shared"]
         fplan = funding.plan(funding.funded_intervals(facts["funding"], rng.start, rng.end), rng.start, rng.end)
+
+        async def classify(window: Any, channel: str, request_ids: list[str]) -> dict[str, tuple[str, str]]:
+            return await _classify_requests(window, shared, channel, fplan, request_ids)
+
+        return await spend_widgets.WhoPaysSpend(self._widget_context(), classify=classify).read(
+            rng.start, rng.end, stable_hash([shared, fplan])
+        )
+
+    async def _elastic_totals(self, rng: RangeInfo, shared: list[str]) -> dict[str, Any]:
+        """The Web Platform types and other proxied spend, which only Elasticsearch has; cached."""
         key = (
             f"{CACHE_NAMESPACE}:totals:{int(rng.start.timestamp())}:{int(rng.end.timestamp())}:"
-            f"{stable_hash([shared, fplan])}"
+            f"{stable_hash([shared])}"
         )
         cached = await self.service.cache.get(key)
         if cached is not None:
@@ -365,49 +462,100 @@ class UsageAttributionHandler:
 
         repo = MetricsElasticRepository()
         t0 = time.perf_counter()
-        totals_resp, web_resp = await _gather(
-            _query(repo, queries.totals_body(rng.start, rng.end, shared)),
-            _query(repo, queries.web_pay_body(rng.start, rng.end, shared, fplan)),
-        )
+        totals_resp = await _query(repo, queries.totals_breakdown_body(rng.start, rng.end))
         totals = parsing.parse_totals(totals_resp.get("aggregations"))
-        web_aggs = web_resp.get("aggregations") or {}
-        web_pay = _web_who_pays(web_aggs, fplan)
-        cli = totals["cli"]
-        cli_billed = cli["charged_back"] + cli["shared_no_budget"] + cli["personal"]
-        web_total = sum(totals["web"].values())
-        # Records without a project are personal; the split covers the whole Web Platform total.
-        web_pay[PERSONAL] += max(0.0, web_total - sum(web_pay.values()))
         data = {
-            "total": r2(cli_billed + web_total),
-            "web": {"total": r2(web_total), **{k: r2(v) for k, v in totals["web"].items()}},
-            "cli": {"total": r2(cli_billed)},
-            "charged_back": r2(cli["charged_back"] + web_pay[CHARGED]),
-            "who_pays": {
-                "web": {k: r2(v) for k, v in web_pay.items()},
-                "cli": {
-                    CHARGED: r2(cli["charged_back"]),
-                    SHARED: r2(cli["shared_no_budget"]),
-                    PERSONAL: r2(cli["personal"]),
-                },
-            },
-            "excluded": {"no_customer": r2(cli["no_customer"]), "other_proxy": r2(totals["other_proxy"])},
+            "web": {k: r2(v) for k, v in totals["web"].items()},
+            "excluded": {"other_proxy": r2(totals["other_proxy"])},
             "duration_ms": round((time.perf_counter() - t0) * 1000.0, 1),
             "cache": "miss",
         }
         await self.service.cache.set_many({key: json.dumps(data).encode("utf-8")}, _TOTALS_TTL_S)
         return data
 
+    # ------------------------------------------------------------------ hourly ledger
+    def _widget_context(self) -> spend_widgets.WidgetContext:
+        """This caller's context for the spend widgets, built once over the shared cache."""
+        if self._widgets is None:
+            self._widgets = spend_widgets.WidgetContext(self.user, self.service.cache)
+        return self._widgets
+
     # ------------------------------------------------------------------ analysis views
     async def cli_summary(self, rng: RangeInfo, eff: EffectiveSettings) -> dict[str, Any]:
         handle = await self._analysis(rng, eff)
-        summary = (await self.service.load_sections(handle, [SECTION_SUMMARY]))[SECTION_SUMMARY]
+        sections = await self.service.load_sections(handle, [SECTION_SUMMARY, SECTION_CLI_EVIDENCE])
+        summary = sections[SECTION_SUMMARY]
+        figures, cli, who = await _gather(
+            spend_widgets.PlatformSpend(self._widget_context()).read(rng.start, rng.end),
+            spend_widgets.CliUsageSpend(
+                self._widget_context(), evidence=sections[SECTION_CLI_EVIDENCE], settings=eff.values
+            ).read(rng.start, rng.end, f"{handle.prefix}:{handle.meta.get('computed_at')}"),
+            self._who_pays(rng),
+        )
+        tiles = {
+            **summary["tiles"],
+            "total": figures.total,
+            "cli": figures.cli,
+            "web": figures.platform,
+            "charged_back": _charged_back(who),
+            "web_types": {**(summary["tiles"].get("web_types") or {}), "datasource": figures.embedding},
+            "cli_people": cli.people,
+            "prod": cli.production,
+            "prod_cb": cli.production_charged,
+            "prod_alloc": cli.production_allocated,
+            "exp": cli.experiments,
+            "exp_alloc": cli.experiments_allocated,
+            "exp_parts": {category: cli.experiments_parts.get(category) for category in EXPERIMENTS},
+            "allocated": cli.allocated,
+            "uncl": cli.unclassified,
+            "likely_prod": cli.likely_production,
+            "uncl_parts": {
+                reason: cli.unclassified_parts.get(reason)
+                for reason in (LIKELY_PRODUCTION, NO_REPOSITORY, "too_little_evidence", OUTSIDE_LIMITS)
+            },
+        }
+        pie_values = {
+            "platform": figures.platform,
+            PRODUCTION: cli.production,
+            LIKELY_PRODUCTION: cli.likely_production,
+            "experiments": cli.experiments,
+            UNCLASSIFIED: cli.unclassified_other,
+        }
+        categories = {row.category: row for row in cli.categories}
         return {
-            "tiles": summary["tiles"],
-            "pie": summary["pie"],
-            "who_pays": summary["who_pays"],
-            "categories": summary["categories"],
-            "reasons": summary["reasons"],
-            "coverage": summary["coverage"],
+            "tiles": tiles,
+            "pie": [dict(item, value=pie_values[item["id"]]) for item in summary["pie"]],
+            "who_pays": {"web": _who_pays_bars(who.web), "cli": _who_pays_bars(who.cli)},
+            "categories": [
+                {
+                    "category": category,
+                    "spend": row.spend if (row := categories.get(category)) else None,
+                    "classified": row.classified if row else None,
+                    "allocated": row.allocated if row else None,
+                    "cb": row.cb if row else None,
+                    "sh": row.sh if row else None,
+                    "pe": row.pe if row else None,
+                    "users": row.users if row else 0,
+                }
+                for category in CATEGORIES
+            ],
+            "reasons": [
+                {
+                    "reason": row.reason,
+                    "label": REASONS.get(row.reason, row.reason),
+                    "repositories": row.repositories,
+                    "spend": row.spend,
+                    "allocated": row.allocated,
+                    "remaining": row.remaining,
+                }
+                for row in cli.reasons
+            ],
+            "coverage": {
+                **summary["coverage"],
+                "share": cli.coverage_share,
+                "analysed": cli.analysed,
+                "outside_limits": cli.outside_limits,
+            },
             "display": self.display(eff, rng),
             "analysis": self.analysis_block(handle, eff),
         }
@@ -424,18 +572,23 @@ class UsageAttributionHandler:
         sort_order: str,
     ) -> dict[str, Any]:
         handle = await self._analysis(rng, eff)
-        sections = await self.service.load_sections(handle, [SECTION_SHARED, SECTION_SUMMARY])
-        rows, spend_total = sections[SECTION_SHARED], sections[SECTION_SUMMARY]["tiles"]["total"]
+        es_rows = (await self.service.load_sections(handle, [SECTION_SHARED]))[SECTION_SHARED]
+        figures, platform = await _gather(
+            spend_widgets.ProjectSpend(self._widget_context()).read(rng.start, rng.end, [r["name"] for r in es_rows]),
+            spend_widgets.PlatformSpend(self._widget_context()).read(rng.start, rng.end),
+        )
+        rows = [dict(r, platform=figures.of(r["name"]).platform, cli=figures.of(r["name"]).cli) for r in es_rows]
+        spend_total = platform.total
         threshold = self.display(eff, rng)["shared_project_threshold"]
         over = [r for r in rows if r["ncb"] >= threshold]
         base = over if scope != "all" else rows
         # A project's spend is its Web Platform and CLI spend.
-        matched = with_shares(
-            [r for r in base if _matches(r["name"], search)], lambda r: r["platform"] + r["cli"], spend_total
-        )
+        matched = with_shares([r for r in base if _matches(r["name"], search)], _project_spend, spend_total)
         ordered = sort_rows(matched, sort_by, sort_order, SHARED_SORTS, "ncb")
         page_rows, pagination = paginate(ordered, page, per_page)
-        totals = {k: r2(sum(r[k] for r in matched)) for k in ("ncb", "platform", "cli", "cli_sh", "web_sh")}
+        totals: dict[str, Any] = {k: r2(sum(r[k] for r in matched)) for k in ("ncb", "cli_sh", "web_sh")}
+        for k in ("platform", "cli"):
+            totals[k] = _sum_or_none(r[k] for r in matched)
         totals["share"] = share_total(matched, spend_total)
         return {
             "rows": [dict(r, candidate=r["ncb"] >= threshold) for r in page_rows],
@@ -519,7 +672,21 @@ class UsageAttributionHandler:
     ) -> dict[str, Any]:
         handle = await self._analysis(rng, eff)
         sections = await self.service.load_sections(handle, [SECTION_PEOPLE, SECTION_SUMMARY])
-        rows, spend_total = sections[SECTION_PEOPLE], sections[SECTION_SUMMARY]["tiles"]["total"]
+        es_rows = sections[SECTION_PEOPLE]
+        figures, platform = await _gather(
+            spend_widgets.PeopleSpend(self._widget_context()).read(rng.start, rng.end, [r["uid"] for r in es_rows]),
+            spend_widgets.PlatformSpend(self._widget_context()).read(rng.start, rng.end),
+        )
+        rows = [
+            dict(
+                r,
+                total=figures.of(r["uid"]).total,
+                platform=figures.of(r["uid"]).platform,
+                cli=figures.of(r["uid"]).cli,
+            )
+            for r in es_rows
+        ]
+        spend_total = platform.total
         display = self.display(eff, rng)
         exp_thr, web_thr = display["experiments_highlight"], display["platform_people_filter"]
         candidates = candidate_ids(rows, display["candidate_production_days"])
@@ -708,7 +875,7 @@ class UsageAttributionHandler:
                 "uncl_parts": summary["tiles"]["uncl_parts"],
                 "allocated": summary["tiles"]["allocated"],
                 "excluded": summary["tiles"]["excluded"],
-                "cli": summary["tiles"]["cli"],
+                "cli": (await spend_widgets.PlatformSpend(self._widget_context()).read(rng.start, rng.end)).cli,
             },
             "coverage": summary["coverage"],
             "reasons": summary["reasons"],
@@ -789,9 +956,27 @@ class UsageAttributionHandler:
     async def shared_project(self, rng: RangeInfo, eff: EffectiveSettings, project: str) -> dict[str, Any]:
         item, handle = await self._detail(rng, eff, SECTION_SHARED_DETAIL, project)
         threshold = self.display(eff, rng)["shared_project_threshold"]
-        row = dict(item["row"], candidate=item["row"]["ncb"] >= threshold)
         detail = dict(item["detail"])
-        detail.update(await self._project_web(rng, project))
+        has_direct_cli = detail.pop("has_direct_cli", False)
+        reads = [
+            spend_widgets.ProjectSpend(self._widget_context()).read(rng.start, rng.end, [project]),
+            self._project_web(rng, project),
+        ]
+        if "models" not in detail:
+            # The shared row may use a previous analysis while the requested range is being recomputed.
+            window = handle.meta.get("window") or rng.window()
+            reads.append(self._project_cli(window, project, set(eff.get("sessionlessClients") or []), has_direct_cli))
+        figures, web_detail, *cli_detail = await _gather(*reads)
+        project_figures = figures.of(project)
+        row = dict(
+            item["row"],
+            platform=project_figures.platform,
+            cli=project_figures.cli,
+            candidate=item["row"]["ncb"] >= threshold,
+        )
+        detail.update(web_detail)
+        if cli_detail:
+            detail.update(cli_detail[0])
         models: Counter = Counter()
         for m in detail.get("models") or []:
             models[m["model"]] += m["spend"]
@@ -803,8 +988,13 @@ class UsageAttributionHandler:
     async def person(self, rng: RangeInfo, eff: EffectiveSettings, uid: str) -> dict[str, Any]:
         item, handle = await self._detail(rng, eff, SECTION_PERSON_DETAIL, uid)
         display = self.display(eff, rng)
+        figures = (await spend_widgets.PeopleSpend(self._widget_context()).read(rng.start, rng.end, [uid])).of(uid)
         row = dict(
-            item["row"], exp_highlight=item["row"]["exp"] >= display["experiments_highlight"] and item["row"]["exp"] > 0
+            item["row"],
+            total=figures.total,
+            platform=figures.platform,
+            cli=figures.cli,
+            exp_highlight=item["row"]["exp"] >= display["experiments_highlight"] and item["row"]["exp"] > 0,
         )
         detail = dict(item["detail"])
         detail.update(await self._person_live(rng, eff, uid, detail))
@@ -847,6 +1037,28 @@ class UsageAttributionHandler:
             "assets": sorted(({**a, "spend": r2(a["spend"])} for a in assets.values()), key=lambda a: -a["spend"])[:25],
             "web_models": [{"model": m, "spend": r2(a)} for m, a in models.most_common(6)],
             "web_types": {k: r2(types.get(k, 0.0)) for k in ("assistant", "workflow", "datasource")},
+        }
+
+    @staticmethod
+    async def _project_cli(
+        window: dict[str, Any], project: str, sessionless: set[str], has_direct_cli: bool
+    ) -> dict[str, Any]:
+        from codemie.repository.metrics_elastic_repository import MetricsElasticRepository
+
+        start = datetime.fromisoformat(window["from"])
+        end = datetime.fromisoformat(window["to"])
+        body = queries.project_cli_detail_body(start, end, project, include_direct=has_direct_cli)
+        response = await _query(MetricsElasticRepository(), body)
+        detail = parsing.parse_project_cli_detail(response.get("aggregations") or {})
+        clients = sorted(detail["clients"].items(), key=lambda item: -item[1][0])[:6]
+        return {
+            "agents": [
+                {"client": client, "sessions": None if client in sessionless else int(sessions), "spend": r2(spend)}
+                for client, (spend, sessions) in clients
+            ],
+            "models": [
+                {"model": model, "spend": r2(spend)} for model, spend in Counter(detail["models"]).most_common(6)
+            ],
         }
 
     @staticmethod
@@ -1007,20 +1219,96 @@ class UsageAttributionHandler:
         return assets
 
 
-def _web_who_pays(aggs: dict[str, Any], fplan: dict[str, Any]) -> dict[str, float]:
-    """Web Platform who pays from ``web_pay_body``: fallback records and the part of shared projects that no project
-    budget paid were paid personally inside shared projects; the funded part was charged back (funding.py)."""
-    shared = parsing.num(aggs, "shared", "spend")
-    funded = parsing.parse_web_funding(aggs, fplan)
-    charged = min(shared, sum(row[1] for members in funded.values() for row in members.values()))
+_QUERY_FAILED = "Usage data could not be read from Elasticsearch. Try again in a few minutes."
+
+
+_CLASSIFY_MAX_ROUNDS = 4
+_CLASSIFY_RETRY_PAUSE_S = 1.0
+
+
+def _charged_back(who: spend_widgets.WhoPaysFigures) -> float | None:
+    if who.cli.charged is None or who.web.charged is None:
+        return None
+    return r2(who.cli.charged + who.web.charged)
+
+
+def _who_pays_bars(split: spend_widgets.WhoPaysSplit) -> dict[str, float | None]:
     return {
-        CHARGED: charged,
-        SHARED: parsing.num(aggs, "fb", "spend") + shared - charged,
-        PERSONAL: parsing.num(aggs, "personal", "spend"),
+        CHARGED: split.charged,
+        SHARED: split.shared,
+        PERSONAL: split.personal,
+        UNCLASSIFIED: split.unclassified,
     }
 
 
-_QUERY_FAILED = "Usage data could not be read from Elasticsearch. Try again in a few minutes."
+async def _retry_pause(channel: str, round_idx: int, parts: int) -> None:
+    """Growing, jittered backoff before retrying ``_classify_requests`` with more partitions."""
+    pause = _CLASSIFY_RETRY_PAUSE_S * 2**round_idx * (1 + random.random() / 2)  # noqa: S311 - jitter
+    logger.warning(
+        "usage attribution classify_requests(%s): query too expensive, retry %d of %d with %d partitions in %.1f s",
+        channel,
+        round_idx + 1,
+        _CLASSIFY_MAX_ROUNDS,
+        parts,
+        pause,
+    )
+    await asyncio.sleep(pause)
+
+
+def _can_retry_classification(exc: ExtendedHTTPException, size: int, round_idx: int) -> bool:
+    return exc.code == status.HTTP_400_BAD_REQUEST and size > 1 and round_idx < _CLASSIFY_MAX_ROUNDS - 1
+
+
+@dataclass(frozen=True)
+class _ClassificationContext:
+    window: Any
+    shared: list[str]
+    channel: str
+    fplan: dict[str, Any]
+
+
+async def _classify_request_chunks(
+    repo: Any, context: _ClassificationContext, request_ids: list[str], chunk_size: int
+) -> dict[str, tuple[str, str]]:
+    out: dict[str, tuple[str, str]] = {}
+    for offset in range(0, len(request_ids), chunk_size):
+        body = queries.request_classification_body(
+            context.window, context.shared, context.channel, request_ids[offset : offset + chunk_size], context.fplan
+        )
+        resp = await _query(repo, body)
+        if resp.get("timed_out") or (resp.get("_shards") or {}).get("failed"):
+            raise ExtendedHTTPException(code=status.HTTP_503_SERVICE_UNAVAILABLE, message=_QUERY_FAILED)
+        buckets = ((resp.get("aggregations") or {}).get("requests") or {}).get("buckets") or []
+        parsing.parse_request_classification(buckets, out, context.channel)
+    return out
+
+
+async def _classify_request_batches(
+    repo: Any, context: _ClassificationContext, request_ids: list[str]
+) -> dict[str, tuple[str, str]]:
+    size = len(request_ids)
+    for round_idx in range(_CLASSIFY_MAX_ROUNDS):
+        try:
+            return await _classify_request_chunks(repo, context, request_ids, size)
+        except ExtendedHTTPException as exc:
+            if not _can_retry_classification(exc, size, round_idx):
+                raise
+            size = (size + 1) // 2
+            await _retry_pause(context.channel, round_idx, (len(request_ids) + size - 1) // size)
+    raise AssertionError("unreachable: the loop above always returns or raises")
+
+
+async def _classify_requests(
+    window: Any, shared: list[str], channel: str, fplan: dict[str, Any], request_ids: list[str]
+) -> dict[str, tuple[str, str]]:
+    """Classify the current ledger batch, retrying smaller chunks on overload."""
+    from codemie.repository.metrics_elastic_repository import MetricsElasticRepository
+
+    if not request_ids:
+        return {}
+    repo = MetricsElasticRepository()
+    context = _ClassificationContext(window, shared, channel, fplan)
+    return await _classify_request_batches(repo, context, request_ids)
 
 
 async def _query(repo: Any, body: dict[str, Any]) -> dict[str, Any]:

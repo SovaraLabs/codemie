@@ -23,7 +23,8 @@ import pytest
 from sqlalchemy.exc import IntegrityError
 
 from codemie.configs import config
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ModelNotSelectableError
+from codemie.core.models import Application
 from codemie.rest_api.security.user import User
 from codemie.service.activity.activity_models import ProjectManagementEvent
 from codemie.service.project.project_service import ProjectService
@@ -31,13 +32,13 @@ from codemie.service.project.project_service import ProjectService
 
 @pytest.fixture
 def regular_user() -> User:
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id="user-1", username="user1", email="user1@example.com", is_admin=False)
 
 
 @pytest.fixture
 def super_admin_user() -> User:
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id="admin-1", username="admin", email="admin@example.com", is_admin=True)
 
 
@@ -100,6 +101,53 @@ class TestProjectServiceCreateSharedProject:
         mock_session.commit.assert_called_once()
         mock_logger.info.assert_called_once()
         assert mock_logger.info.call_args[0][0].startswith("project_created: project=")
+
+    @patch("codemie.service.project.project_service.activity_event_repository")
+    @patch("codemie.service.project.project_service.user_project_repository")
+    @patch("codemie.service.project.project_service.application_repository")
+    @patch("codemie.service.project.project_service.user_repository")
+    @patch("codemie.service.project.project_service.cost_center_service")
+    @patch("codemie.service.project.project_service.get_session")
+    def test_create_shared_project_emits_project_name_and_actor_snapshot(
+        self,
+        mock_get_session,
+        mock_cost_center_service,
+        mock_user_repository,
+        mock_application_repository,
+        mock_user_project_repository,
+        mock_activity,
+    ):
+        """EPMCDME-14325: activity event carries project_name + actor email/display name snapshot."""
+        with patch.object(config, "ENV", "dev"):
+            user = User(id="user-1", username="user1", email="user1@example.com", name="User One", is_admin=False)
+
+        mock_session = MagicMock()
+        mock_get_session.return_value.__enter__.return_value = mock_session
+        mock_user_repository.get_active_by_id.return_value = MagicMock(project_limit=3)
+        mock_cost_center_service.ensure_exists_for_project.return_value = None
+        mock_application_repository.count_shared_projects_created_by_user.return_value = 1
+        mock_application_repository.get_by_name_case_insensitive.return_value = None
+        project = SimpleNamespace(
+            name="data-pipeline",
+            description="Analytics pipeline",
+            project_type="shared",
+            created_by="user-1",
+            date=datetime(2026, 2, 10, tzinfo=UTC),
+        )
+        mock_application_repository.create.return_value = project
+        mock_activity.insert = MagicMock()
+
+        ProjectService.create_shared_project(
+            user=user,
+            project_name="data-pipeline",
+            description="Analytics pipeline",
+        )
+
+        event = mock_activity.insert.call_args[0][0]
+        assert event.project_name == "data-pipeline"
+        assert event.actor_email == user.email
+        assert event.actor_display_name == user.name
+        assert event.entity_label == "data-pipeline"
 
     @patch("codemie.service.project.project_service.application_repository")
     @patch("codemie.service.project.project_service.user_repository")
@@ -333,8 +381,8 @@ class TestProjectServiceCreateSharedProject:
 
 @pytest.fixture
 def service_account() -> User:
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
-        return User(id="svc-1", username="svc", email="svc@example.com", is_admin=False)
+    with patch.object(config, "ENV", "dev"):
+        return User(id="svc-1", username="svc", email="svc@example.com", is_admin=False, user_type="service_account")
 
 
 @patch("codemie.service.project.project_service.llm_service")
@@ -349,11 +397,14 @@ class TestCreateSharedProjectInSession:
             yield
 
     @staticmethod
-    def _prepare(mock_application_repository, mock_llm_service, models=("gpt-4o", "claude-3")):
+    def _prepare(mock_application_repository, mock_llm_service, models=("gpt-4o", "claude-3"), cli_only=()):
         mock_application_repository.get_by_name_case_insensitive.return_value = None
         project = SimpleNamespace(name="epm-aimf")
         mock_application_repository.create.return_value = project
-        mock_llm_service.get_allowed_chat_models.return_value = [SimpleNamespace(deployment_name=m) for m in models]
+        mock_llm_service.assert_model_selectable = MagicMock()
+        mock_llm_service.get_allowed_chat_models.return_value = [
+            SimpleNamespace(deployment_name=m, forbidden_for_web=m in cli_only) for m in models
+        ]
         return project
 
     def test_creates_project_without_creator_membership(
@@ -371,6 +422,7 @@ class TestCreateSharedProjectInSession:
 
         result = ProjectService.create_shared_project_in_session(session, actor=service_account, name="epm-aimf")
 
+        assert service_account.user_type == "service_account"
         assert result is project
         mock_application_repository.create.assert_called_once()
         assert mock_application_repository.create.call_args.kwargs["created_by"] == service_account.id
@@ -452,9 +504,74 @@ class TestCreateSharedProjectInSession:
 
         project = ProjectService.create_shared_project_in_session(MagicMock(), actor=service_account, name="epm-aimf")
 
-        mock_llm_service.get_allowed_chat_models.assert_called_once_with(service_account, include_all=False)
-        assert project.allowed_models == ["gpt-4o", "claude-3"]
+        mock_llm_service.get_allowed_chat_models.assert_called_once_with(service_account, include_all=True)
+        assert project.allowed_models is None
         assert project.default_model == "gpt-4o"
+
+    def test_new_project_allows_cli_only_models_but_defaults_to_a_web_one(
+        self,
+        mock_cost_center_service,
+        mock_application_repository,
+        mock_user_project_repository,
+        mock_activity,
+        mock_llm_service,
+        service_account,
+    ):
+        mock_cost_center_service.ensure_exists_for_project.return_value = None
+        self._prepare(
+            mock_application_repository,
+            mock_llm_service,
+            models=("claude-router-cli", "gpt-4o"),
+            cli_only=("claude-router-cli",),
+        )
+
+        project = ProjectService.create_shared_project_in_session(MagicMock(), actor=service_account, name="epm-aimf")
+
+        assert project.allowed_models is None
+        assert project.default_model == "gpt-4o"
+
+    def test_create_shared_project_default_skips_disabled_model(
+        self,
+        mock_cost_center_service,
+        mock_application_repository,
+        mock_user_project_repository,
+        mock_activity,
+        mock_llm_service,
+        service_account,
+    ):
+        mock_cost_center_service.ensure_exists_for_project.return_value = None
+        self._prepare(mock_application_repository, mock_llm_service, models=("disabled-m", "gpt-4o"))
+
+        def _selectable(name, **_kwargs):
+            if name == "disabled-m":
+                raise ModelNotSelectableError(name, "model is not available")
+
+        mock_llm_service.assert_model_selectable = MagicMock(side_effect=_selectable)
+
+        project = ProjectService.create_shared_project_in_session(MagicMock(), actor=service_account, name="epm-aimf")
+
+        assert project.default_model == "gpt-4o"
+        assert project.allowed_models is None
+
+    def test_create_shared_project_no_enabled_default_raises_400(
+        self,
+        mock_cost_center_service,
+        mock_application_repository,
+        mock_user_project_repository,
+        mock_activity,
+        mock_llm_service,
+        service_account,
+    ):
+        mock_cost_center_service.ensure_exists_for_project.return_value = None
+        self._prepare(mock_application_repository, mock_llm_service, models=("a", "b"))
+        mock_llm_service.assert_model_selectable = MagicMock(
+            side_effect=ModelNotSelectableError("x", "model is not available")
+        )
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.create_shared_project_in_session(MagicMock(), actor=service_account, name="epm-aimf")
+
+        assert exc_info.value.code == 400
 
     def test_writes_project_created_activity_event(
         self,
@@ -526,7 +643,7 @@ class TestLinkCostCenterInSession:
     ):
         cost_center_id = uuid4()
         session = self._session_storing(cost_center_id)
-        project = SimpleNamespace(id="epm-aimf", name="epm-aimf", cost_center_id=None)
+        project = SimpleNamespace(id="epm-aimf", name="epm-aimf", display_name=None, cost_center_id=None)
         mock_application_repository.set_cost_center_if_unset.return_value = True
 
         result = ProjectService.link_cost_center_in_session(
@@ -828,6 +945,25 @@ class TestValidateAtLeastOneChatModelAllowed:
         ):
             ProjectService.ensure_chat_model_allowed(["sy-signal-claude-4-5-sonnet-test"])  # no raise
 
+    def test_cli_only_plain_model_does_not_count_as_a_web_chat_model(self):
+        catalog = [self._model("gpt-cli", forbidden_for_web=True)]
+        with patch(
+            "codemie.service.llm_service.llm_service.llm_service.get_all_llm_model_info",
+            return_value=catalog,
+        ):
+            with pytest.raises(ExtendedHTTPException) as exc_info:
+                ProjectService.ensure_chat_model_allowed(["gpt-cli"])
+        assert exc_info.value.code == 400
+        assert "CLI-only" in exc_info.value.message
+
+    def test_cli_only_models_are_accepted_next_to_a_web_model(self):
+        catalog = [self._model("gpt-cli", forbidden_for_web=True), self._model("gpt-4o")]
+        with patch(
+            "codemie.service.llm_service.llm_service.llm_service.get_all_llm_model_info",
+            return_value=catalog,
+        ):
+            ProjectService.ensure_chat_model_allowed(["gpt-cli", "gpt-4o"])  # no raise
+
     def test_disabled_litellm_auto_router_does_not_count_as_a_chat_model(self):
         catalog = [self._model("gpt-smart-router", is_router=True, enabled=False)]
         with patch(
@@ -907,6 +1043,263 @@ class TestValidateAtLeastOneChatModelAllowed:
         assert exc_info.value.code == 400
 
 
+class TestValidateDefaultModelCliOnly:
+    """The project default is what web chat starts on, so it must be a model the web can use."""
+
+    @staticmethod
+    def _catalog(cli_only_model: bool = False, cli_only_router: bool = False):
+        model = MagicMock()
+        model.deployment_name = "gpt-cli-2025"
+        model.base_name = "gpt-cli"
+        model.forbidden_for_web = cli_only_model
+        router = MagicMock()
+        router.base_name = "claude-router-cli"
+        router.forbidden_for_web = cli_only_router
+        return (
+            patch(
+                "codemie.service.llm_service.llm_service.llm_service.get_all_llm_model_info",
+                return_value=[model],
+            ),
+            patch(
+                "codemie.service.llm_service.llm_service.llm_service.get_llm_routers",
+                return_value=[router],
+            ),
+        )
+
+    def test_cli_only_model_cannot_be_the_default(self):
+        models_patch, routers_patch = self._catalog(cli_only_model=True)
+        with models_patch, routers_patch, pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.validate_default_model("gpt-cli-2025", ["gpt-cli-2025", "gpt-4o"])
+        assert exc_info.value.code == 400
+        assert "CLI-only" in exc_info.value.message
+
+    def test_cli_only_router_cannot_be_the_default(self):
+        models_patch, routers_patch = self._catalog(cli_only_router=True)
+        with models_patch, routers_patch, pytest.raises(ExtendedHTTPException):
+            ProjectService.validate_default_model("claude-router-cli", ["claude-router-cli", "gpt-4o"])
+
+    def test_cli_only_default_is_rejected_when_every_model_is_allowed(self):
+        models_patch, routers_patch = self._catalog(cli_only_model=True)
+        with models_patch, routers_patch, pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.validate_default_model("gpt-cli-2025", None)
+        assert exc_info.value.code == 400
+
+    def test_web_default_is_valid_when_every_model_is_allowed(self):
+        models_patch, routers_patch = self._catalog(cli_only_model=True)
+        with models_patch, routers_patch:
+            ProjectService.validate_default_model("gpt-4o", None)
+
+    def test_web_model_is_a_valid_default_next_to_cli_only_ones(self):
+        models_patch, routers_patch = self._catalog(cli_only_model=True, cli_only_router=True)
+        with models_patch, routers_patch:
+            ProjectService.validate_default_model("gpt-4o", ["gpt-cli-2025", "claude-router-cli", "gpt-4o"])
+
+
+class TestUpdateAllowedModelsNullListDefault:
+    CHAT_IDS = {"gpt-4o-deployment"}
+    ROUTER_IDS = {"smart-router"}
+
+    @pytest.fixture
+    def harness(self):
+        project = SimpleNamespace(name="p", default_model="stored-default", allowed_models=None)
+        aliases = {
+            "gpt-4o": {"gpt-4o", "gpt-4o-deployment"},
+            "gpt-4o-deployment": {"gpt-4o", "gpt-4o-deployment"},
+        }
+        with (
+            patch("codemie.service.project.project_service.get_session"),
+            patch.object(ProjectService, "_find_project", return_value=project),
+            patch.object(ProjectService, "_check_allowed_models_authorization"),
+            patch.object(ProjectService, "_persist_allowed_models") as persist,
+            patch.object(ProjectService, "ensure_chat_model_allowed"),
+            patch(
+                "codemie.service.llm_service.llm_service.llm_service.get_all_llm_model_info",
+                return_value=[],
+            ) as catalog,
+            patch.object(ProjectService, "_get_available_chat_model_ids", return_value=self.CHAT_IDS) as chat_ids,
+            patch.object(ProjectService, "_get_available_router_model_ids", return_value=self.ROUTER_IDS) as router_ids,
+            patch(
+                "codemie.service.llm.model_availability_service.model_aliases",
+                side_effect=lambda model: aliases.get(model, {model}),
+            ),
+        ):
+            yield SimpleNamespace(persist=persist, catalog=catalog, chat_ids=chat_ids, router_ids=router_ids)
+
+    def test_null_list_rejects_unknown_default(self, harness, regular_user):
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", None, "does-not-exist")
+
+        assert exc_info.value.code == 400
+        assert exc_info.value.message == "default_model is not an available chat model: does-not-exist"
+        harness.persist.assert_not_called()
+
+    def test_null_list_rejects_empty_string_default(self, harness, regular_user):
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", None, "")
+
+        assert exc_info.value.code == 400
+        harness.persist.assert_not_called()
+
+    def test_null_list_accepts_default_by_deployment_name(self, harness, regular_user):
+        ProjectService.update_allowed_models(regular_user, "p", None, "gpt-4o-deployment")
+
+        assert harness.persist.call_args.args[2:4] == (None, "gpt-4o-deployment")
+
+    def test_null_list_accepts_default_by_base_name(self, harness, regular_user):
+        ProjectService.update_allowed_models(regular_user, "p", None, "gpt-4o")
+
+        assert harness.persist.call_args.args[2:4] == (None, "gpt-4o")
+
+    def test_null_list_accepts_router_default(self, harness, regular_user):
+        ProjectService.update_allowed_models(regular_user, "p", None, "smart-router")
+
+        assert harness.persist.call_args.args[2:4] == (None, "smart-router")
+
+    def test_null_list_omitted_default_keeps_stored_unchecked(self, harness, regular_user):
+        ProjectService.update_allowed_models(regular_user, "p", None, None)
+
+        assert harness.persist.call_args.args[2:4] == (None, "stored-default")
+        harness.chat_ids.assert_not_called()
+        harness.router_ids.assert_not_called()
+
+    def test_list_branch_does_not_call_catalogue_check(self, harness, regular_user):
+        with patch.object(ProjectService, "ensure_default_model_available") as ensure_default:
+            ProjectService.update_allowed_models(regular_user, "p", ["gpt-4o-deployment"], "gpt-4o-deployment")
+
+        ensure_default.assert_not_called()
+        assert harness.persist.call_args.args[2:4] == (["gpt-4o-deployment"], "gpt-4o-deployment")
+
+
+class TestUpdateAllowedModelsDisabledModels:
+    ALIASES = {
+        "gpt-4o": {"gpt-4o", "gpt-4o-deployment"},
+        "gpt-4o-deployment": {"gpt-4o", "gpt-4o-deployment"},
+    }
+
+    @pytest.fixture
+    def harness(self):
+        state = SimpleNamespace(
+            project=SimpleNamespace(name="p", default_model="A", allowed_models=["A"]),
+            disabled=set(),
+            deprecated=set(),
+        )
+
+        def _selectable(name, *, previous_model_name=None, allow_deprecated=False):
+            if name in state.disabled:
+                raise ModelNotSelectableError(name, "model is not available")
+            if name in state.deprecated and not allow_deprecated:
+                raise ModelNotSelectableError(name, "model is deprecated")
+
+        with (
+            patch("codemie.service.project.project_service.get_session"),
+            patch.object(ProjectService, "_find_project", return_value=state.project),
+            patch.object(ProjectService, "_check_allowed_models_authorization"),
+            patch.object(ProjectService, "_persist_allowed_models") as persist,
+            patch.object(ProjectService, "ensure_chat_model_allowed"),
+            patch.object(ProjectService, "validate_allowed_models", side_effect=lambda m: m),
+            patch.object(ProjectService, "validate_default_model"),
+            patch.object(ProjectService, "ensure_default_model_available"),
+            patch("codemie.service.project.project_service.llm_service") as llm,
+            patch(
+                "codemie.service.llm.model_availability_service.model_aliases",
+                side_effect=lambda model: TestUpdateAllowedModelsDisabledModels.ALIASES.get(model, {model}),
+            ),
+        ):
+            llm.assert_model_selectable = MagicMock(side_effect=_selectable)
+            state.persist = persist
+            yield state
+
+    def test_update_allowed_models_rejects_newly_added_disabled_model(self, harness, regular_user):
+        harness.disabled = {"B"}
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", ["A", "B"], "A")
+
+        assert exc_info.value.code == 400
+        assert "B" in exc_info.value.message
+        harness.persist.assert_not_called()
+
+    def test_update_allowed_models_keeps_stored_disabled_name(self, harness, regular_user):
+        harness.project.allowed_models = ["A", "B"]
+        harness.disabled = {"B"}
+
+        ProjectService.update_allowed_models(regular_user, "p", ["A", "B", "C"], "A")
+
+        assert harness.persist.call_args.args[2] == ["A", "B", "C"]
+
+    def test_update_allowed_models_alias_form_not_treated_as_new(self, harness, regular_user):
+        harness.project.allowed_models = ["gpt-4o-deployment"]
+        harness.project.default_model = "A"
+        harness.disabled = {"gpt-4o"}
+
+        ProjectService.update_allowed_models(regular_user, "p", ["gpt-4o", "A"], "A")
+
+        harness.persist.assert_called_once()
+
+    def test_update_allowed_models_rejects_new_disabled_default(self, harness, regular_user):
+        harness.disabled = {"D"}
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", None, "D")
+
+        assert exc_info.value.code == 400
+        assert "D" in exc_info.value.message
+        assert "available" in exc_info.value.message
+        harness.persist.assert_not_called()
+
+    def test_update_allowed_models_rejects_stored_disabled_default_without_new_default(self, harness, regular_user):
+        harness.disabled = {"A"}
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", None, None)
+
+        assert exc_info.value.code == 400
+        assert "available" in exc_info.value.message
+        harness.persist.assert_not_called()
+
+    def test_update_allowed_models_stored_deprecated_default_still_saved(self, harness, regular_user):
+        harness.deprecated = {"A"}
+
+        ProjectService.update_allowed_models(regular_user, "p", None, None)
+
+        assert harness.persist.call_args.args[2:4] == (None, "A")
+
+    def test_update_allowed_models_stored_deprecated_default_saved_under_other_catalog_name(
+        self, harness, regular_user
+    ):
+        harness.project.default_model = "gpt-4o"
+        harness.deprecated = {"gpt-4o-deployment"}
+
+        ProjectService.update_allowed_models(regular_user, "p", None, "gpt-4o-deployment")
+
+        assert harness.persist.call_args.args[2:4] == (None, "gpt-4o-deployment")
+
+    def test_update_allowed_models_disabled_default_still_rejected_under_other_catalog_name(
+        self, harness, regular_user
+    ):
+        harness.project.default_model = "gpt-4o"
+        harness.disabled = {"gpt-4o-deployment"}
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", None, "gpt-4o-deployment")
+
+        assert "available" in exc_info.value.message
+        harness.persist.assert_not_called()
+
+    def test_update_allowed_models_new_deprecated_default_still_rejected(self, harness, regular_user):
+        harness.deprecated = {"N"}
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            ProjectService.update_allowed_models(regular_user, "p", None, "N")
+
+        assert exc_info.value.message == "Model not selectable"
+
+    def test_update_allowed_models_enabled_default_unchanged_behaviour(self, harness, regular_user):
+        ProjectService.update_allowed_models(regular_user, "p", ["A", "C"], "C")
+
+        assert harness.persist.call_args.args[2:4] == (["A", "C"], "C")
+
+
 class TestCheckAllowedModelsAuthorization:
     """Regression for CR-018: the hand-rolled check `user.is_admin or (up and
     up.is_project_admin)` omitted the platform-level maintainer role its own docstring and
@@ -970,3 +1363,98 @@ class TestFindProject:
             ProjectService._find_project(session, "ghost-project")
 
         assert exc_info.value.code == 404
+
+
+class TestProjectServiceUpdateProjectActivityEvent:
+    """EPMCDME-14325: activity event emitted by ProjectService.update_project."""
+
+    @patch("codemie.service.project.project_service.activity_event_repository")
+    @patch("codemie.service.project.project_service.user_project_repository")
+    @patch("codemie.service.project.project_service.application_repository")
+    @patch("codemie.service.project.project_service.get_session")
+    def test_update_project_emits_project_name_and_actor_snapshot(
+        self,
+        mock_get_session,
+        mock_app_repo,
+        mock_upr,
+        mock_activity,
+    ):
+        with patch.object(config, "ENV", "dev"):
+            user = User(
+                id="user-1",
+                username="user1",
+                email="user1@example.com",
+                name="User One",
+                is_admin=True,
+            )
+
+        mock_session = MagicMock()
+        mock_get_session.return_value.__enter__.return_value = mock_session
+        project = SimpleNamespace(
+            name="my-project",
+            description="old",
+            display_name=None,
+            cost_center_id=None,
+            deleted_at=None,
+        )
+        mock_app_repo.get_by_name.return_value = project
+        mock_upr.is_admin.return_value = True
+        updated = SimpleNamespace(name="my-project", description="new desc")
+        mock_app_repo.update_project.return_value = updated
+
+        ProjectService.update_project(
+            user=user,
+            project_name="my-project",
+            description="new desc",
+        )
+
+        event = mock_activity.insert.call_args[0][0]
+        assert event.project_name == "my-project"
+        assert event.actor_email == user.email
+        assert event.actor_display_name == user.name
+        assert event.entity_label == "my-project"
+
+
+class TestProjectServiceDeleteProjectActivityEvent:
+    """EPMCDME-14325: activity event emitted by ProjectService.delete_project.
+
+    delete_project receives the acting User, so the event carries the actor snapshot.
+    """
+
+    @patch("codemie.service.project.project_service.RepositoryRegistrationRepository")
+    @patch("codemie.service.project.project_service.project_budget_group_repository")
+    @patch("codemie.service.project.project_service.budget_repository")
+    @patch("codemie.service.project.project_service.activity_event_repository")
+    @patch("codemie.service.project.project_service.user_project_repository")
+    @patch("codemie.service.project.project_service.application_repository")
+    def test_delete_project_emits_project_name_and_actor_snapshot(
+        self,
+        mock_app_repo,
+        mock_upr,
+        mock_activity,
+        mock_budgets,
+        mock_groups,
+        _mock_registrations,
+    ):
+        mock_session = MagicMock()
+        mock_upr.get_by_project_name.return_value = []
+        mock_app_repo.get_project_entity_counts_bulk.return_value = {}
+        mock_budgets.clear_project_on_deleted_budgets.return_value = []
+        mock_groups.clear_project_on_deleted_groups.return_value = []
+        project = SimpleNamespace(name="my-project", project_instance_id=uuid4())
+        mock_app_repo.get_active_by_name.return_value = project
+
+        ProjectService.delete_project(
+            session=mock_session,
+            project_name="my-project",
+            project_type=Application.ProjectType.SHARED,
+            actor=User(id="user-1", email="user1@example.com", name="User One"),
+            action="DELETE /v1/projects/my-project",
+        )
+
+        event = mock_activity.insert.call_args[0][0]
+        assert event.project_name == "my-project"
+        assert event.actor_email == "user1@example.com"
+        assert event.actor_display_name == "User One"
+        assert event.entity_label == "my-project"
+        assert event.project_instance_id == project.project_instance_id

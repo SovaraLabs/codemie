@@ -358,7 +358,7 @@ def test_server_settings_pin_schema_memory_timeouts_and_turn_jit_off():
 
     assert s.server_settings() == {
         "search_path": "analytics_x",
-        "application_name": "codemie-cli-analytics",
+        "application_name": "codemie-cli-analytics/g3",
         "work_mem": "64MB",
         "statement_timeout": "1234",
         # Measured at x3: JIT compiled ~760 functions (one set per partition) for a 3 ms session
@@ -370,7 +370,7 @@ def test_server_settings_pin_schema_memory_timeouts_and_turn_jit_off():
 def test_operational_settings_are_taken_from_config():
     s = AnalyticsPgSettings.from_config(
         _config(
-            CLI_ANALYTICS_PG_POOL_SIZE=3,
+            CLI_ANALYTICS_PG_POOL_SIZE=5,
             CLI_ANALYTICS_PG_INGEST_ACQUIRE_TIMEOUT_MS=250,
             CLI_ANALYTICS_RAW_RETENTION_DAYS=30,
             CLI_ANALYTICS_ROLLUP_RETENTION_DAYS=200,
@@ -382,7 +382,7 @@ def test_operational_settings_are_taken_from_config():
         )
     )
 
-    assert (s.pool_size, s.ingest_acquire_timeout_s) == (3, 0.25)
+    assert (s.pool_size, s.ingest_acquire_timeout_s) == (5, 0.25)
     assert (s.raw_retention_days, s.rollup_retention_days, s.dedup_retention_days) == (30, 200, 7)
     assert (s.rollup_refresh_seconds, s.rollup_batch_size) == (10, 100)
     assert (s.partition_premake_weeks, s.maintenance_interval_minutes) == (2, 15)
@@ -539,3 +539,9 @@ def test_the_session_retention_setting_reaches_the_retention_policy() -> None:
     policy = RetentionPolicy.from_settings(settings)
     assert policy.session_days == 180
     assert policy.session_purge_batch_size == 1234
+
+
+def test_the_cap_of_s_defaults_to_5000_and_is_read_from_the_config() -> None:
+    # Above the cap a stored Sessions-list read runs today's statements instead of merging S.
+    assert AnalyticsPgSettings.from_config(_config()).sort_keys_s_cap == 5000
+    assert AnalyticsPgSettings.from_config(_config(CLI_ANALYTICS_SORT_KEYS_S_CAP=12)).sort_keys_s_cap == 12

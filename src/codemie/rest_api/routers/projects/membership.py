@@ -18,10 +18,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, Path, Query, Request, UploadFile
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 
 from codemie.clients.postgres import get_session
+from codemie.configs.logger import logger
 from codemie.core.exceptions import ExtendedHTTPException
+from codemie.rest_api.security.idp_lock import require_no_idp_lock
 from codemie.core.models import Application
 from codemie.rest_api.models.project import (
     BulkAssignmentRequest,
@@ -35,9 +37,10 @@ from codemie.rest_api.models.project import (
 )
 from codemie.rest_api.routers.projects._common import (
     _authorize_project_access,
-    _ensure_user_management_enabled,
 )
+from codemie.repository.user_project_repository import map_default_conflict
 
+from codemie.rest_api.security.authentication import require_admin_or_maintainer
 
 router = APIRouter()
 
@@ -59,6 +62,7 @@ def assign_user_to_project(
     payload: ProjectAssignmentRequest,
     project_name: str = Path(alias="projectName"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Assign a user to project if requester is project admin or super admin."""
     from codemie.service.project.project_assignment_service import project_assignment_service
@@ -75,6 +79,8 @@ def assign_user_to_project(
         )
         session.commit()
 
+    project_assignment_service.refresh_member_shares(project_name)
+
     return ProjectAssignmentResponse(**result)
 
 
@@ -85,6 +91,7 @@ def update_user_project_assignment(
     project_name: str = Path(alias="projectName"),
     user_id: str = Path(alias="userId"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Update user's project-admin flag for a visible project."""
     from codemie.service.project.project_assignment_service import project_assignment_service
@@ -110,6 +117,7 @@ def remove_user_from_project(
     project_name: str = Path(alias="projectName"),
     user_id: str = Path(alias="userId"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Remove user from project if requester is project admin or super admin."""
     from codemie.service.project.project_assignment_service import project_assignment_service
@@ -125,7 +133,22 @@ def remove_user_from_project(
         )
         session.commit()
 
+    project_assignment_service.refresh_member_shares(project_name)
+
     return ProjectAssignmentResponse(**result)
+
+
+def _invalidate_defaulted_users(results: list[dict]) -> None:
+    """Drop cached auth users whose default project just changed; failures are logged, never raised."""
+    from codemie.service.user.authentication_service import invalidate_user_from_cache
+
+    for result in results:
+        if not result.get("is_default"):
+            continue
+        try:
+            invalidate_user_from_cache(result["user_id"])
+        except Exception as exc:
+            logger.warning(f"bulk_assign_cache_invalidation_failed: user_id={result['user_id']}, error={exc}")
 
 
 @router.post("/projects/{projectName}/assignments", response_model=BulkAssignmentResponse)
@@ -134,13 +157,19 @@ def bulk_assign_users_to_project(
     payload: BulkAssignmentRequest,
     project_name: str = Path(alias="projectName"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Bulk assign/upsert users to a project.
 
     Assigns new users and updates roles for existing members in a single
     atomic operation. All users are validated before any changes are applied.
+    With set_as_default, the project also becomes each listed user's default
+    (platform admin or maintainer only).
     """
     from codemie.service.project.project_assignment_service import project_assignment_service
+
+    if payload.set_as_default:
+        require_admin_or_maintainer(request.state.user)
 
     with get_session() as session, _member_assignment_errors():
         results = project_assignment_service.bulk_assign_users_to_project(
@@ -150,8 +179,17 @@ def bulk_assign_users_to_project(
             project_name=project_name,
             actor=request.state.user,
             action=f"{request.method} {request.url.path}",
+            set_as_default=payload.set_as_default,
         )
-        session.commit()
+        try:
+            session.commit()
+        except DBAPIError as exc:
+            map_default_conflict(session, exc)
+            raise
+
+    _invalidate_defaulted_users(results)
+
+    project_assignment_service.refresh_member_shares(project_name)
 
     return BulkAssignmentResponse(
         message=f"Bulk assignment completed: {len(results)} users processed",
@@ -166,6 +204,7 @@ def validate_users_from_csv(
     file: UploadFile,
     project_name: str = Path(alias="projectName"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Dry-run validation of a CSV file for user import.
 
@@ -174,8 +213,6 @@ def validate_users_from_csv(
     Structural errors (decode failure, missing columns, row count) still return 422.
     """
     from codemie.service.project.csv_import_service import MAX_CSV_BYTES, csv_import_service
-
-    _ensure_user_management_enabled()
 
     content = file.file.read(MAX_CSV_BYTES + 1)
     if len(content) > MAX_CSV_BYTES:
@@ -197,6 +234,7 @@ def import_users_from_csv(
     file: UploadFile,
     project_name: str = Path(alias="projectName"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Assign users to a project from a CSV file upload.
 
@@ -208,8 +246,7 @@ def import_users_from_csv(
     or users cannot be found.
     """
     from codemie.service.project.csv_import_service import MAX_CSV_BYTES, csv_import_service
-
-    _ensure_user_management_enabled()
+    from codemie.service.project.project_assignment_service import project_assignment_service
 
     content = file.file.read(MAX_CSV_BYTES + 1)
     if len(content) > MAX_CSV_BYTES:
@@ -230,6 +267,8 @@ def import_users_from_csv(
         )
         session.commit()
 
+    project_assignment_service.refresh_member_shares(project_name)
+
     return BulkAssignmentResponse(
         message=f"CSV import completed: {len(results)} users processed",
         project_name=project_name,
@@ -249,6 +288,7 @@ def bulk_remove_users_from_project(
     ),
     project_name: str = Path(alias="projectName"),
     authorized_project: Application = Depends(_authorize_project_access),
+    __: None = Depends(require_no_idp_lock),
 ):
     """Bulk remove users from a project.
 
@@ -267,6 +307,8 @@ def bulk_remove_users_from_project(
             action=f"{request.method} {request.url.path}",
         )
         session.commit()
+
+    project_assignment_service.refresh_member_shares(project_name)
 
     return BulkAssignmentResponse(
         message=f"Bulk removal completed: {len(results)} users removed",

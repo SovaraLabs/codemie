@@ -344,6 +344,72 @@ class TestCreateLiteLLMChatModel:
                                             )
 
 
+class TestLiteLLMEffortParameter:
+    """Test effort threading, clamping, and silent-drop through create_litellm_chat_model()."""
+
+    def _build_model_details(self, effort_feature):
+        mock_model_details = MagicMock()
+        mock_model_details.base_name = "gpt-4"
+        mock_model_details.configuration = None
+        mock_model_details.features.streaming = True
+        mock_model_details.features.temperature = True
+        mock_model_details.features.parallel_tool_calls = True
+        mock_model_details.features.max_tokens = True
+        mock_model_details.features.top_p = True
+        mock_model_details.features.effort = effort_feature
+        mock_model_details.api_version = None
+        return mock_model_details
+
+    def _create_with_effort(self, mock_model_details, effort, mock_model_cls):
+        from codemie.configs.config import config
+        from codemie.enterprise.litellm.llm_factory import create_litellm_chat_model
+
+        with patch.object(config, "LITE_LLM_URL", "http://test:4000"):
+            with patch.object(config, "LITE_LLM_APP_KEY", "test-key"):
+                with patch.object(config, "OPENAI_API_VERSION", "2025-04-01-preview"):
+                    with patch.object(config, "OPENAI_API_TYPE", "azure"):
+                        with patch.object(config, "AZURE_OPENAI_MAX_RETRIES", 3):
+                            with patch("codemie.enterprise.litellm.llm_factory.LiteLLMChatOpenAI", mock_model_cls):
+                                with patch("codemie.enterprise.litellm.dependencies.check_user_budget"):
+                                    create_litellm_chat_model(
+                                        llm_model_details=mock_model_details,
+                                        litellm_context=None,
+                                        username="test@example.com",
+                                        effort=effort,
+                                    )
+
+    def test_over_ceiling_effort_clamps_down(self):
+        """A requested effort above the model's declared ceiling clamps to the nearest
+        declared level, not raised, not passed through raw."""
+        mock_model_details = self._build_model_details(["low", "medium", "high", "max"])
+        mock_model_cls = MagicMock()
+
+        self._create_with_effort(mock_model_details, "xhigh", mock_model_cls)
+
+        call_kwargs = mock_model_cls.call_args.kwargs
+        assert call_kwargs["reasoning_effort"] == "high"
+
+    def test_effort_within_ceiling_passes_through(self):
+        mock_model_details = self._build_model_details(["low", "medium", "high", "max"])
+        mock_model_cls = MagicMock()
+
+        self._create_with_effort(mock_model_details, "max", mock_model_cls)
+
+        call_kwargs = mock_model_cls.call_args.kwargs
+        assert call_kwargs["reasoning_effort"] == "max"
+
+    def test_unsupported_effort_dropped_silently(self):
+        """A model with no declared effort levels drops any requested effort — no key at
+        all in the final kwargs, no error raised."""
+        mock_model_details = self._build_model_details(None)
+        mock_model_cls = MagicMock()
+
+        self._create_with_effort(mock_model_details, "high", mock_model_cls)
+
+        call_kwargs = mock_model_cls.call_args.kwargs
+        assert "reasoning_effort" not in call_kwargs
+
+
 class TestGetLiteLLMChatModel:
     """Test get_litellm_chat_model() wrapper function."""
 
@@ -951,6 +1017,67 @@ class TestLiteLLMChatOpenAI:
         assert result.generation_info is not None
         assert result.generation_info.get("litellm_cost") == 0.0042
 
+    @pytest.mark.parametrize(
+        "usage_extra, expected_write",
+        [
+            ({"cache_creation_input_tokens": 1000}, 1000),
+            ({"prompt_tokens_details": {"cached_tokens": 9000, "cache_write_tokens": 700}}, 700),
+            ({"cache_creation_input_tokens": 1000, "prompt_tokens_details": {"cache_write_tokens": 700}}, 1000),
+        ],
+    )
+    def test_convert_chunk_stashes_cache_write_tokens(self, usage_extra, expected_write):
+        """The final usage chunk's cache-write count is stashed next to litellm_cost."""
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+        from codemie.enterprise.litellm.llm_factory import LiteLLMChatOpenAI
+
+        instance = self._make_instance()
+        chunk = {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "cost": 0.0042,
+                **usage_extra,
+            },
+        }
+        with patch.object(LiteLLMChatOpenAI.__bases__[0], "_convert_chunk_to_generation_chunk") as mock_super:
+            mock_super.return_value = ChatGenerationChunk(message=AIMessageChunk(content=""), generation_info=None)
+            result = instance._convert_chunk_to_generation_chunk(chunk, AIMessageChunk, {})
+
+        assert result.generation_info["litellm_cost"] == 0.0042
+        assert result.generation_info["litellm_cache_write_tokens"] == expected_write
+
+    def test_convert_chunk_stashes_cache_write_without_cost(self):
+        """A usage chunk with a write count but no cost still carries the count."""
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+        from codemie.enterprise.litellm.llm_factory import LiteLLMChatOpenAI
+
+        instance = self._make_instance()
+        chunk = {"choices": [], "usage": {"prompt_tokens": 100, "cache_creation_input_tokens": 40}}
+        with patch.object(LiteLLMChatOpenAI.__bases__[0], "_convert_chunk_to_generation_chunk") as mock_super:
+            mock_super.return_value = ChatGenerationChunk(message=AIMessageChunk(content=""), generation_info=None)
+            result = instance._convert_chunk_to_generation_chunk(chunk, AIMessageChunk, {})
+
+        assert "litellm_cost" not in result.generation_info
+        assert result.generation_info["litellm_cache_write_tokens"] == 40
+
+    def test_convert_chunk_no_cache_write_leaves_info_unchanged(self):
+        """No write count in usage: no litellm_cache_write_tokens key."""
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+        from codemie.enterprise.litellm.llm_factory import LiteLLMChatOpenAI
+
+        instance = self._make_instance()
+        chunk = {"choices": [], "usage": {"prompt_tokens": 100, "cost": 0.5, "prompt_tokens_details": None}}
+        with patch.object(LiteLLMChatOpenAI.__bases__[0], "_convert_chunk_to_generation_chunk") as mock_super:
+            mock_super.return_value = ChatGenerationChunk(message=AIMessageChunk(content=""), generation_info=None)
+            result = instance._convert_chunk_to_generation_chunk(chunk, AIMessageChunk, {})
+
+        assert "litellm_cache_write_tokens" not in result.generation_info
+
     def test_convert_chunk_skips_inject_when_no_cost(self):
         """_convert_chunk_to_generation_chunk does not add litellm_cost when usage has no cost."""
         from langchain_core.messages import AIMessageChunk
@@ -974,6 +1101,369 @@ class TestLiteLLMChatOpenAI:
 
         assert result is not None
         assert (result.generation_info or {}).get("litellm_cost") is None
+
+
+class TestModelConstructionWalksTheAttributionSteps:
+    """EPMCDME-16625 AR-1: model construction re-decides the payer for the model it builds; it must try the
+    default project before the personal budget, as the attribution walk does."""
+
+    @staticmethod
+    def _context(**overrides):
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        values = {
+            "credentials": None,
+            "current_project": "team-a",
+            "principal_email": "u@example.com",
+            "personal_project": "u@example.com",
+            "budget_candidates": ["team-a", "team-d"],
+        }
+        values.update(overrides)
+        return LiteLLMContext(**values)
+
+    @staticmethod
+    def _configure(context, runtime_by_project):
+        from codemie.enterprise.litellm.llm_factory import _configure_direct_runtime_overrides
+
+        tried: list[str | None] = []
+
+        def resolve(*, llm_model_details, litellm_context, user_id, username):
+            project = litellm_context.current_project
+            tried.append(project)
+            return runtime_by_project.get(project, ({}, None, None, False, None))
+
+        merged_headers: dict = {}
+        with (
+            patch("codemie.enterprise.litellm.llm_factory._resolve_direct_project_budget_runtime", side_effect=resolve),
+            patch("codemie.enterprise.litellm.llm_factory._try_apply_premium_budget", return_value=False),
+            patch("codemie.enterprise.litellm.llm_factory._apply_platform_budget") as platform,
+        ):
+            category = _configure_direct_runtime_overrides(
+                llm_model_details=MagicMock(base_name="gpt-4.1"),
+                litellm_context=context,
+                username="u",
+                user_id="uid-1",
+                creds=None,
+                merged_headers=merged_headers,
+                request_params={},
+            )
+        return category, tried, platform, merged_headers
+
+    def test_the_default_project_pays_when_the_target_cannot_fund_this_model(self):
+        context = self._context()
+        default_runtime = ({"x-litellm-customer-id": "member-d"}, "key-d", None, True, _CoreBudgetCategory.PLATFORM)
+
+        category, tried, platform, headers = self._configure(context, {"team-d": default_runtime})
+
+        assert tried == ["team-a", "team-d"]
+        assert category == _CoreBudgetCategory.PLATFORM
+        platform.assert_not_called()
+        assert headers["x-litellm-customer-id"] == "member-d"
+        assert context.current_project == "team-d"
+        assert context.budget_fallback_from == "team-a"
+        assert context.budget_fallback_kind == "default_project"
+        # Code review CR-006: the build marks the shared context, so a later unreadable re-decision keeps this payer.
+        assert context.budget_outcome_built is True
+
+    def test_a_context_already_on_personal_retries_every_step(self):
+        context = self._context(
+            current_project="u@example.com", budget_fallback_from="team-a", budget_fallback_kind="personal"
+        )
+        default_runtime = ({"x-litellm-customer-id": "member-d"}, "key-d", None, True, _CoreBudgetCategory.PLATFORM)
+
+        _category, tried, platform, _headers = self._configure(context, {"team-d": default_runtime})
+
+        assert tried == ["team-a", "team-d"]
+        platform.assert_not_called()
+        assert context.budget_fallback_kind == "default_project"
+
+    def test_personal_pays_only_after_every_step(self):
+        context = self._context()
+
+        _category, tried, platform, _headers = self._configure(context, {})
+
+        assert tried == ["team-a", "team-d"]
+        platform.assert_called_once()
+        assert context.current_project == "u@example.com"
+        assert context.budget_fallback_from == "team-a"
+        assert context.budget_fallback_kind == "personal"
+        assert context.budget_outcome_built is True
+
+    @staticmethod
+    def _spend_project(context):
+        from codemie.enterprise.litellm.llm_factory import _spend_attribution_values
+
+        return _spend_attribution_values(
+            request_id="req-1",
+            user_id="uid-1",
+            category=_CoreBudgetCategory.PLATFORM,
+            litellm_context=context,
+            username="u",
+        )["project"]
+
+    def test_the_spend_row_names_the_project_the_member_named_when_personal_pays(self):
+        context = self._context(named_project="team-a", routing_project="elsewhere")
+
+        self._configure(context, {})
+
+        assert context.current_project == "u@example.com"
+        assert self._spend_project(context) == "team-a"
+
+    def test_the_spend_row_names_no_project_when_none_was_named_and_personal_pays(self):
+        context = self._context(
+            current_project="u@example.com", budget_candidates=["team-d"], routing_project="elsewhere"
+        )
+
+        self._configure(context, {})
+
+        assert context.budget_fallback_from == "team-d"
+        assert self._spend_project(context) is None
+
+    def test_the_spend_row_names_the_default_project_when_it_pays(self):
+        context = self._context(named_project="team-a")
+        default_runtime = ({"x-litellm-customer-id": "member-d"}, "key-d", None, True, _CoreBudgetCategory.PLATFORM)
+
+        self._configure(context, {"team-d": default_runtime})
+
+        assert self._spend_project(context) == "team-d"
+
+    def test_a_restored_personal_payer_still_names_the_project(self):
+        from codemie.core.dependecies import build_with_payer, litellm_context, restore_built_payer
+
+        token = litellm_context.set(self._context(named_project="team-a"))
+        try:
+            _, payer = build_with_payer(lambda: self._configure(litellm_context.get(), {}))
+            restore_built_payer(payer)
+            assert self._spend_project(litellm_context.get()) == "team-a"
+        finally:
+            litellm_context.reset(token)
+
+    def test_the_target_paying_records_no_fallback(self):
+        context = self._context()
+        target_runtime = ({"x-litellm-customer-id": "member-a"}, "key-a", None, True, _CoreBudgetCategory.PLATFORM)
+
+        _category, tried, _platform, _headers = self._configure(context, {"team-a": target_runtime})
+
+        assert tried == ["team-a"]
+        assert context.current_project == "team-a"
+        assert context.budget_fallback_from is None
+        assert context.budget_fallback_kind is None
+
+    def test_an_empty_walk_goes_to_personal_without_probing_the_personal_project(self):
+        """Review AR-3: with no target and no default, web charges personal as the CLI does."""
+        context = self._context(current_project="u@example.com", budget_candidates=[])
+
+        _category, tried, platform, _headers = self._configure(context, {})
+
+        assert tried == []
+        platform.assert_called_once()
+        assert context.current_project == "u@example.com"
+        assert context.budget_fallback_kind is None
+
+
+class TestServiceAccountPersonalChargeIsRejected:
+    """A service account in a budgeted project is never charged to its personal budget on web."""
+
+    PERSONAL_BUDGET_MESSAGE = "Request blocked: this service account can't use its personal budget."
+
+    @pytest.fixture(autouse=True)
+    def storage(self):
+        from codemie.service.budget.budget_resolution_service import clear_budget_resolution_cache
+        from codemie.service.budget.budget_service import budget_service
+        from codemie.service.budget.service_account_budget_guard import clear_service_account_guard_cache
+
+        guard = "codemie.service.budget.service_account_budget_guard"
+        clear_budget_resolution_cache()
+        clear_service_account_guard_cache()
+        with (
+            patch("codemie.service.budget.feature_gate.is_budget_enforcement_active", return_value=True),
+            patch(f"{guard}._load_personal_charge_blocked_sync", return_value=True) as blocked,
+            patch(f"{guard}._load_project_categories_sync", return_value=set()) as categories,
+            patch("codemie.service.budget.budget_resolution_service._load_project_budget_rows_sync", return_value={}),
+            patch.object(budget_service, "get_all_category_budget_ids_for_request_sync", return_value={}),
+            patch("codemie.enterprise.litellm.llm_factory._get_direct_request_category_budget_id", return_value=None),
+            patch("codemie.enterprise.litellm.dependencies.check_user_budget", return_value=MagicMock()) as charge,
+            patch("codemie.enterprise.litellm.llm_factory._mirror_budget_assignment"),
+        ):
+            self.blocked = blocked
+            self.categories = categories
+            self.check_user_budget = charge
+            yield
+        clear_budget_resolution_cache()
+        clear_service_account_guard_cache()
+
+    @staticmethod
+    def _context(**overrides):
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        values = {
+            "credentials": None,
+            "current_project": "team-a",
+            "principal_email": "u@example.com",
+            "personal_project": "u@example.com",
+            "budget_candidates": ["team-a", "team-d"],
+            "named_project": "team-a",
+        }
+        values.update(overrides)
+        return LiteLLMContext(**values)
+
+    @staticmethod
+    def _configure(context, *, user_id="uid-1", creds=None, model="gpt-4.1"):
+        from codemie.enterprise.litellm.llm_factory import _configure_direct_runtime_overrides
+
+        return _configure_direct_runtime_overrides(
+            llm_model_details=MagicMock(base_name=model),
+            litellm_context=context,
+            username="u",
+            user_id=user_id,
+            creds=creds,
+            merged_headers={},
+            request_params={},
+        )
+
+    def _rejection(self, context, **kwargs):
+        from codemie.core.exceptions import ExtendedHTTPException
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            self._configure(context, **kwargs)
+        return exc_info.value
+
+    def test_named_project_without_a_budget_is_named(self):
+        exc = self._rejection(self._context())
+
+        assert (exc.code, exc.message) == (403, "Request blocked: project 'team-a' has no platform-models budget.")
+        self.categories.assert_called_once_with("team-a")
+        self.check_user_budget.assert_not_called()
+
+    def test_default_project_without_an_allocation_is_named(self):
+        from codemie.service.budget.budget_enums import BudgetCategory
+
+        self.categories.return_value = {BudgetCategory.PLATFORM}
+        context = self._context(current_project="team-d", budget_candidates=["team-d"], named_project=None)
+
+        exc = self._rejection(context)
+
+        assert (exc.code, exc.message) == (
+            403,
+            "Request blocked: no allocation in the platform-models budget of default project 'team-d'.",
+        )
+        self.check_user_budget.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "budget_candidates",
+        [pytest.param([], id="empty_walk"), pytest.param(None, id="no_recorded_walk")],
+    )
+    def test_a_personal_default_project_explains_the_personal_budget(self, budget_candidates):
+        context = self._context(
+            current_project="u@example.com", budget_candidates=budget_candidates, named_project=None
+        )
+
+        exc = self._rejection(context)
+
+        assert (exc.code, exc.message, exc.details) == (
+            403,
+            self.PERSONAL_BUDGET_MESSAGE,
+            "Its default project 'u@example.com' is personal. Set a default project with a budget.",
+        )
+        self.categories.assert_not_called()
+        self.check_user_budget.assert_not_called()
+
+    def test_no_context_asks_for_a_default_project(self):
+        exc = self._rejection(None)
+
+        assert (exc.code, exc.message, exc.details) == (
+            403,
+            self.PERSONAL_BUDGET_MESSAGE,
+            "Set a default project with a budget.",
+        )
+        self.categories.assert_not_called()
+        self.check_user_budget.assert_not_called()
+
+    def test_premium_model_in_a_platform_only_project_names_the_platform_budget(self):
+        from codemie.configs import config
+        from codemie.enterprise.litellm.dependencies import is_premium_model
+        from codemie.service.budget.budget_enums import BudgetCategory
+
+        self.categories.return_value = {BudgetCategory.PLATFORM}
+        is_premium_model.cache_clear()
+        try:
+            with patch.object(config, "LITELLM_PREMIUM_MODELS_ALIASES", ["claude-opus"]):
+                exc = self._rejection(self._context(), model="claude-opus-4")
+        finally:
+            is_premium_model.cache_clear()
+
+        assert (exc.code, exc.message) == (
+            403,
+            "Request blocked: no allocation in the platform-models budget of project 'team-a'.",
+        )
+        self.check_user_budget.assert_not_called()
+
+    def test_blocked_lookup_failure_is_503_without_a_personal_charge(self):
+        self.blocked.side_effect = RuntimeError("db down")
+
+        exc = self._rejection(self._context())
+
+        assert (exc.code, exc.message) == (
+            503,
+            "Request blocked: project budgets could not be verified. Try again later.",
+        )
+        self.check_user_budget.assert_not_called()
+
+    def test_not_blocked_charges_personal(self):
+        self.blocked.return_value = False
+
+        category = self._configure(self._context())
+
+        assert category == _CoreBudgetCategory.PLATFORM
+        self.check_user_budget.assert_called_once()
+        assert self.check_user_budget.call_args.kwargs["username"] == "u"
+
+    def test_without_a_user_id_personal_is_charged_without_a_lookup(self):
+        self._configure(self._context(), user_id=None)
+
+        self.blocked.assert_not_called()
+        self.check_user_budget.assert_called_once()
+
+    def test_own_credentials_skip_the_lookup(self):
+        from codemie.rest_api.models.settings import LiteLLMCredentials
+
+        creds = LiteLLMCredentials(api_key="personal-key", url="http://litellm:4000")
+
+        self._configure(self._context(credentials=creds), creds=creds)
+
+        self.blocked.assert_not_called()
+        self.check_user_budget.assert_not_called()
+
+    def test_a_paying_project_skips_the_lookup(self):
+        target_runtime = ({"x-litellm-customer-id": "member-a"}, "key-a", None, True, _CoreBudgetCategory.PLATFORM)
+
+        category, tried, platform, _headers = TestModelConstructionWalksTheAttributionSteps._configure(
+            self._context(), {"team-a": target_runtime}
+        )
+
+        assert (category, tried) == (_CoreBudgetCategory.PLATFORM, ["team-a"])
+        platform.assert_not_called()
+        self.blocked.assert_not_called()
+
+
+class TestDeploymentTagsFollowTheRequestsProject:
+    """Review AR-5: tags pick the deployments of the project the request runs for, not of the payer."""
+
+    @staticmethod
+    def _tag(**context_values):
+        from codemie.configs import config
+        from codemie.enterprise.litellm.llm_factory import generate_litellm_headers_from_context
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        context = LiteLLMContext(credentials=None, **context_values)
+        with patch.object(config, "LITE_LLM_PROJECTS_TO_TAGS_LIST", "team-a,team-d"):
+            return generate_litellm_headers_from_context(context)["x-litellm-tags"]
+
+    def test_routing_project_picks_the_tag(self):
+        assert self._tag(current_project="team-d", routing_project="team-a") == "team-a"
+
+    def test_without_a_routing_project_the_current_project_is_used(self):
+        assert self._tag(current_project="team-d") == "team-d"
 
 
 class TestConfigureDirectRuntimeOverrides:
@@ -1357,7 +1847,7 @@ class TestConfigureDirectRuntimeOverridesPremiumWithProjectContext:
 
     Root cause of second regression (this fix's predecessor): has_project_context was set from
     bool(litellm_context.current_project) without excluding the email-as-project case that
-    _resolve_effective_project produces for global assistants accessed by non-members.
+    attribution produces when the charge lands on the personal budget.
     """
 
     @pytest.fixture(autouse=True)
@@ -1407,6 +1897,18 @@ class TestConfigureDirectRuntimeOverridesPremiumWithProjectContext:
                 request_params=request_params,
             )
         return request_params, merged_headers
+
+    def test_personal_project_is_not_a_project_context_when_id_is_the_username(self):
+        """CR-004: the personal customer id is the username, while a personal charge names the email project."""
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        context = LiteLLMContext(
+            credentials=None, current_project="alice@example.com", personal_project="alice@example.com"
+        )
+        with patch("codemie.enterprise.litellm.llm_factory._try_apply_premium_budget", return_value=True) as premium:
+            self._invoke(litellm_context=context, username="alice")
+
+        assert premium.call_args.kwargs["has_project_context"] is False
 
     def test_premium_model_project_context_no_scope_uses_platform_budget(self):
         """Regression: project context + premium model + no project premium scope → PLATFORM budget.
@@ -1494,7 +1996,7 @@ class TestConfigureDirectRuntimeOverridesPremiumWithProjectContext:
     def test_premium_model_global_assistant_email_as_project_uses_premium_budget(self):
         """Global assistant accessed by non-member: current_project == username.
 
-        _resolve_effective_project sets current_project = user.email for personal users
+        Attribution sets current_project = user.email when the personal budget pays
         on a global assistant. This is NOT a real project context — personal premium budget
         must still be enforced, not suppressed by has_project_context guard.
         """
@@ -1936,3 +2438,252 @@ class TestFilterLiteLLMParamsMaxTokensForwarding:
         filtered = _filter_litellm_params(base_args, mock_model_details)
 
         assert filtered["max_tokens"] is None
+
+
+class TestDefaultProjectFallbackAttribution:
+    """EPMCDME-16625: a charge that landed on the default project keeps its fallback record at runtime."""
+
+    @staticmethod
+    def _context():
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        return LiteLLMContext(
+            credentials=None,
+            current_project="team-d",
+            personal_project="user@test.com",
+            budget_fallback_from="team-a",
+            budget_fallback_kind="default_project",
+        )
+
+    @staticmethod
+    def _configure(context, runtime_result):
+        from codemie.enterprise.litellm.llm_factory import _configure_direct_runtime_overrides
+
+        with (
+            patch(
+                "codemie.enterprise.litellm.llm_factory._resolve_direct_project_budget_runtime",
+                return_value=runtime_result,
+            ) as resolve,
+            patch("codemie.enterprise.litellm.llm_factory._try_apply_premium_budget", return_value=False),
+            patch("codemie.enterprise.litellm.llm_factory._apply_platform_budget"),
+        ):
+            _configure_direct_runtime_overrides(
+                llm_model_details=MagicMock(),
+                litellm_context=context,
+                username="user@test.com",
+                user_id="uid-1",
+                creds=None,
+                merged_headers={},
+                request_params={},
+            )
+        return resolve
+
+    def test_runtime_resolves_the_charged_default_project_not_the_original_target(self):
+        context = self._context()
+
+        resolve = self._configure(
+            context, ({"x-litellm-customer-id": "member"}, "key", "http://litellm", True, _CoreBudgetCategory.PLATFORM)
+        )
+
+        assert resolve.call_args.kwargs["litellm_context"].current_project == "team-d"
+
+    def test_funded_default_project_keeps_fallback_record(self):
+        context = self._context()
+
+        self._configure(
+            context, ({"x-litellm-customer-id": "member"}, "key", "http://litellm", True, _CoreBudgetCategory.PLATFORM)
+        )
+
+        assert context.current_project == "team-d"
+        assert context.budget_fallback_from == "team-a"
+        assert context.budget_fallback_kind == "default_project"
+
+    def test_default_project_unfunded_at_runtime_falls_to_personal_recorded_from_original_target(self):
+        context = self._context()
+
+        self._configure(context, ({}, None, None, False, None))
+
+        assert context.current_project == "user@test.com"
+        assert context.budget_fallback_from == "team-a"
+        assert context.budget_fallback_kind == "personal"
+
+
+class TestMixedCasePersonalProject:
+    """EPMCDME-16566: the personal project keeps the casing it was created with, which can differ from the email."""
+
+    def test_record_attribution_keeps_mixed_case_personal_project(self):
+        from codemie.enterprise.litellm.llm_factory import _record_direct_budget_attribution
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        context = LiteLLMContext(
+            credentials=None,
+            current_project="Mixed.Case@epam.com",
+            personal_project="mixed.case@epam.com",
+            budget_fallback_from=None,
+        )
+
+        _record_direct_budget_attribution(context, "Mixed.Case@epam.com", project_budget_used=False)
+
+        assert context.current_project == "Mixed.Case@epam.com"
+        assert context.budget_fallback_from is None
+
+    def test_runtime_override_treats_mixed_case_personal_project_as_no_project_context(self):
+        from codemie.enterprise.litellm.llm_factory import _configure_direct_runtime_overrides
+        from codemie.rest_api.models.settings import LiteLLMContext
+
+        context = LiteLLMContext(
+            credentials=None,
+            current_project="Mixed.Case@epam.com",
+            personal_project="mixed.case@epam.com",
+            budget_fallback_from=None,
+        )
+
+        with (
+            patch(
+                "codemie.enterprise.litellm.llm_factory._resolve_direct_project_budget_runtime",
+                return_value=({}, None, None, True, None),
+            ),
+            patch("codemie.enterprise.litellm.llm_factory._try_apply_premium_budget", return_value=True) as premium,
+            patch("codemie.enterprise.litellm.llm_factory._record_direct_budget_attribution"),
+        ):
+            _configure_direct_runtime_overrides(
+                llm_model_details=MagicMock(base_name="claude-opus-4"),
+                litellm_context=context,
+                username="mixed.case@epam.com",
+                user_id="uid-1",
+                creds=None,
+                merged_headers={},
+                request_params={},
+            )
+
+        assert premium.call_args.kwargs["has_project_context"] is False
+
+
+# Usage exactly as LiteLLM returned it for Claude Sonnet 5 on Bedrock.
+_CACHE_WRITE_USAGE = {
+    "completion_tokens": 6,
+    "prompt_tokens": 5140,
+    "total_tokens": 5146,
+    "prompt_tokens_details": {
+        "cached_tokens": 0,
+        "text_tokens": 2,
+        "cache_write_tokens": 5138,
+        "cache_creation_tokens": 5138,
+    },
+    "cache_creation_input_tokens": 5138,
+    "cache_read_input_tokens": 0,
+}
+_CACHE_READ_USAGE = {
+    "completion_tokens": 6,
+    "prompt_tokens": 5141,
+    "total_tokens": 5147,
+    "prompt_tokens_details": {
+        "cached_tokens": 5131,
+        "text_tokens": 2,
+        "cache_write_tokens": 8,
+        "cache_creation_tokens": 8,
+    },
+    "cache_creation_input_tokens": 8,
+    "cache_read_input_tokens": 5131,
+}
+_NO_DETAILS_USAGE = {"completion_tokens": 1, "prompt_tokens": 8, "total_tokens": 9}
+
+
+class TestCacheWriteTokens:
+    """LiteLLM's cache-write count reaches usage_metadata, which langchain-openai 1.2.1 drops."""
+
+    @staticmethod
+    def _model(usage: dict, *, streaming: bool):
+        import json
+
+        import httpx
+
+        from codemie.enterprise.litellm.llm_factory import LiteLLMChatOpenAI
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            base = {"id": "chatcmpl-1", "created": 1, "model": "claude-sonnet-5", "object": "chat.completion"}
+            if not streaming:
+                choice = {"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+                return httpx.Response(200, json={**base, "choices": [choice], "usage": usage})
+            content = {"index": 0, "delta": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}
+            chunks = [
+                {**base, "object": "chat.completion.chunk", "choices": [content]},
+                {**base, "object": "chat.completion.chunk", "choices": [], "usage": usage},
+            ]
+            body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+        return LiteLLMChatOpenAI(
+            llm_model_details=MagicMock(),
+            azure_endpoint="https://litellm.invalid",
+            openai_api_key="test-key",
+            openai_api_version="2024-10-21",
+            deployment_name="claude-sonnet-5",
+            model_name="claude-sonnet-5",
+            streaming=streaming,
+            stream_usage=streaming,
+            max_retries=0,
+            http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+        )
+
+    @classmethod
+    def _input_details(cls, usage: dict, *, streaming: bool) -> dict:
+        return cls._model(usage, streaming=streaming).invoke("hi").usage_metadata["input_token_details"]
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["non_streamed", "streamed"])
+    def test_cache_write_reaches_usage_metadata(self, streaming):
+        assert self._input_details(_CACHE_WRITE_USAGE, streaming=streaming) == {
+            "cache_read": 0,
+            "cache_creation": 5138,
+        }
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["non_streamed", "streamed"])
+    def test_cache_read_and_write_both_reach_usage_metadata(self, streaming):
+        assert self._input_details(_CACHE_READ_USAGE, streaming=streaming) == {
+            "cache_read": 5131,
+            "cache_creation": 8,
+        }
+
+    @pytest.mark.parametrize("streaming", [False, True], ids=["non_streamed", "streamed"])
+    def test_usage_without_prompt_details_gets_no_cache_creation(self, streaming):
+        assert self._input_details(_NO_DETAILS_USAGE, streaming=streaming) == {}
+
+    def test_zero_cache_write_is_kept(self):
+        usage = {**_CACHE_WRITE_USAGE, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}}
+
+        assert self._input_details(usage, streaming=False)["cache_creation"] == 0
+
+    @pytest.mark.parametrize("value", [None, "5138", True], ids=["null", "string", "bool"])
+    def test_non_integer_cache_write_is_ignored(self, value):
+        usage = {**_CACHE_WRITE_USAGE, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": value}}
+
+        assert "cache_creation" not in self._input_details(usage, streaming=False)
+
+    def test_streamed_cost_is_still_carried(self):
+        from langchain_core.messages import HumanMessage
+
+        model = self._model({**_CACHE_WRITE_USAGE, "cost": 0.0144}, streaming=True)
+
+        generation = model.generate([[HumanMessage(content="hi")]]).generations[0][0]
+
+        assert generation.generation_info["litellm_cost"] == 0.0144
+        assert generation.message.usage_metadata["input_token_details"]["cache_creation"] == 5138
+
+    def test_existing_cache_creation_is_not_overwritten(self):
+        from langchain_core.messages import AIMessage
+
+        from codemie.enterprise.litellm.llm_factory import LiteLLMChatOpenAI
+
+        message = AIMessage(
+            content="ok",
+            usage_metadata={
+                "input_tokens": 5140,
+                "output_tokens": 6,
+                "total_tokens": 5146,
+                "input_token_details": {"cache_read": 0, "cache_creation": 7},
+            },
+        )
+
+        LiteLLMChatOpenAI._with_cache_creation(message, _CACHE_WRITE_USAGE)
+
+        assert message.usage_metadata["input_token_details"]["cache_creation"] == 7

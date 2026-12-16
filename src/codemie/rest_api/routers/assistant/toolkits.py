@@ -17,7 +17,7 @@ from typing import Optional
 from pydantic import BaseModel
 
 from codemie_tools.base.models import ToolKit
-from fastapi import APIRouter, status, Request, Depends
+from fastapi import APIRouter, status, Request, Depends, Query
 
 from codemie.configs import logger
 from codemie.core.exceptions import ExtendedHTTPException, MCPAuthenticationRequiredException
@@ -26,6 +26,7 @@ from codemie.rest_api.models.assistant import (
     MCPServerDetails,
 )
 from codemie.rest_api.models.index import IndexInfo
+from codemie.rest_api.routers.utils import resolve_mcp_server_for_call
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 from codemie.service.security.token_providers.base_provider import BrokerAuthRequiredException
@@ -53,8 +54,7 @@ def get_tools(request: Request, user: User = Depends(authenticate)):
     """
     Returns all available tools
     """
-    tools_info = ToolsInfoService.get_tools_info(show_for_ui=True, user=user, offered_only=True)
-    return tools_info
+    return ToolsInfoService.get_tools_info(show_for_ui=True, user=user, offered_only=True)
 
 
 @router.get(
@@ -135,6 +135,14 @@ def get_plugin_tools(request: Request, user: User = Depends(authenticate), plugi
 )
 def get_mcp_tools(
     request: MCPServerDetails,
+    assistant_id: str | None = Query(
+        default=None,
+        description="Assistant whose stored MCP server supplies masked secrets; requires write access to it",
+    ),
+    skill_id: str | None = Query(
+        default=None,
+        description="Skill whose stored MCP server supplies masked secrets; requires write access to it",
+    ),
     user: User = Depends(authenticate),
 ):
     """
@@ -146,6 +154,7 @@ def get_mcp_tools(
 
     Args:
         request: MCP server configuration including command, args, and environment variables
+        assistant_id: Optional assistant whose stored server supplies masked secrets
 
     Returns:
         List containing the MCP toolkit with actual tools from the server.
@@ -165,8 +174,9 @@ def get_mcp_tools(
     """
     from codemie.service.tools.mcp_tools_info_service import MCPToolsInfoService, MCPToolsInfoServiceError
 
+    resolved_server = resolve_mcp_server_for_call(request, assistant_id, user, skill_id)
     try:
-        mcp_server = request.model_copy(update={"enabled": True})
+        mcp_server = resolved_server.model_copy(update={"enabled": True})
 
         toolkit_info = MCPToolsInfoService.get_mcp_toolkit_info(
             mcp_server_config=mcp_server, user=user, project_name=None
@@ -204,9 +214,14 @@ def get_mcp_tools(
     status_code=status.HTTP_200_OK,
     response_model=list[dict],
 )
-def get_assistants_context(project_name: str, user: User = Depends(authenticate)):
+def get_assistants_context(
+    project_name: str,
+    completed_only: bool = Query(default=False, description="Return only datasources that have completed indexing"),
+    user: User = Depends(authenticate),
+):
     """
-    Returns all available assistants context (index info - repo or kb)
+    Returns all available assistants context (index info - repo or kb); with completed_only=true, only the ones
+    that have completed indexing
     """
     result = IndexInfo.get_all_for_user(user=user, project_name=project_name)
 
@@ -217,6 +232,7 @@ def get_assistants_context(project_name: str, user: User = Depends(authenticate)
             "id": item.id,
         }
         for item in result
+        if item.completed or not completed_only
     ]
 
     return response

@@ -83,6 +83,7 @@ def mock_project():
     """Mock Application (project) object."""
     project = MagicMock(spec=Application)
     project.name = "test-project"
+    project.project_instance_id = "4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c"
     project.display_name = "Test Project"
     project.description = "A test project"
     project.project_type = "shared"
@@ -140,12 +141,10 @@ def mock_llm_models():
 class TestProjectLevelModelRestriction:
     """Tests for setting allowed models at project level."""
 
-    @patch("codemie.rest_api.routers.projects.management._ensure_user_management_enabled")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_allowed_models_restricts_to_three_models(
         self,
         mock_project_service,
-        mock_ensure_user_management_enabled,
         project_admin_user,
         mock_project,
     ):
@@ -170,12 +169,10 @@ class TestProjectLevelModelRestriction:
         assert response.allowed_models == selected_models
         assert len(response.allowed_models) == 3
 
-    @patch("codemie.rest_api.routers.projects.management._ensure_user_management_enabled")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_allowed_models_with_default_model(
         self,
         mock_project_service,
-        mock_ensure_user_management_enabled,
         project_admin_user,
         mock_project,
     ):
@@ -219,12 +216,10 @@ class TestProjectLevelModelRestriction:
 
         assert exc_info.value.code == 400
 
-    @patch("codemie.rest_api.routers.projects.management._ensure_user_management_enabled")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_allowed_models_authorization_check(
         self,
         mock_project_service,
-        mock_ensure_user_management_enabled,
         regular_user,
         mock_project,
     ):
@@ -247,12 +242,10 @@ class TestProjectLevelModelRestriction:
 
         assert exc_info.value.code == 403
 
-    @patch("codemie.rest_api.routers.projects.management._ensure_user_management_enabled")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_reset_allowed_models_clears_both_fields(
         self,
         mock_project_service,
-        mock_ensure_user_management_enabled,
         project_admin_user,
         mock_project,
     ):
@@ -309,6 +302,26 @@ class TestModelFilteringByProject:
         assert all(m.base_name in ["gpt-4", "claude-3-sonnet", "gpt-3.5-turbo"] for m in response)
 
     @patch("codemie.rest_api.routers.llm_models.llm_service")
+    def test_get_llm_models_narrows_router_options_for_the_calling_user(
+        self,
+        mock_llm_service,
+        regular_user,
+        mock_project,
+        mock_llm_models,
+    ):
+        """The router options are narrowed like the chat models, so the caller is passed to both."""
+        from codemie.rest_api.routers.llm_models import get_llm_models
+
+        mock_llm_service.get_allowed_chat_models.return_value = mock_llm_models
+        mock_llm_service.get_allowed_router_options.return_value = []
+
+        get_llm_models(user=regular_user, include_all=False, project=mock_project)
+
+        mock_llm_service.get_allowed_router_options.assert_called_once_with(
+            include_all=False, project=mock_project, user=regular_user
+        )
+
+    @patch("codemie.rest_api.routers.llm_models.llm_service")
     def test_get_llm_models_returns_all_when_no_project_restriction(
         self,
         mock_llm_service,
@@ -357,6 +370,52 @@ class TestModelFilteringByProject:
 
         # Should return all 5 models since no restriction
         assert len(response) == 5
+
+
+class TestReenabledModelOnProjects:
+    """AC6: a model that goes Disabled -> Enabled reaches "all models" projects with no write,
+    and never joins an explicit allowed_models list."""
+
+    @staticmethod
+    def _models(status):
+        return [
+            LLMModel(base_name="stable", deployment_name="stable", enabled=True, label="Stable"),
+            LLMModel(base_name="flipped", deployment_name="flipped", enabled=True, label="Flipped", status=status),
+        ]
+
+    @staticmethod
+    def _visible(models):
+        from codemie.configs.llm_config import ModelStatus
+
+        return [m for m in models if m.enabled and m.status != ModelStatus.DISABLED]
+
+    def test_all_models_project_includes_reenabled_model_without_write(self, mock_project):
+        from codemie.configs.llm_config import ModelStatus
+        from codemie.service.llm_service.llm_service import llm_service
+
+        mock_project.allowed_models = None
+        models = self._models(ModelStatus.DISABLED)
+
+        before = llm_service._filter_models_by_project(self._visible(models), mock_project)
+        models[1].status = ModelStatus.ENABLED
+        after = llm_service._filter_models_by_project(self._visible(models), mock_project)
+
+        assert [m.base_name for m in before] == ["stable"]
+        assert [m.base_name for m in after] == ["stable", "flipped"]
+        assert mock_project.allowed_models is None
+
+    def test_explicit_list_project_does_not_gain_reenabled_model(self, mock_project):
+        from codemie.configs.llm_config import ModelStatus
+        from codemie.service.llm_service.llm_service import llm_service
+
+        mock_project.allowed_models = ["stable"]
+        mock_project.default_model = "stable"
+        models = self._models(ModelStatus.ENABLED)
+
+        result = llm_service._filter_models_by_project(self._visible(models), mock_project)
+
+        assert [m.base_name for m in result] == ["stable"]
+        assert mock_project.allowed_models == ["stable"]
 
 
 class TestModelRestrictionsInAssistantCreation:
@@ -821,32 +880,85 @@ class TestEdgeCases:
         result = ProjectService.validate_allowed_models(None)
         assert result is None
 
-    @patch("codemie.rest_api.routers.llm_models.llm_service")
+    @staticmethod
+    def _user_override_feature(enabled: bool):
+        return patch(
+            "codemie.rest_api.routers.llm_models.customer_config",
+            is_feature_enabled=MagicMock(return_value=enabled),
+        )
+
     @patch("codemie.rest_api.routers.llm_models.application_repository")
-    def test_get_llm_models_with_nonexistent_project_returns_404(
-        self,
-        mock_app_repo,
-        mock_llm_service,
-        regular_user,
-    ):
-        """Test that requesting models for non-existent project returns 404."""
+    def test_get_project_from_id_without_access_returns_403_even_if_project_missing(self, mock_app_repo, regular_user):
         from fastapi import HTTPException
+
+        from codemie.rest_api.routers.llm_models import get_project_from_id
 
         mock_app_repo.get_by_name.return_value = None
 
-        with pytest.raises(HTTPException) as exc_info:
-            from codemie.rest_api.routers.llm_models import get_project_from_id
+        with self._user_override_feature(True):
+            with patch.object(type(regular_user), "has_access_to_application", return_value=False):
+                with pytest.raises(HTTPException) as exc_info:
+                    get_project_from_id("nonexistent-project", regular_user)
 
-            get_project_from_id("nonexistent-project")
+        assert exc_info.value.status_code == 403
+        mock_app_repo.get_by_name.assert_not_called()
+
+    @patch("codemie.rest_api.routers.llm_models.application_repository")
+    def test_get_project_from_id_missing_project_returns_404_with_access(self, mock_app_repo, regular_user):
+        from fastapi import HTTPException
+
+        from codemie.rest_api.routers.llm_models import get_project_from_id
+
+        mock_app_repo.get_by_name.return_value = None
+
+        with self._user_override_feature(True):
+            with patch.object(type(regular_user), "has_access_to_application", return_value=True):
+                with pytest.raises(HTTPException) as exc_info:
+                    get_project_from_id("nonexistent-project", regular_user)
 
         assert exc_info.value.status_code == 404
 
-    @patch("codemie.rest_api.routers.projects.management._ensure_user_management_enabled")
+    @patch("codemie.rest_api.routers.llm_models.application_repository")
+    def test_get_project_from_id_skips_the_access_check_with_the_feature_off(self, mock_app_repo, regular_user):
+        """With userModelOverride off the endpoint behaves as before the feature: any caller gets the project."""
+        from codemie.rest_api.routers.llm_models import get_project_from_id
+
+        mock_project = MagicMock()
+        mock_app_repo.get_by_name.return_value = mock_project
+
+        with self._user_override_feature(False):
+            with patch.object(type(regular_user), "has_access_to_application", return_value=False) as access:
+                assert get_project_from_id("someone-elses-project", regular_user) is mock_project
+
+        access.assert_not_called()
+
+    @patch("codemie.rest_api.routers.llm_models.application_repository")
+    def test_get_project_from_id_missing_project_is_404_with_the_feature_off(self, mock_app_repo, regular_user):
+        from fastapi import HTTPException
+
+        from codemie.rest_api.routers.llm_models import get_project_from_id
+
+        mock_app_repo.get_by_name.return_value = None
+
+        with self._user_override_feature(False):
+            with pytest.raises(HTTPException) as exc_info:
+                get_project_from_id("nonexistent-project", regular_user)
+
+        assert exc_info.value.status_code == 404
+
+    @patch("codemie.rest_api.routers.llm_models.application_repository")
+    def test_get_project_from_id_without_a_project_id_checks_nothing(self, mock_app_repo, regular_user):
+        from codemie.rest_api.routers.llm_models import get_project_from_id
+
+        with self._user_override_feature(True):
+            assert get_project_from_id(None, regular_user) is None
+
+        mock_app_repo.get_by_name.assert_not_called()
+
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_update_allowed_models_preserves_order(
         self,
         mock_project_service,
-        mock_ensure_user_management_enabled,
         project_admin_user,
         mock_project,
     ):
@@ -890,6 +1002,7 @@ class TestUIModelConfigurationPersistence:
 
         project_detail = {
             "name": mock_project.name,
+            "project_instance_id": mock_project.project_instance_id,
             "display_name": mock_project.display_name,
             "description": mock_project.description,
             "project_type": mock_project.project_type,
@@ -908,12 +1021,10 @@ class TestUIModelConfigurationPersistence:
         assert response.allowed_models == selected_models
         assert response.default_model == default_model
 
-    @patch("codemie.rest_api.routers.projects.management._ensure_user_management_enabled")
     @patch("codemie.rest_api.routers.projects.management.project_service")
     def test_ui_updates_persist_to_backend(
         self,
         mock_project_service,
-        mock_ensure_user_management_enabled,
         project_admin_user,
         mock_project,
     ):

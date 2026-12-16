@@ -59,6 +59,10 @@ from codemie.rest_api.routers import skill as skill_router
 from codemie.rest_api.security.authentication import admin_access_only, authenticate
 from codemie.rest_api.security.user import User
 from codemie.service.iac_export.document import ExportDocument, to_canonical_bytes
+from tests.codemie.service.iac_export.exporters.datasource.not_exported import (
+    EMBEDDING_MODEL_NOT_EXPORTED,
+    EMBEDDING_MODEL_NOT_EXPORTED_TYPES,
+)
 
 TIMESTAMPS = {"date", "update_date", "updated_date", "created_date", "last_reindex_date", "updated_at"}
 MASK = "*" * 10  # SettingsService.MASKED_VALUE / provider datasource MASKED_VALUE: "keep the stored secret"
@@ -611,7 +615,6 @@ def _assistant_persistence(assistant: Any) -> Iterator[None]:
         patch(f"{mod}.project_access_check"),
         patch(f"{mod}._validate_remote_entities_and_raise"),
         patch(f"{mod}._track_assistant_management_metric"),
-        patch(f"{mod}._track_mcp_usage_changes"),
         patch(f"{mod}._filter_invalid_datasources"),
         patch(f"{mod}.category_service.validate_category_ids"),
         patch(f"{mod}.GuardrailService.sync_guardrail_assignments_for_entity"),
@@ -658,7 +661,8 @@ ASSISTANT_NOT_EXPORTED = {
     "guardrail_assignments",  # per-entity assignment table, not assistant state
     "skip_integration_validation",  # request-time flag
     "source_assistant_id",  # clone bookkeeping
-    "type",  # codemie / bedrock / agentcore discriminator: remote assistants are not exportable
+    "type",  # codemie / bedrock / agentcore discriminator: remote assistants are not exportable; exported for CodeMinion
+    "codeminion",  # exported only for a CodeMinion (covered by test_export_of_a_codeminion_carries_type_and_config)
     "bedrock",
     "bedrock_agentcore_runtime",
     "agent_card",
@@ -669,6 +673,8 @@ ASSISTANT_NOT_EXPORTED = {
     "smart_tool_selection_enabled",
     "custom_metadata",
     "hide_tool_outputs",
+    "effort",
+    "headroom_config",
 }
 
 
@@ -680,6 +686,39 @@ def test_assistant_spec_covers_every_update_field():
     with _assistant_persistence(assistant):
         spec = _spec(AssistantExporter(resolver=_assistant_resolver()).export(assistant.id, _admin()))
     _assert_covers(spec, AssistantRequest, not_exported=ASSISTANT_NOT_EXPORTED)
+
+
+def test_export_of_a_codeminion_carries_type_and_config():
+    from codemie.rest_api.models.assistant import AssistantType, CodeMinionConfig, CodeMinionRepository
+    from codemie.service.iac_export.exporters.assistant import AssistantExporter
+
+    assistant = _assistant()
+    assistant.type = AssistantType.CODEMINION
+    assistant.codeminion = CodeMinionConfig(
+        repositories=[CodeMinionRepository(url="https://git.example/team/repo.git")]
+    )
+    with _assistant_persistence(assistant):
+        spec = _spec(AssistantExporter(resolver=_assistant_resolver()).export(assistant.id, _admin()))
+    assert spec["type"] == "codeminion"
+    assert spec["codeminion"]["repositories"][0]["url"] == "https://git.example/team/repo.git"
+
+
+def test_zero_repository_codeminion_with_plugins_round_trips():
+    from codemie.rest_api.models.assistant import AssistantType, CodeMinionConfig
+    from codemie.rest_api.models.codeminion_config import CodeMinionPlugin
+
+    assistant = _assistant()
+    assistant.type = AssistantType.CODEMINION
+    assistant.codeminion = CodeMinionConfig(
+        plugins=[CodeMinionPlugin(marketplace="https://git.example/acme/market", plugin="tool")]
+    )
+    with _assistant_persistence(assistant):
+        from codemie.service.iac_export.exporters.assistant import AssistantExporter
+
+        spec = _spec(AssistantExporter(resolver=_assistant_resolver()).export(assistant.id, _admin()))
+    assert spec["codeminion"]["repositories"] == []
+    assert spec["codeminion"]["plugins"] == [{"marketplace": "https://git.example/acme/market", "plugin": "tool"}]
+    CodeMinionConfig(**spec["codeminion"])
 
 
 def test_guard_assistant_round_trip_fails_when_a_field_is_omitted():
@@ -701,17 +740,6 @@ def _assistant_with_server(**server_fields: Any) -> Any:
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason=(
-        "LIMITATION (assistant): inline MCP config secrets (env / headers / auth_token) are exported as env references. "
-        "With the real engine the secret is preserved when the operator's environment variable holds the same value "
-        "(apply resolves the env: reference and sends the real value); an unset variable fails preflight with no "
-        "write. The backend update itself still has no mask path for env: references, which is what this test pins: "
-        "the reference text overwrites the stored secrets."
-    ),
-)
 def test_assistant_round_trip_with_inline_mcp_secrets():
     from codemie.service.mcp.models import MCPServerConfig
 
@@ -873,17 +901,18 @@ def _workflow_update_body(spec: dict[str, Any]) -> dict[str, Any]:
 @contextmanager
 def _workflow_persistence(workflow: Any) -> Iterator[None]:
     from codemie.core.workflow_models import WorkflowConfig
+    from codemie.service.workflow.save_validation import SaveValidationResult
 
     router = "codemie.rest_api.routers.workflow"
+    validation = "codemie.service.workflow.save_validation"
     with (
         patch("codemie.service.iac_export.exporters.workflow.workflow_service.get_workflow", return_value=workflow),
         patch(f"{router}.workflow_service.get_workflow", return_value=workflow),
         patch(f"{router}.project_access_check"),
-        patch(f"{router}._normalize_workflow_model_ids"),
-        patch(f"{router}._run_pre_persist_update_validation"),
+        patch(f"{validation}.normalize_workflow_model_ids"),
+        patch(f"{validation}.validate", return_value=SaveValidationResult([], None, 0)),
         patch(f"{router}.GuardrailService.sync_guardrail_assignments_for_entity"),
         patch(f"{router}.GuardrailService.get_entity_guardrail_assignments", return_value=[]),
-        patch(f"{router}._consumer_slot_warnings", return_value=[]),
         patch(f"{router}.update_workflow_schema"),
         patch.object(WorkflowConfig, "update"),
     ):
@@ -1051,7 +1080,9 @@ def _ds_code(vcs: str, index_type: str) -> Any:
 def _ds_confluence() -> Any:
     from codemie.rest_api.models.index import ConfluenceIndexInfo
 
-    return _ds_index("knowledge_base_confluence", confluence=ConfluenceIndexInfo(cql="space = X"))
+    return _ds_index(
+        "knowledge_base_confluence", confluence=ConfluenceIndexInfo(cql="space = X"), embeddings_model="emb-1"
+    )
 
 
 def _ds_jira() -> Any:
@@ -1063,7 +1094,7 @@ def _ds_jira() -> Any:
 def _ds_xray() -> Any:
     from codemie.rest_api.models.index import XrayIndexInfo
 
-    return _ds_index("knowledge_base_xray", xray=XrayIndexInfo(jql="project = X"))
+    return _ds_index("knowledge_base_xray", xray=XrayIndexInfo(jql="project = X"), embeddings_model="emb-1")
 
 
 def _ds_azure_wiki() -> Any:
@@ -1082,7 +1113,11 @@ def _ds_azure_work_item() -> Any:
 
 def _ds_git_faq() -> Any:
     return _ds_index(
-        "knowledge_base_git_faq", link="https://git.example.com/faq.git", branch="main", files_filter="*.md"
+        "knowledge_base_git_faq",
+        link="https://git.example.com/faq.git",
+        branch="main",
+        files_filter="*.md",
+        embeddings_model="emb-1",
     )
 
 
@@ -1173,6 +1208,12 @@ DS_KB_CASES: dict[str, tuple[Callable[[], Any], str, str, str]] = {
 # SharePoint token have no field in the envelope; project_space_visible is its `shared_with_project`.
 DS_NOT_EXPORTED = {"new_project_name", "guardrail_assignments", "access_token"}
 DS_RENAMES = {"project_space_visible": "shared_with_project"}
+
+
+def _ds_not_exported(datasource_type: str) -> set[str]:
+    return DS_NOT_EXPORTED | (
+        EMBEDDING_MODEL_NOT_EXPORTED if datasource_type in EMBEDDING_MODEL_NOT_EXPORTED_TYPES else set()
+    )
 
 
 class _Recorder:
@@ -1295,7 +1336,7 @@ def test_kb_datasource_spec_covers_every_update_field(case):
     index = factory()
     with _ds_persistence([index], _Recorder()):
         spec = _ds_export(index)
-    _assert_covers(spec, _ds_requests()[request_key], not_exported=DS_NOT_EXPORTED, renames=DS_RENAMES)
+    _assert_covers(spec, _ds_requests()[request_key], not_exported=_ds_not_exported(case), renames=DS_RENAMES)
 
 
 def test_guard_datasource_round_trip_fails_when_a_field_is_omitted():
@@ -1314,7 +1355,10 @@ def test_guard_datasource_completeness_check_fails_when_a_field_is_omitted():
         spec = _ds_export(index)
     with pytest.raises(AssertionError, match="cql"):
         _assert_covers(
-            _without(spec, "cql"), _ds_requests()["confluence"], not_exported=DS_NOT_EXPORTED, renames=DS_RENAMES
+            _without(spec, "cql"),
+            _ds_requests()["confluence"],
+            not_exported=_ds_not_exported("confluence"),
+            renames=DS_RENAMES,
         )
 
 

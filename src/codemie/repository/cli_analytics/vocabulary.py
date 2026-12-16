@@ -71,12 +71,17 @@ LINES_METRICS: tuple[str, ...] = ("claude_code.lines_of_code.count", "cursor.lin
 ACTIVE_TIME_METRICS: tuple[str, ...] = ("claude_code.active_time.total", "cursor.active_time.total")
 ROLLUP_METRICS: tuple[str, ...] = LINES_METRICS + ACTIVE_TIME_METRICS
 
-# Tool names whose file_path counts as written / edited (session_files_daily).
-WRITE_TOOLS: tuple[str, ...] = ("Write",)
-EDIT_TOOLS: tuple[str, ...] = ("Edit", "MultiEdit", "NotebookEdit")
+# Tool names whose file_path counts as written / edited (session_files_daily): Claude Code (Write, Edit, MultiEdit,
+# NotebookEdit) and GitHub Copilot (create, edit, str_replace_editor). Copilot's apply_patch is in neither list: a
+# multi-file call is classified per file by the `type` of its `files` entries, a single-file call by the header of
+# its patch (Add / Update / Delete File), and str_replace_editor by its `command` (see session_files_daily).
+WRITE_TOOLS: tuple[str, ...] = ("Write", "create")
+EDIT_TOOLS: tuple[str, ...] = ("Edit", "MultiEdit", "NotebookEdit", "edit", "str_replace_editor")
+PATCH_TOOL = "apply_patch"
+CREATE_COMMAND_TOOL = "str_replace_editor"
 
-# The hook types that count as dimension events, and so
-# the only ones that feed session dimensions and "last active".
+# The hook types that count as dimension events: they set a session's start and its other dimensions. The end and
+# "last active" follow ACTIVITY_HOOK_TYPES below, a subset of these (plus the skill dispatch).
 DIMENSION_HOOK_TYPES: tuple[str, ...] = (
     "agent.session.start",
     "agent.session.stop",
@@ -93,8 +98,33 @@ DIMENSION_HOOK_TYPES: tuple[str, ...] = (
     "agent.notification",
 )
 
+# The dimension hooks that can start a session: every one but the end. A session end is a lifecycle record a client may
+# send for a session that never ran (GitHub Copilot Chat's pre-warmed session that expires unused, discarded after five
+# minutes), and the first prompt of the chat can come much later under the same session id: the end must not be the
+# start.
+START_HOOK_TYPES: tuple[str, ...] = tuple(t for t in DIMENSION_HOOK_TYPES if t != "agent.session.end")
+
 # Hook-sourced slash-command skill dispatch (UserPromptExpansion); not a dimension type.
 SKILL_DISPATCH_EVENT = "agent.skill.dispatch"
+
+# The hooks that are real work (a prompt, a tool or a subagent call and its stop, a skill dispatch, the record that
+# closes a turn). Lifecycle hooks (session start/end/compact/env/summary, git snapshot, notification) are not among
+# them: a reopen that does nothing must leave no trace in a session's activity or its end. `agent.session.stop` and
+# `agent.turn.error` are sent when the model finishes answering or the turn fails, never by a reopen with no turn, and
+# a client with no usage request and no summary (GitHub Copilot Chat) has no other record of that end of a turn.
+ACTIVITY_HOOK_TYPES: tuple[str, ...] = (
+    "agent.prompt.submit",
+    "agent.session.stop",
+    "agent.tool.start",
+    "agent.tool.end",
+    "agent.tool.error",
+    "agent.tool.denied",
+    "agent.turn.error",
+    "agent.subagent.start",
+    "agent.subagent.stop",
+    "agent.subagent.usage",
+    SKILL_DISPATCH_EVENT,
+)
 
 # Hook fields stored in typed columns, in hook_events column order.
 HOOK_TEXT_FIELDS: tuple[str, ...] = (
@@ -197,7 +227,8 @@ def strip_pasted_content(text: str) -> str:
 HARNESS_LABEL_OVERRIDES: dict[str, str] = {
     "claude-code": "Claude Code",
     "codemie-claude": "CodeMie Claude",
-    "copilot-cli": "Copilot CLI",
+    "copilot-cli": "GitHub Copilot CLI",
+    "copilot-desktop": "GitHub Copilot Desktop",
 }
 
 

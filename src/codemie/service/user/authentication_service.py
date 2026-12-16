@@ -219,8 +219,9 @@ class AuthenticationService:
                 event_type=UserManagementEvent.USER_CREATED,
                 entity_type=ActivityEntityType.USER,
                 entity_id=db_user.id,
-                actor_id=None,
+                entity_label=db_user.name or db_user.email,
                 attributes={"auth_source": config.IDP_PROVIDER},
+                project_name=None,
             ),
             session,
         )
@@ -238,8 +239,13 @@ class AuthenticationService:
         # See authenticate_persistent_user for actual call (after session.commit())
 
         # Ensure Application records exist for user's projects (first login only)
-        # This is done here to avoid per-request overhead in the auth hot-path
-        await AuthenticationService._ensure_projects_exist(idp_user.project_names + [db_user.email])
+        from codemie.rest_api.security.user_type_validator import is_personal_project_excluded_account
+
+        # In IDP managed mode personal project (email) is not created — projects come from Keycloak.
+        projects_to_ensure = list(idp_user.project_names)
+        if not config.IDP_MANAGED_ENABLED and not is_personal_project_excluded_account(db_user.id, db_user.user_type):
+            projects_to_ensure.append(db_user.email)
+        await AuthenticationService._ensure_projects_exist(projects_to_ensure)
 
         logger.info(
             f"user_created: target_user_id={db_user.id}, auth_source={config.IDP_PROVIDER}, domain=user_management"
@@ -280,6 +286,7 @@ class AuthenticationService:
                     session, project_name, user_id, actor_id=None
                 )
                 session.commit()
+            ProjectAssignmentService.refresh_member_shares(project_name)
 
         for project_name in project_names:
             try:
@@ -319,25 +326,6 @@ class AuthenticationService:
 
         return db_user
 
-    @staticmethod
-    async def ensure_project_exists(project_name: str) -> None:
-        """Ensure project record exists in applications table
-
-        Used by legacy JWT mode to create personal workspaces.
-
-        Args:
-            project_name: Project name to ensure exists
-        """
-        from codemie.clients.postgres import get_async_session
-
-        try:
-            async with get_async_session() as session:
-                await application_repository.aget_or_create(session, project_name)
-                await session.commit()
-                logger.debug(f"Ensured project exists: {project_name}")
-        except Exception as e:
-            logger.warning(f"Failed to ensure project exists: {project_name}, error: {e}", exc_info=True)
-
     # ===========================================
     # Complete Authentication Flows
     # ===========================================
@@ -375,6 +363,22 @@ class AuthenticationService:
         )
 
     @staticmethod
+    async def _personal_project_expected(security_user_ins: security_user.User) -> bool:
+        """Whether the login ensures the personal project of the user.
+
+        Always outside IDP managed mode. In that mode the projects come from the IdP, so the personal project is
+        ensured only when the IdP lists the project named like the email: it then becomes the personal project
+        under the same rules as outside the mode.
+        """
+        if not config.IDP_MANAGED_ENABLED:
+            return True
+        from codemie.clients.postgres import get_async_session
+
+        async with get_async_session() as session:
+            memberships = await user_project_repository.aget_by_user_id(session, security_user_ins.id)
+        return any(security_user.same_project_name(m.project_name, security_user_ins.email) for m in memberships)
+
+    @staticmethod
     async def _finalize_authentication(security_user_ins: security_user.User, auth_source: str) -> security_user.User:
         """Ensure personal project and load relationships after commit.
 
@@ -392,7 +396,9 @@ class AuthenticationService:
         from codemie.rest_api.security.user_type_validator import is_personal_project_excluded_account
         from codemie.service.project.personal_project_service import personal_project_service
 
-        if not is_personal_project_excluded_account(security_user_ins.id, security_user_ins.user_type):
+        if not is_personal_project_excluded_account(
+            security_user_ins.id, security_user_ins.user_type
+        ) and await AuthenticationService._personal_project_expected(security_user_ins):
             await personal_project_service.ensure_personal_project_async(security_user_ins.id, security_user_ins.email)
 
         async with get_async_session() as session:
@@ -490,7 +496,7 @@ class AuthenticationService:
         session: AsyncSession,
         user_id: str,
         idp_user: Optional[security_user.User],
-    ) -> tuple[UserDB, str | None]:
+    ) -> tuple[UserDB, str | None, bool]:
         """Create user on first login with race-condition recovery.
 
         If a concurrent request already created the user (IntegrityError),
@@ -502,11 +508,11 @@ class AuthenticationService:
             idp_user: IDP user object
 
         Returns:
-            Tuple of (db_user, pre_sync_email)
+            Tuple of (db_user, pre_sync_email, inserted_by_this_request)
         """
         try:
             db_user = await AuthenticationService._create_first_login_user(session, idp_user)
-            return db_user, None
+            return db_user, None, True
         except IntegrityError:
             await session.rollback()
             db_user = await user_repository.aget_by_id(session, user_id)
@@ -514,7 +520,7 @@ class AuthenticationService:
                 raise
             logger.info(f"user_creation_race_handled: target_user_id={user_id}, domain=user_management")
             pre_sync_email = await AuthenticationService._sync_existing_user(session, db_user, idp_user)
-            return db_user, pre_sync_email
+            return db_user, pre_sync_email, False
 
     @staticmethod
     async def authenticate_persistent_user(
@@ -546,15 +552,18 @@ class AuthenticationService:
 
         pre_sync_email = None
         is_new_idp_user = False
+        inserted_by_this_request = False
         async with get_async_session() as session:
             db_user = await user_repository.aget_by_id(session, user_id)
 
             if db_user:
                 pre_sync_email = await AuthenticationService._sync_existing_user(session, db_user, idp_user)
             else:
-                db_user, pre_sync_email = await AuthenticationService._create_or_recover_user(
-                    session, user_id, idp_user
-                )
+                (
+                    db_user,
+                    pre_sync_email,
+                    inserted_by_this_request,
+                ) = await AuthenticationService._create_or_recover_user(session, user_id, idp_user)
                 is_new_idp_user = True
 
             if not db_user.is_active or db_user.deleted_at is not None:
@@ -579,6 +588,11 @@ class AuthenticationService:
                 await AuthenticationService._sync_budget_for_idp_projects(user_id, idp_user.project_names)
             except Exception as e:
                 logger.warning(f"budget_sync_failed_on_idp_bootstrap: user_id={user_id!r} error={e}", exc_info=True)
+
+        if inserted_by_this_request:
+            from codemie.service.budget.budget_service import budget_service
+
+            budget_service.schedule_default_budget_provisioning(user_id, security_user_ins.username)
 
         if pre_sync_email and security_user_ins.email != pre_sync_email:
             from codemie.service.project.personal_project_service import personal_project_service
@@ -652,10 +666,12 @@ class AuthenticationService:
         """
         from codemie.clients.postgres import get_async_session
 
+        created = False
         async with get_async_session() as session:
             db_user = await user_repository.aget_by_id(session, user_id)
 
             if not db_user:
+                created = True
                 # Create minimal profile for dev header user
                 db_user = UserDB(
                     id=user_id,
@@ -678,8 +694,9 @@ class AuthenticationService:
                         event_type=UserManagementEvent.USER_CREATED,
                         entity_type=ActivityEntityType.USER,
                         entity_id=db_user.id,
-                        actor_id=None,
+                        entity_label=db_user.name or db_user.email,
                         attributes={"auth_source": "dev_header"},
+                        project_name=None,
                     ),
                     session,
                 )
@@ -693,12 +710,21 @@ class AuthenticationService:
                     event_type=UserManagementEvent.USER_LOGIN,
                     entity_type=ActivityEntityType.USER,
                     entity_id=db_user.id,
+                    entity_label=db_user.name or db_user.email,
                     actor_id=db_user.id,
                     attributes={"auth_source": "dev_header"},
+                    project_name=None,
+                    actor_email=db_user.email,
+                    actor_display_name=db_user.name or None,
                 ),
                 session,
             )
             await session.commit()
+
+        if created:
+            from codemie.service.budget.budget_service import budget_service
+
+            budget_service.schedule_default_budget_provisioning(user_id, user_id)
 
         return await AuthenticationService._finalize_authentication(security_user_ins, "dev_header")
 
@@ -774,7 +800,11 @@ class AuthenticationService:
                     event_type=UserManagementEvent.USER_LOGIN,
                     entity_type=ActivityEntityType.USER,
                     entity_id=user.id,
+                    entity_label=user.name or user.email,
                     actor_id=user.id,
+                    project_name=None,
+                    actor_email=user.email,
+                    actor_display_name=user.name or None,
                 ),
                 session,
             )
@@ -784,7 +814,7 @@ class AuthenticationService:
         # Story 9: Ensure personal project exists (local login flow, ISOLATED transaction)
         # FR-7.1: Personal project auto-created on authentication
         # Uses separate session to prevent rollback affecting authentication
-        if not is_personal_project_excluded_account(user_id, user_type):
+        if not config.IDP_MANAGED_ENABLED and not is_personal_project_excluded_account(user_id, user_type):
             await personal_project_service.ensure_personal_project_async(user_id, user_email)
 
         access_token = generate_access_token(user_id, user_email, "local")

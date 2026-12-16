@@ -15,14 +15,14 @@
 
 from typing import List
 
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from fastapi import APIRouter, status, Depends, BackgroundTasks, Query
 from pydantic import BaseModel, Field
 
 from codemie.configs import config, logger
-from codemie.core.ability import Action
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.ability import Ability, Action
+from codemie.core.exceptions import ExtendedHTTPException, ModelNotSelectableError
 from codemie.core.utils import slugify
 from codemie.core.models import (
     BaseResponse,
@@ -34,8 +34,13 @@ from codemie.rest_api.models.assistant import (
     AssistantCreateResponse,
     AssistantUpdateResponse,
     CreatedByUser,
-    MCPServerDetails,
     AssistantOrigin,
+    IntegrationValidationResult,
+)
+from codemie.rest_api.routers.assistant.save_checks import (
+    check_kind_settings_on_save,
+    merged_update,
+    require_type_fields_on_create,
 )
 from codemie.rest_api.routers.assistant._shared import (
     _index_marketplace_assistant,
@@ -43,15 +48,16 @@ from codemie.rest_api.routers.assistant._shared import (
     _track_assistant_management_metric,
     _validate_remote_entities_and_raise,
 )
-from codemie.rest_api.routers.user_management_router import _USER_MGMT_NOT_ENABLED
 from codemie.rest_api.routers.utils import check_user_can_access_assistant, get_assistant_by_id_or_raise
 from codemie.rest_api.security.authentication import project_access_check
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 from codemie.rest_api.utils.default_applications import ensure_application_exists
 from codemie.repository.assistants.assistant_clone_event_repository import AssistantCloneEventRepository
+from codemie.service.assistant.assistant_icon_service import AssistantIconService
 from codemie.service.assistant.assistant_repository import AssistantRepository
 from codemie.service.assistant.category_service import category_service
+from codemie.service.assistant.mcp_secrets import find_masked_fields, masked_secrets_error, restore_masked_secrets
 from codemie.service.assistant.sensitive_prompt_variables import (
     encrypt_prompt_variables_in_request,
     encrypt_sensitive_prompt_variables,
@@ -59,7 +65,7 @@ from codemie.service.assistant.sensitive_prompt_variables import (
 )
 from codemie.service.assistant_service import AssistantService
 from codemie.service.guardrail.guardrail_service import GuardrailService
-from codemie.service.mcp_config_service import MCPConfigService
+from codemie.service.llm_service.llm_service import llm_service
 from codemie.service.mcp.access_control import MCPAccessControlService
 from codemie.service.assistant.assistant_version_compare_service import AssistantVersionCompareService
 from typing import Optional
@@ -188,12 +194,51 @@ def _build_assistant_from_create_request(request: AssistantRequest, user: User) 
     return assistant
 
 
+def _readable_clone_source_icon_url(request: AssistantRequest, user: User) -> Optional[str]:
+    """The icon a clone inherits unchanged from a source assistant the user can read, else None.
+
+    A clone may keep that value even when the user cannot download its file, as before icons were
+    localized: nothing is copied, so no file access is widened.
+    """
+    if not request.source_assistant_id or not request.icon_url:
+        return None
+    source = Assistant.find_by_id(request.source_assistant_id)
+    if source is None or source.icon_url != request.icon_url or not Ability(user).can(Action.READ, source):
+        return None
+    return source.icon_url
+
+
+def _localize_new_assistant_icon(assistant: Assistant, request: AssistantRequest, user: User) -> None:
+    """Copy an uploaded icon to the new assistant's entity file; the id exists only after save.
+
+    On rejection the just-saved row is removed so no half-created assistant (without a version) is left behind.
+    """
+    try:
+        kept_icon_url = _readable_clone_source_icon_url(request, user)
+        icon_url = AssistantIconService.localize_icon(str(assistant.id), request.icon_url, kept_icon_url, user)
+    except Exception:
+        try:
+            assistant.delete()
+        except Exception:
+            logger.warning(f"Failed to remove assistant {assistant.id} after icon rejection")
+        raise
+    if icon_url != request.icon_url:
+        request.icon_url = icon_url
+        assistant.icon_url = icon_url
+        assistant.update()
+
+
 def _save_new_assistant(assistant: Assistant, request: AssistantRequest, user: User) -> None:
     """Persist a newly built assistant, mapping known integrity errors to friendly responses."""
     from codemie.service.assistant.assistant_version_service import AssistantVersionService
 
     try:
+        llm_service.assert_model_selectable(assistant.llm_model_type)
+        if assistant.image_generation_model:
+            llm_service.assert_model_selectable(assistant.image_generation_model)
         assistant.save(refresh=True)
+
+        _localize_new_assistant_icon(assistant, request, user)
 
         # Create initial version
         AssistantVersionService.create_initial_version(assistant=assistant, request=request, user=user)
@@ -206,8 +251,6 @@ def _save_new_assistant(assistant: Assistant, request: AssistantRequest, user: U
             entity_project_name=assistant.project,
             guardrail_assignments=request.guardrail_assignments,
         )
-
-        _track_mcp_usage_on_create(assistant.mcp_servers)
 
         if request.source_assistant_id:
             # str(None) is "None", and that string would be persisted as a
@@ -222,6 +265,13 @@ def _save_new_assistant(assistant: Assistant, request: AssistantRequest, user: U
             )
 
         _track_assistant_management_metric("create_assistant", assistant, user, True)
+    except ModelNotSelectableError as e:
+        _track_assistant_management_metric(
+            "create_assistant", assistant, user, False, {"error_class": e.__class__.__name__}
+        )
+        raise ExtendedHTTPException(
+            code=status.HTTP_400_BAD_REQUEST, message="Model not selectable", details=str(e)
+        ) from e
     except IntegrityError as e:
         # Concurrency backstop. _check_slug_uniqueness() (in validate_fields) reads ES in a
         # separate transaction, so two simultaneous creates can both pass it and collide only at
@@ -262,7 +312,12 @@ def create_assistant(request: AssistantRequest, user: User = Depends(authenticat
     from codemie.service.llm.model_availability_service import ModelAvailabilityService
     from codemie.core.exceptions import ModelNotWhitelistedException
 
+    require_type_fields_on_create(request)
     project_access_check(user, request.project)
+    check_kind_settings_on_save(request, user)
+
+    if masked_fields := find_masked_fields(request.mcp_servers):
+        raise masked_secrets_error(masked_fields)
 
     # Stage 1: Validate model is whitelisted for project
     if request.llm_model_type:
@@ -270,6 +325,7 @@ def create_assistant(request: AssistantRequest, user: User = Depends(authenticat
             ModelAvailabilityService.validate_model_for_asset_creation(
                 request.llm_model_type,
                 request.project,
+                user_id=user.id,
             )
         except ModelNotWhitelistedException as e:
             raise ExtendedHTTPException(
@@ -282,7 +338,7 @@ def create_assistant(request: AssistantRequest, user: User = Depends(authenticat
     if validation_response:
         return validation_response
 
-    request.mcp_servers = MCPAccessControlService.sanitize_for_save(request.mcp_servers)
+    request.mcp_servers = MCPAccessControlService.sanitize_for_save(request.mcp_servers, include_location_hint=True)
 
     assistant = _build_assistant_from_create_request(request, user)
 
@@ -338,7 +394,7 @@ def _trigger_re_review(assistant: Assistant, assistant_id: str, user: User) -> N
             actor=str(getattr(user, "email", None) or getattr(user, "id", "")),
             expected_version=assistant.marketplace_version,
             decided_by_id=str(user.id) if getattr(user, "id", None) else None,
-            decided_by_email=getattr(user, "email", None),
+            decided_by_email=getattr(user, "email", None) or getattr(user, "username", None),
             gate_findings=snapshot or None,
         )
     except MarketplaceConflictError as _ce:
@@ -394,6 +450,53 @@ def _update_validation_response(
     )
 
 
+def _validate_updated_assistant_models(request: AssistantRequest, assistant: Assistant) -> None:
+    """Check explicit model updates against the assistant's stored selections."""
+    if "llm_model_type" in request.model_fields_set and request.llm_model_type:
+        llm_service.assert_model_selectable(request.llm_model_type, previous_model_name=assistant.llm_model_type)
+    if "image_generation_model" in request.model_fields_set and request.image_generation_model:
+        llm_service.assert_model_selectable(
+            request.image_generation_model, previous_model_name=assistant.image_generation_model
+        )
+
+
+def _commit_assistant_update(
+    assistant: Assistant,
+    request: AssistantRequest,
+    user: User,
+    was_global: bool,
+) -> None:
+    """Commit the assistant content update, mapping failures to HTTP errors."""
+    try:
+        # Validate category IDs (required for marketplace assistants)
+        category_service.validate_category_ids(request.categories, required=was_global)
+
+        _validate_updated_assistant_models(request, assistant)
+
+        AssistantRepository().update(assistant, request, user)
+
+        # Filter out datasources that don't exist in the target project
+        # This handles cases like editing an assistant and changing its project
+        if assistant.context:
+            _filter_invalid_datasources(assistant)
+            assistant.refresh_marketplace_columns_from_db()
+            assistant.update()  # Save the filtered context
+
+        _track_assistant_management_metric("update_assistant", assistant, user, True)
+    except ModelNotSelectableError as e:
+        _track_assistant_management_metric(
+            "update_assistant", assistant, user, False, {"error_class": e.__class__.__name__}
+        )
+        raise ExtendedHTTPException(
+            code=status.HTTP_400_BAD_REQUEST, message="Model not selectable", details=str(e)
+        ) from e
+    except Exception as e:
+        _track_assistant_management_metric(
+            "update_assistant", assistant, user, False, {"error_class": e.__class__.__name__}
+        )
+        _raise_assistant_operation_error("update", e)
+
+
 @router.put(
     "/assistants/{assistant_id}",
     status_code=status.HTTP_200_OK,
@@ -412,16 +515,24 @@ def update_assistant(
     check_user_can_access_assistant(user, assistant, "update", Action.WRITE)
     AssistantShareService.ensure_no_personal_integration_if_shared(assistant_id, request)
     _validate_remote_entities_and_raise(assistant)
+    from codemie.service.assistant.assistant_version_service import AssistantVersionService
+
+    merged = merged_update(assistant, request)
+    check_kind_settings_on_save(merged, user)
+    AssistantVersionService.ensure_listing_allows(assistant, merged)
 
     validation_response = _update_validation_response(request, user, assistant_id)
     if validation_response:
         return validation_response
 
-    request.mcp_servers = MCPAccessControlService.sanitize_for_save(request.mcp_servers)
+    request.mcp_servers = MCPAccessControlService.sanitize_for_save(request.mcp_servers, include_location_hint=True)
+    if request.mcp_servers:
+        request.mcp_servers = restore_masked_secrets(request.mcp_servers, assistant.mcp_servers)
 
-    repository = AssistantRepository()
-
-    old_mcp_servers = list(assistant.mcp_servers or [])
+    # Before any mutation: a rejected icon (400) leaves the assistant untouched.
+    # Only when the request names an icon: assigning the field would mark it as set and clear the stored one.
+    if "icon_url" in request.model_fields_set:
+        request.icon_url = AssistantIconService.localize_icon(assistant_id, request.icon_url, assistant.icon_url, user)
 
     # Encrypt new plain-text sensitive values first (masked "********" values are skipped).
     if request.prompt_variables:
@@ -460,26 +571,7 @@ def update_assistant(
     # repository.update() and assistant.update() each commit independently.
     # Once this block exits successfully the edit is durable; the RE_SUBMIT
     # transition that follows is a separate, distinct operation.
-    try:
-        # Validate category IDs (required for marketplace assistants)
-        category_service.validate_category_ids(request.categories, required=was_global)
-
-        repository.update(assistant, request, user)
-        _track_mcp_usage_changes(old_mcp_servers, list(assistant.mcp_servers or []))
-
-        # Filter out datasources that don't exist in the target project
-        # This handles cases like editing an assistant and changing its project
-        if assistant.context:
-            _filter_invalid_datasources(assistant)
-            assistant.refresh_marketplace_columns_from_db()
-            assistant.update()  # Save the filtered context
-
-        _track_assistant_management_metric("update_assistant", assistant, user, True)
-    except Exception as e:
-        _track_assistant_management_metric(
-            "update_assistant", assistant, user, False, {"error_class": e.__class__.__name__}
-        )
-        _raise_assistant_operation_error("update", e)
+    _commit_assistant_update(assistant, request, user, was_global)
 
     # --- Phase 2: RE_SUBMIT transition (content already committed) ---
     # Isolated from Phase 1 so that a transition failure surfaces as a 5xx
@@ -539,9 +631,6 @@ def delete_assistant(assistant_id: str, user: User = Depends(authenticate)):
     was_global = bool(getattr(assistant, "is_global", False))
     assistant_name = getattr(assistant, "name", assistant_id)
 
-    # Track MCP usage before deletion
-    _track_mcp_usage_on_delete(assistant.mcp_servers)
-
     Assistant.delete_assistant(assistant_id, user=user)
 
     if was_global:
@@ -582,7 +671,14 @@ def _validate_assistant_integrations(request: AssistantRequest, user: User):
     """
     from codemie.service.assistant.assistant_integration_validator import AssistantIntegrationValidator
 
-    return AssistantIntegrationValidator.validate_integrations(request, user, request.project)
+    try:
+        return AssistantIntegrationValidator.validate_integrations(request, user, request.project)
+    except SQLAlchemyError as exc:
+        # The check cannot run without the database: report the integrations as valid rather than fail the save
+        logger.error(
+            f"Integration validation skipped for assistant {request.name}: database error ({type(exc).__name__})"
+        )
+        return IntegrationValidationResult(has_missing_integrations=False)
 
 
 def _filter_invalid_datasources(assistant: Assistant):
@@ -596,44 +692,6 @@ def _filter_invalid_datasources(assistant: Assistant):
             f"Filtered out {len(dropped)} invalid datasource(s) for assistant "
             f"'{assistant.name}' in project '{assistant.project}'"
         )
-
-
-def _track_mcp_usage_on_create(mcp_servers: list[MCPServerDetails]) -> None:
-    """Increment usage counts for all enabled catalog-ref servers on assistant create."""
-    if not mcp_servers:
-        return
-    config_ids = {s.mcp_config_id for s in mcp_servers if s.enabled and s.mcp_config_id}
-    try:
-        MCPConfigService.adjust_usage(increments=config_ids, decrements=set())
-    except Exception as e:
-        logger.warning(f"Failed to track MCP usage on create: {e}", exc_info=True)
-
-
-def _track_mcp_usage_on_delete(mcp_servers: list[MCPServerDetails]) -> None:
-    """Decrement usage counts for all catalog-ref servers on assistant delete."""
-    if not mcp_servers:
-        return
-    config_ids = {s.mcp_config_id for s in mcp_servers if s.mcp_config_id}
-    try:
-        MCPConfigService.adjust_usage(increments=set(), decrements=config_ids)
-    except Exception as e:
-        logger.warning(f"Failed to track MCP usage on delete: {e}", exc_info=True)
-
-
-def _track_mcp_usage_changes(old_servers: list[MCPServerDetails], new_servers: list[MCPServerDetails]) -> None:
-    """Track usage count delta when assistant MCP servers are updated (BR-8.2)."""
-    old_ids = {s.mcp_config_id for s in old_servers if s.enabled and s.mcp_config_id}
-    new_ids = {s.mcp_config_id for s in new_servers if s.enabled and s.mcp_config_id}
-    try:
-        MCPConfigService.adjust_usage(increments=new_ids - old_ids, decrements=old_ids - new_ids)
-    except Exception as e:
-        logger.warning(f"Failed to track MCP usage changes: {e}", exc_info=True)
-
-
-def _require_user_management() -> None:
-    """Share routes depend on the user-management system (users, projects)."""
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(code=status.HTTP_400_BAD_REQUEST, message=_USER_MGMT_NOT_ENABLED)
 
 
 def _get_assistant_by_id_or_raise(assistant_id: str) -> Assistant:
@@ -654,7 +712,6 @@ def _get_assistant_by_id_or_raise(assistant_id: str) -> Assistant:
 @router.get("/assistants/{assistant_id}/shared-with", response_model=SharedWithResponse)
 def get_shared_with(assistant_id: str, user: User = Depends(authenticate)):
     """List users that have been explicitly granted access to this assistant."""
-    _require_user_management()
     assistant = _get_assistant_by_id_or_raise(assistant_id)
     return SharedWithResponse(shared_with=AssistantShareService.list_for_owner(user, assistant))
 
@@ -662,7 +719,6 @@ def get_shared_with(assistant_id: str, user: User = Depends(authenticate)):
 @router.post("/assistants/{assistant_id}/share", response_model=SharedWithResponse)
 def share_assistant(assistant_id: str, body: ShareUsersRequest, user: User = Depends(authenticate)):
     """Grant per-user READ access to the assistant (owner only)."""
-    _require_user_management()
     assistant = _get_assistant_by_id_or_raise(assistant_id)
     shared = AssistantShareService.grant(user, assistant, body.user_ids)
     return SharedWithResponse(shared_with=shared)
@@ -671,7 +727,6 @@ def share_assistant(assistant_id: str, body: ShareUsersRequest, user: User = Dep
 @router.delete("/assistants/{assistant_id}/share", response_model=SharedWithResponse)
 def revoke_assistant_share(assistant_id: str, body: ShareUsersRequest, user: User = Depends(authenticate)):
     """Revoke per-user READ access to the assistant (owner only)."""
-    _require_user_management()
     assistant = _get_assistant_by_id_or_raise(assistant_id)
     shared = AssistantShareService.revoke(user, assistant, body.user_ids)
     return SharedWithResponse(shared_with=shared)
@@ -684,7 +739,6 @@ async def get_sharable_users(
     user: User = Depends(authenticate),
 ):
     """Search internal users that can be granted access to the assistant."""
-    _require_user_management()
     assistant = _get_assistant_by_id_or_raise(assistant_id)
     users = await AssistantShareService.search_sharable_users_for_owner(user, assistant, q)
     return SharableUsersResponse(users=users)

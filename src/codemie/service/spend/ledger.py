@@ -40,7 +40,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Protocol, runtime_checkable
 
-from codemie.service.budget.budget_enums import BudgetCategory
+from codemie.service.budget.budget_enums import BudgetCategory, FallbackKind
 from codemie.service.spend.coverage import SpendDimension, SpendResult, TimeRange
 from codemie.service.spend.spend_group import SpendGroup
 from codemie.service.spend.traffic_class import UNION_CLASSES, TrafficClass
@@ -52,6 +52,21 @@ from codemie.service.spend.traffic_class import UNION_CLASSES, TrafficClass
 # one place. Two units could each centralise their logic, each filter on a legitimate `attr_*`
 # column, and still return different totals for the same person - so the predicate is not a
 # consumer's to write.
+
+
+@dataclass(frozen=True, slots=True)
+class CliSpendRow:
+    """Ledger money grouped by its identity, project and CLI context; `charged` is the part a project paid."""
+
+    user_id: str | None
+    principal: str | None
+    project: str | None
+    form: str
+    repository: str | None
+    branch: str | None
+    client: str | None
+    spend: Decimal
+    charged: Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +176,67 @@ class CostState(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class LedgerUsage:
+    """Token sums of the ledger rows a cost was summed from, read in the same statement as the money.
+
+    The cache figures are subsets of `input_tokens`, not additions to it, and `None` means every
+    row left the column NULL (the provider did not report it), which is not a measured zero.
+    """
+
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int | None
+    cache_creation_input_tokens: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class CopyMark:
+    """The ledger's live copy ceiling: the uploader's `feed` row, both instants aware UTC.
+
+    Not `LedgerCoverage`, which is the activation floor and never moves with the copy.
+    """
+
+    updated_at: datetime
+    watermark: datetime
+
+
+class UsageState(str, Enum):
+    """What a read of a request's rows so far found."""
+
+    ROWS = "rows"
+    NO_ROWS = "no_rows"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True, slots=True)
+class UsageSoFar:
+    """Provisional sums of a request's rows so far. Never settles anything."""
+
+    state: UsageState
+    figure: Decimal | None = None
+    usage: LedgerUsage | None = None
+
+    def __post_init__(self) -> None:
+        has_rows = self.state is UsageState.ROWS
+        if has_rows != (self.figure is not None and self.usage is not None):
+            raise ValueError("figure and usage are both set exactly when the state is rows")
+        if not has_rows and (self.figure is not None or self.usage is not None):
+            raise ValueError(f"a {self.state.value} answer carries no figure and no usage")
+
+    @classmethod
+    def rows(cls, figure: Decimal, usage: LedgerUsage) -> UsageSoFar:
+        return cls(state=UsageState.ROWS, figure=figure, usage=usage)
+
+    @classmethod
+    def no_rows(cls) -> UsageSoFar:
+        return cls(state=UsageState.NO_ROWS)
+
+    @classmethod
+    def unavailable(cls) -> UsageSoFar:
+        return cls(state=UsageState.UNAVAILABLE)
+
+
+@dataclass(frozen=True, slots=True)
 class RequestCost:
     """What one CodeMie unit of work cost.
 
@@ -176,16 +252,19 @@ class RequestCost:
 
     figure: Decimal | None
     state: CostState
+    usage: LedgerUsage | None = None
 
     def __post_init__(self) -> None:
         if self.state is CostState.SETTLED and self.figure is None:
             raise ValueError("a settled cost must carry a figure")
         if self.state is not CostState.SETTLED and self.figure is not None:
             raise ValueError(f"an unsettled cost carries no figure, got {self.figure!r} for {self.state.value}")
+        if self.state is not CostState.SETTLED and self.usage is not None:
+            raise ValueError(f"an unsettled cost carries no usage, got {self.usage!r} for {self.state.value}")
 
     @classmethod
-    def settled(cls, figure: Decimal) -> RequestCost:
-        return cls(figure=figure, state=CostState.SETTLED)
+    def settled(cls, figure: Decimal, usage: LedgerUsage | None = None) -> RequestCost:
+        return cls(figure=figure, state=CostState.SETTLED, usage=usage)
 
     @classmethod
     def pending(cls) -> RequestCost:
@@ -385,10 +464,10 @@ class AccessScope:
 
     **Why it exists.** Every Elasticsearch-backed analytics read is narrowed at construction by
     `SecureQueryBuilder`, which injects `(user_id = caller AND project IN plain) OR (project IN
-    admin)` for every caller who is not an admin or an auditor. When a money column moved from that
-    query to a ledger read, the row set stayed narrowed and the **figure stopped being** - so a plain
-    member's own row set was footed with the whole platform's spend on the same assistant or
-    workflow. This type is what carries the boundary across that seam.
+    admin) OR (user_id = caller AND paid personally)` for every caller who is not an admin or an auditor.
+    When a money column moved from that query to a ledger read, the row set stayed narrowed and the
+    **figure stopped being** - so a plain member's own row set was footed with the whole platform's
+    spend on the same assistant or workflow. This type is what carries the boundary across that seam.
 
     **The two renderings must agree, and that is pinned by a test rather than by intent.**
     `elasticsearch_filter` below reproduces `SecureQueryBuilder._build_role_based_filter` exactly,
@@ -406,10 +485,13 @@ class AccessScope:
     person's username is another's email an alias match would hand the first the second's rows - so
     those rows stay outside, below the identity floor, as they do for every holder without a user id.
 
+    **Both halves admit the caller's own calls their personal budget paid for, in any project**: by
+    `budget_fallback_kind` in Elasticsearch and by `end_user` in SQL.
+
     **An unrestricted scope carries no terms at all**, mirroring the query builder's own
     admin/auditor path, which appends no filter whatsoever. A **restricted** scope with no projects
-    of either kind matches **nothing** - the query builder's `minimum_should_match=0`, which returns
-    zero results by design and is deliberately not the same as "unconstrained".
+    of either kind matches only those own personally paid calls, which is deliberately not the same as
+    "unconstrained".
     """
 
     unrestricted: bool
@@ -459,7 +541,7 @@ class AccessScope:
             admin_projects=tuple(admin_projects),
         )
 
-    def elasticsearch_filter(self, *, user_id_field: str, project_field: str) -> dict | None:
+    def elasticsearch_filter(self, *, user_id_field: str, project_field: str, fallback_kind_field: str) -> dict | None:
         """The boundary as an Elasticsearch `bool`, or `None` when there is nothing to narrow.
 
         Field names are **arguments** rather than constants here: the analytics indices spell them
@@ -482,9 +564,17 @@ class AccessScope:
             )
         if self.admin_projects:
             should.append({"terms": {project_field: list(self.admin_projects)}})
-        # `minimum_should_match=0` over an empty `should` returns nothing, which is the query
-        # builder's own answer for a caller with no accessible projects - not "everything".
-        return {"bool": {"should": should, "minimum_should_match": 1 if should else 0}}
+        should.append(
+            {
+                "bool": {
+                    "must": [
+                        {"term": {user_id_field: self.user_id}},
+                        {"term": {fallback_kind_field: FallbackKind.PERSONAL.value}},
+                    ]
+                }
+            }
+        )
+        return {"bool": {"should": should, "minimum_should_match": 1}}
 
 
 # ---------------------------------------------------------------------------
@@ -760,7 +850,7 @@ class SpendLedger(Protocol):
         `access` is the caller's boundary, applied to the scan and the residue alike, exactly as
         `aggregate_by_dimension` applies it; `report_filter` is what the caller asked about - the
         users and projects of a dashboard filter - and narrows the same two reads. Neither is the
-        other: a boundary with no project matches nothing, a filter with no term matches everything.
+        other: a boundary with no project still narrows, a filter with no term matches everything.
         """
         ...
 
@@ -793,6 +883,12 @@ class SpendLedger(Protocol):
         id set. It is a portion of the split rather than of any one class - those rows belong to no
         series - so a summary can render a partial label rather than silently showing a short figure.
         """
+        ...
+
+    async def cli_attribution_rows(
+        self, period: TimeRange, *, access: AccessScope | None, known_repositories: tuple[str, ...] = ()
+    ) -> tuple[CliSpendRow, ...] | None:
+        """CLI ledger money by person, project and repository; None when unavailable."""
         ...
 
     async def aggregate_by_spend_group(
@@ -998,6 +1094,20 @@ class SpendLedger(Protocol):
 
         Each answer is the one `cost_for_request` gives for that id. An id left out of the mapping is
         read by the caller as this ledger having no figure for it.
+        """
+        ...
+
+    async def copied_through(self) -> CopyMark | None:
+        """The live copy ceiling, or `None` when this ledger has no copy mark to report.
+
+        A failed read raises; only a genuinely absent mark is `None`.
+        """
+        ...
+
+    async def usage_so_far(self, request_ids: Sequence[str]) -> dict[str, UsageSoFar]:
+        """Provisional sums of each request's rows so far, one read for the whole group.
+
+        Never settles anything; it is what to show until the copy mark passes the request.
         """
         ...
 

@@ -80,8 +80,13 @@ def test_codemie_claude_harness_uses_its_override_label():
 
 
 def test_copilot_cli_harness_uses_its_override_label():
-    assert v.humanize_harness_name("copilot-cli") == "Copilot CLI"
-    assert v.humanize_harness_name("  COPILOT-CLI\u00a0") == "Copilot CLI"
+    assert v.humanize_harness_name("copilot-cli") == "GitHub Copilot CLI"
+    assert v.humanize_harness_name("  COPILOT-CLI\u00a0") == "GitHub Copilot CLI"
+
+
+def test_copilot_desktop_harness_uses_its_override_label():
+    assert v.humanize_harness_name("copilot-desktop") == "GitHub Copilot Desktop"
+    assert v.humanize_harness_name("  COPILOT-DESKTOP ") == "GitHub Copilot Desktop"
 
 
 def test_harness_name_is_trimmed_before_the_override_lookup():
@@ -199,3 +204,29 @@ def test_pasted_content_tag_sql_is_the_are_pattern():
         r'</?pasted_content(?:[ \t\n\r\f\v]+[A-Za-z0-9_-]+="[^"<>\n]*")*'
         r'(?:>|(?:[ \t\n\r\f\v]+(?:[A-Za-z0-9_-]+(?:=(?:"[^"<> \t\n\r\f\v]*)?)?)?)?$)'
     )
+
+
+def test_activity_hook_types_are_the_real_work_hooks_and_no_lifecycle_hook():
+    assert v.ACTIVITY_HOOK_TYPES == (
+        "agent.prompt.submit",
+        "agent.session.stop",
+        "agent.tool.start",
+        "agent.tool.end",
+        "agent.tool.error",
+        "agent.tool.denied",
+        "agent.turn.error",
+        "agent.subagent.start",
+        "agent.subagent.stop",
+        "agent.subagent.usage",
+        v.SKILL_DISPATCH_EVENT,
+    )
+    lifecycle = {
+        "agent.session.start",
+        "agent.session.end",
+        "agent.session.compact",
+        "agent.session.env",
+        "agent.session.summary",
+        "agent.git.snapshot",
+        "agent.notification",
+    }
+    assert not lifecycle & set(v.ACTIVITY_HOOK_TYPES)

@@ -28,9 +28,11 @@ from fastapi.testclient import TestClient
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.main import extended_http_exception_handler
 from codemie.rest_api.middleware.security_headers import SecurityHeadersMiddleware
+from codemie.core.content_disposition import safe_disposition
 from codemie.rest_api.routers import files
 from codemie.rest_api.security.user import User
 from codemie.rest_api.routers.files import router
+from codemie_tools.base.file_object import FileObject
 from codemie.service.file_service.mermaid_service import (
     MermaidDiagramGenerationError,
     MermaidNotConfiguredError,
@@ -99,6 +101,58 @@ async def test_read_file_success(mocker, authenticated_user):
 
     assert response.status_code == status.HTTP_200_OK
     assert response.content == mock_file_content
+
+
+@pytest.mark.anyio
+async def test_read_file_download_name_is_last_path_segment(mocker, authenticated_user):
+    mock_file_object = mocker.Mock()
+    mock_file_object.content = b"xlsx bytes"
+    mock_file_object.mime_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    mock_file_object.name = "artifacts/turn1/report.xlsx"
+
+    mock_fs_repo = mocker.Mock()
+    mock_fs_repo.read_file.return_value = mock_file_object
+    mocker.patch(
+        "codemie.rest_api.routers.files.FileRepositoryFactory.get_current_repository",
+        return_value=mock_fs_repo,
+    )
+    mock_fo = mocker.Mock()
+    mock_fo.owner = authenticated_user.id
+    mock_fo.name = "artifacts/turn1/report.xlsx"
+    mock_fo.mime_type = mock_file_object.mime_type
+    mocker.patch("codemie.rest_api.routers.files.FileObject.from_encoded_url", return_value=mock_fo)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.get("/v1/files/whatever")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert 'filename="report.xlsx"' in response.headers["content-disposition"]
+
+
+@pytest.mark.anyio
+async def test_read_file_token_containing_slash_is_served(mocker, authenticated_user):
+    """A non-Latin name encodes to a token with '/'; the real encoder is used so the route and token stay in step."""
+    mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    name = "artifacts/turn1/план.xlsx"
+    token = FileObject(name=name, mime_type=mime, owner=authenticated_user.id).to_encoded_url()
+    assert "/" in token
+
+    stored = mocker.Mock(content=b"xlsx bytes", mime_type=mime, name=name)
+    stored.name = name
+    mock_fs_repo = mocker.Mock()
+    mock_fs_repo.read_file.return_value = stored
+    mocker.patch(
+        "codemie.rest_api.routers.files.FileRepositoryFactory.get_current_repository",
+        return_value=mock_fs_repo,
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.get(f"/v1/files/{token}")
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.content == b"xlsx bytes"
 
 
 @pytest.mark.anyio
@@ -603,23 +657,23 @@ def test_create_mermaid_diagram_raw_png(mocker, auth_headers):
 
 
 def test_safe_disposition_strips_crlf():
-    disp = files._safe_disposition("evil\r\nX-Injected: header")
+    disp = safe_disposition("evil\r\nX-Injected: header")
     assert "\r" not in disp
     assert "\n" not in disp
     assert "attachment" in disp
 
 
 def test_safe_disposition_escapes_quotes():
-    disp = files._safe_disposition('trick"name.svg')
+    disp = safe_disposition('trick"name.svg')
     assert disp == ('attachment; filename="trick\\"name.svg"; filename*=UTF-8\'\'trick%22name.svg')
 
 
 def test_safe_disposition_empty_filename():
-    assert files._safe_disposition("") == "attachment"
+    assert safe_disposition("") == "attachment"
 
 
 def test_safe_disposition_empty_filename_honours_disposition_type():
-    assert files._safe_disposition("", "inline") == "inline"
+    assert safe_disposition("", "inline") == "inline"
 
 
 @pytest.mark.parametrize("name", [".env.local", ".eslintrc.json"])
@@ -628,7 +682,7 @@ def test_safe_disposition_dotfile_with_extension_keeps_leading_dot(name):
     ASCII fallback — rpartition leaves the dot inside `base`, so the fallback
     strips spaces only, never dots.
     """
-    disp = files._safe_disposition(name)
+    disp = safe_disposition(name)
 
     assert f'filename="{name}"' in disp
     encoded_part = disp.split("filename*=UTF-8''", 1)[1]
@@ -641,14 +695,14 @@ def test_safe_disposition_dotfile_without_extension_uses_download_placeholder():
     fallback is a suggestion only, and filename* still carries the exact name.
     Do not "fix" this by special-casing leading dots.
     """
-    disp = files._safe_disposition(".bashrc")
+    disp = safe_disposition(".bashrc")
 
     assert 'filename="download.bashrc"' in disp
     assert "filename*=UTF-8''.bashrc" in disp
 
 
 def test_safe_disposition_strips_surrounding_spaces():
-    disp = files._safe_disposition("  spaced  .txt")
+    disp = safe_disposition("  spaced  .txt")
 
     assert 'filename="spaced.txt"' in disp
 
@@ -656,7 +710,7 @@ def test_safe_disposition_strips_surrounding_spaces():
 def test_safe_disposition_unicode_filename_round_trips():
     """Non-ASCII filenames must not crash header encoding and must round-trip via filename*."""
     name = "звіт.xlsx"
-    disp = files._safe_disposition(name)
+    disp = safe_disposition(name)
 
     # Starlette encodes headers as latin-1 (response.py: v.encode("latin-1")) —
     # the header must survive that regardless of the original filename's script.
@@ -676,7 +730,7 @@ def test_safe_disposition_cyrillic_fallback_uses_download_placeholder():
     the (ASCII) original extension — the full name still round-trips via filename*.
     """
     name = "звіт.xlsx"
-    disp = files._safe_disposition(name)
+    disp = safe_disposition(name)
 
     assert 'filename="download.xlsx"' in disp
     encoded_part = disp.split("filename*=UTF-8''", 1)[1]
@@ -685,7 +739,7 @@ def test_safe_disposition_cyrillic_fallback_uses_download_placeholder():
 
 def test_safe_disposition_non_ascii_no_extension_fallback_is_bare_download():
     name = "отчет"
-    disp = files._safe_disposition(name)
+    disp = safe_disposition(name)
 
     assert 'filename="download"' in disp
     encoded_part = disp.split("filename*=UTF-8''", 1)[1]
@@ -698,7 +752,7 @@ def test_safe_disposition_semicolon_round_trips_and_fallback_is_sanitised():
     name (with the real semicolon) is still preserved losslessly in filename*.
     """
     name = "weird;name.txt"
-    disp = files._safe_disposition(name)
+    disp = safe_disposition(name)
 
     encoded_part = disp.split("filename*=UTF-8''", 1)[1]
     assert unquote(encoded_part) == name
@@ -711,7 +765,7 @@ def test_safe_disposition_semicolon_round_trips_and_fallback_is_sanitised():
 
 def test_safe_disposition_quote_and_backslash_cannot_break_quoted_string():
     name = 'evil\\".txt'  # literal backslash followed by a quote
-    disp = files._safe_disposition(name)
+    disp = safe_disposition(name)
 
     # A quoted-string parser must be able to consume the whole fallback value
     # without hitting an unescaped quote before the real closing quote.
@@ -1537,6 +1591,23 @@ def test_get_shared_conversation_returns_empty_map_without_files(mocker):
     assert result["shared_file_urls"] == {}
 
 
+def test_get_shared_conversation_ignores_thought_only_tokens(mocker):
+    """A link that survives only in a persisted thought is not scanned, so it gets no grant."""
+    from codemie.chains.base import Thought
+    from codemie.core.models import ChatRole
+    from codemie.rest_api.models.conversation import GeneratedMessage
+    from codemie.service.share_conversation_service import ShareConversationService
+
+    thought = Thought(id="t1", message="[Download](sandbox:/v1/files/enc-token-3)")
+    message = GeneratedMessage(role=ChatRole.ASSISTANT, message="done", thoughts=[thought])
+    mock_conv = _shared_conversation_with_history(mocker, [message])
+    _share_service_mocks(mocker, mock_conv)
+
+    result = ShareConversationService.get_shared_conversation("tok-abc", User(id="viewer"))
+
+    assert result["shared_file_urls"] == {}
+
+
 def test_find_by_blob_scopes_the_query_to_workspace_owner_and_name(mocker):
     """The three mandatory predicates must be in the statement: they are Rule E's whole scoping."""
     from codemie.repository.agent_workspace_repository import AgentWorkspaceRepository
@@ -1702,6 +1773,22 @@ async def test_read_file_workflow_svg_denied_when_workflow_missing(mocker, authe
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
         response = await ac.get("/v1/files/some_token")
     assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+# Test #5c: 200 — assistant icon readable by a user who may read the assistant (Rule F)
+@pytest.mark.anyio
+async def test_read_file_assistant_icon_allowed_when_user_can_read_assistant(mocker, authenticated_user):
+    """An entity icon assistants/{id}/icon.png is served when Ability grants READ on the assistant (Rule F)."""
+    from codemie.configs import config as _config
+
+    mocker.patch.object(_config, "CODEMIE_STORAGE_BUCKET_NAME", "test-bucket")
+    _setup_read_file_mock(mocker, b"png", "image/png", "assistants/a1/icon.png", owner="test-bucket")
+    mocker.patch("codemie.service.file_service.download_rules.Assistant.find_by_id", return_value=mocker.Mock())
+    mocker.patch("codemie.service.file_service.download_rules.Ability.can", return_value=True)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        response = await ac.get("/v1/files/some_token")
+    assert response.status_code == status.HTTP_200_OK
 
 
 # Test #6: 404 — memory_snapshots are never accessible (pins D-3)
@@ -1878,6 +1965,69 @@ async def test_read_file_share_grant_via_find_by_blob_reference_written(mocker, 
     async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
         response = await ac.get("/v1/files/some_token?share_token=my-share-tok")
     assert response.status_code == status.HTTP_200_OK
+
+
+async def _share_recipient_download(mocker, file_token, thought):
+    """GET a blob as a share recipient whose only reference to it is carried by `thought`."""
+    from codemie.core.models import ChatRole
+    from codemie.rest_api.models.conversation import GeneratedMessage
+
+    mock_fo = mocker.Mock()
+    mock_fo.owner = "alice_user_id"
+    mock_fo.name = "report.csv"
+    mock_fo.mime_type = "text/csv"
+    mocker.patch("codemie.rest_api.routers.files.FileObject.from_encoded_url", return_value=mock_fo)
+
+    mock_conv = mocker.Mock()
+    mock_conv.history = [GeneratedMessage(role=ChatRole.ASSISTANT, message="done", thoughts=[thought])]
+    mock_shared = mocker.Mock()
+    mock_shared.conversation_id = "conv-1"
+    mock_shared.shared_by_user_id = "alice_user_id"
+    mocker.patch(
+        "codemie.service.file_service.download_rules.SharedConversation.get_by_fields", return_value=mock_shared
+    )
+    mocker.patch("codemie.service.file_service.download_rules.Conversation.find_by_id", return_value=mock_conv)
+    mocker.patch("codemie.rest_api.routers.files._workspace_repo.get_by_id_for_user", return_value=None)
+    mocker.patch("codemie.rest_api.routers.files._workspace_repo.get_by_conversation_for_user", return_value=None)
+    mocker.patch("codemie.rest_api.routers.files._workspace_repo.find_by_blob", return_value=None)
+
+    mock_file_result = mocker.Mock()
+    mock_file_result.content = b"a,b"
+    mock_file_result.mime_type = "text/csv"
+    mock_file_result.name = "report.csv"
+    mock_repo = mocker.Mock()
+    mock_repo.read_file.return_value = mock_file_result
+    mocker.patch("codemie.rest_api.routers.files.FileRepositoryFactory.get_current_repository", return_value=mock_repo)
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as ac:
+        return await ac.get(f"/v1/files/{file_token}?share_token=my-share-tok")
+
+
+# Test #9b: 404 — thoughts are not scanned, so a link that exists only in a persisted thought has no grant
+@pytest.mark.anyio
+async def test_read_file_share_denied_for_thought_message_only(mocker, authenticated_user):
+    from codemie.chains.base import Thought
+
+    token = "thought_only_token"
+    thought = Thought(id="t1", message=f"[Download](sandbox:/v1/files/{token})")
+
+    response = await _share_recipient_download(mocker, token, thought)
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
+# Test #9c: 404 — a token only in a thought's input_text is not a link the recipient was shown
+@pytest.mark.anyio
+async def test_read_file_share_denied_for_thought_input_text_only(mocker, authenticated_user):
+    from codemie.chains.base import Thought
+
+    token = "input_only_token"
+    thought = Thought(id="t1", input_text=f"sandbox:/v1/files/{token}", message="ok")
+
+    response = await _share_recipient_download(mocker, token, thought)
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
 
 
 # Test #11: 200 — workspace blob where Rule D misses but Rule E hits

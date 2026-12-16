@@ -75,6 +75,9 @@ class MetricName(str, Enum):
     BUDGET_SOFT_LIMIT_WARNING = "codemie_llm_soft_budget_limit"
     BUDGET_HARD_LIMIT_VIOLATION = "codemie_llm_hard_budget_limit"
 
+    # Hosted applications: a viewer opened an app (log-only event, no OTel instrument)
+    HOSTED_APPLICATION_OPEN_TOTAL = "hosted_application_open_total"
+
     # CLI metrics
     CLI_SESSION_TOTAL = "codemie_cli_session_total"  # Session lifecycle metric (start/end)
     CLI_TOOL_USAGE_TOTAL = "codemie_cli_tool_usage_total"  # New CLI session metric with tool usage tracking
@@ -104,6 +107,9 @@ class MetricName(str, Enum):
 
     # Routing metrics
     ROUTING_CALL_USAGE = "routing_call_usage"
+
+    # Headroom metrics
+    HEADROOM_COMPACTION_USAGE = "headroom_compaction_usage"
 
     @classmethod
     def to_list(cls, *metrics: MetricName) -> list[str]:
@@ -182,6 +188,7 @@ MetricName.ACTIVITY_METRICS = [
     MetricName.CLI_LLM_USAGE_TOTAL,  # Token/cost data from LiteLLM proxy
     MetricName.WORKFLOW_EXECUTION_TOTAL,
     MetricName.DATASOURCE_TOKENS_USAGE,
+    MetricName.HOSTED_APPLICATION_OPEN_TOTAL,
 ]
 
 # Platform metrics - cost-bearing non-CLI metrics (conversation, workflow, datasource, generators, tools).

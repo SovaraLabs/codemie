@@ -20,8 +20,8 @@ import uuid
 
 from codemie.core.constants import MermaidContentType
 from codemie.service.file_service.mermaid_service import MermaidService
+from codemie.service.mcp.access_control import UnavailableLink
 from typing import List, Callable, Any
-from typing import Optional
 
 from langchain_core.messages import HumanMessage
 from langchain_core.runnables import RunnableConfig
@@ -39,11 +39,21 @@ from codemie.chains.base import (
     StreamedGenerationResult,
     Thought,
 )
+from codemie.core.dependecies import scoped_llm_context
 from codemie.configs import logger, config
 from codemie.configs.customer_config import customer_config
+from codemie.enterprise.langfuse.dependencies import with_langfuse_cost_callback
 from codemie.enterprise.observability import get_observability_provider
 from codemie.core.exceptions import InterruptedException
-from codemie.workflows.exceptions import FeatureDisabledError, IteratorInputNotFoundError
+from codemie.workflows.exceptions import CONTRACT_FAILURE_TYPES, FeatureDisabledError, IteratorInputNotFoundError
+from codemie.workflows.iteration_routing import (
+    hide_empty_iteration_hops,
+    is_per_item_state,
+    resolve_empty_hops,
+    route_empty_iteration,
+    safe_resolve_post_chain_target,
+)
+from codemie.workflows.runtime_contracts import RuntimeContractChecker
 from codemie.core.otel_tracing import get_otel_context_for_thread, propagated_span, record_exception_on_span
 from codemie.core.thought_queue import ThoughtQueue
 from codemie.core.thread import MessageQueue
@@ -63,8 +73,10 @@ from codemie.service.spend.traffic_class import TrafficOrigin
 from codemie.service.workflow_execution import WorkflowExecutionService, ThoughtConsumer
 from codemie.service.workflow_service import WorkflowService
 from codemie.workflows.callbacks.graph_callback import LanggraphNodeCallback
+from codemie.workflows.validation.line_lookup import ValidationSourceContext
 from codemie.workflows.constants import (
     CONTEXT_STORE_VARIABLE,
+    FILE_NAMES_CONTEXT_KEY,
     FIRST_STATE_IN_ITERATION,
     ITER_SOURCE,
     ITERATION_NODE_NUMBER_KEY,
@@ -85,6 +97,7 @@ from codemie.workflows.constants import (
     WorkflowErrorType,
 )
 from codemie.workflows.checkpoint_saver import CheckpointSaver
+from codemie.workflows.context_rules import StateNodeType, iteration_branch_context, state_node_type
 from codemie.workflows.models import AgentMessages
 from codemie.workflows.nodes import BaseNode, AgentNode, ToolNode, ResultFinalizerNode, SummarizeConversationCommandNode
 from codemie.workflows.nodes.node_slot import NodeSlot
@@ -99,6 +112,7 @@ from codemie.workflows.utils import (
     get_context_store_from_state_schema,
     serialize_state,
     check_state_size,
+    workflow_headroom_override,
 )
 from codemie.workflows.validation import (
     WorkflowExecutionParsingError,
@@ -108,10 +122,17 @@ from codemie.workflows.validation import (
     WorkflowConfigResourcesValidationError,
     validate_workflow_config_resources_availability,
     PydanticErrorTransformer,
+    link_workflow_contracts,
+    build_contract_rejection,
+    contract_line_finder,
 )
+from codemie.workflows.contracts.models import ContractLinkReport
+from codemie.workflows.validation.tool_schemas import SaveTimeToolSchemaResolver
 from codemie.workflows.utils.json_utils import UnwrappingJsonPointerEvaluator
 from codemie.configs.pyroscope_config import pyroscope_profile
 
+# Returned by on_workflow_start when a resume must not run the graph (execution ABORTED or missing).
+_SKIP_RUN = object()
 
 _SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
     {
@@ -127,7 +148,9 @@ _SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
 
 class WorkflowExecutor:
     INTERRUPT_CONFIRMATION_MSG = "**Workflow is stopped, waiting for confirmation to continue** <br>"
-    workflow_execution_config: Optional[WorkflowExecution] = None
+    workflow_execution_config: WorkflowExecution | None = None
+    # True when the run failed a runtime contract check; a parent sub-workflow node reads it to skip its retries.
+    contract_failure: bool = False
 
     @classmethod
     def create_executor(
@@ -137,14 +160,14 @@ class WorkflowExecutor:
         user: User,
         resume_execution: bool = False,
         execution_id: str = None,
-        file_names: Optional[list[str]] = None,
+        file_names: list[str] | None = None,
         request_headers: dict[str, str] | None = None,
-        thought_queue: Optional[MessageQueue] = None,
-        session_id: Optional[str] = None,
-        disable_cache: Optional[bool] = False,
-        tags: Optional[list[str]] = None,
+        thought_queue: MessageQueue | None = None,
+        session_id: str | None = None,
+        disable_cache: bool | None = False,
+        tags: list[str] | None = None,
         delete_on_completion: bool = False,
-        compiled_graph: Optional[CompiledStateGraph] = None,
+        compiled_graph: CompiledStateGraph | None = None,
     ):
         """
         Create a workflow executor with the specified configuration.
@@ -223,20 +246,69 @@ class WorkflowExecutor:
         raise ValueError(string_error)
 
     @staticmethod
-    def validate_workflow(workflow_config: WorkflowConfig, user: User, error_format: str = "string"):
+    def validate_workflow(
+        workflow_config: WorkflowConfig,
+        user: User,
+        error_format: str = "string",
+        unavailable_mcp: list[UnavailableLink] | None = None,
+    ):
         """
-        Validate workflow configuration.
+        Validate workflow configuration and return the compiled graph.
+
+        Same stages as `validate_workflow_with_report` with the contract linker off. Use that method when the
+        caller needs the linker or its report.
 
         Args:
             workflow_config: The workflow configuration to validate
             user: The user performing the validation
             error_format: Error format - "string" (default, HTML <br> tags) or "json" (structured dict)
+            unavailable_mcp: Unavailable MCP catalogue links found by the caller; reported with the other
+                resource problems
 
         Raises:
             ValueError: With either string message (error_format="string") or dict (error_format="json")
         """
+        return WorkflowExecutor.validate_workflow_with_report(
+            workflow_config, user, error_format, unavailable_mcp=unavailable_mcp
+        )[0]
+
+    @staticmethod
+    def validate_workflow_with_report(  # noqa: PLR0913 - options of the single validation entry point; a parameter object would add indirection without clarity
+        workflow_config: WorkflowConfig,
+        user: User,
+        error_format: str = "string",
+        link_contracts: bool = False,
+        source_context: ValidationSourceContext | None = None,
+        unavailable_mcp: list[UnavailableLink] | None = None,
+    ) -> tuple[CompiledStateGraph, ContractLinkReport]:
+        """
+        Validate workflow configuration; the single stage sequence behind every validation entry point.
+
+        Stages: YAML and schema, parse, states present, resource availability, graph compile and, when
+        `link_contracts` is set, the contract linker. With the flag off no analysis runs and the report is empty
+        (`status` is `NOT_RUN`). The report is created per call and never kept anywhere.
+
+        Args:
+            workflow_config: The workflow configuration to validate
+            user: The user performing the validation
+            error_format: Error format - "string" (default, HTML <br> tags) or "json" (structured dict)
+            link_contracts: Run the contract linker after the graph compiled (default off)
+            unavailable_mcp: Unavailable MCP catalogue links found by the caller; reported with the other
+                resource problems
+
+        Returns:
+            The compiled graph and the contract report.
+
+        Raises:
+            ValueError: With either string message (error_format="string") or dict (error_format="json"). Contract
+                errors are collected into one error of type `contract_validation`.
+        """
+        source_context = source_context or ValidationSourceContext()
         try:
-            validate_workflow_execution_config_yaml(workflow_config.yaml_config)
+            # Validate the normalised text, but report lines of the client's own (comments and blank lines survive)
+            validate_workflow_execution_config_yaml(
+                workflow_config.yaml_config, getattr(workflow_config, "_source_yaml_config", None), source_context
+            )
         except WorkflowExecutionParsingError as e:
             error_dict = e.to_dict()
             WorkflowExecutor._raise_validation_error(
@@ -277,8 +349,16 @@ class WorkflowExecutor:
                 STATE_MISSING_ERR,
             )
 
+        # The resolver is created before the resource stage as a recorder of static MCP tool schemas; its lookup is
+        # enabled only after the stage returned without raising, and before that it answers UNKNOWN (EPMCDME-16503).
+        resolver = SaveTimeToolSchemaResolver() if link_contracts else None
         try:
-            validate_workflow_config_resources_availability(workflow_config, user)
+            validate_workflow_config_resources_availability(
+                workflow_config,
+                user,
+                schema_sink=resolver.record_mcp_args_schema if resolver else None,
+                unavailable_mcp=unavailable_mcp,
+            )
         except WorkflowConfigResourcesValidationError as e:
             error_dict = e.to_dict()
             # error_dict already has proper 'message' field from new format
@@ -288,12 +368,25 @@ class WorkflowExecutor:
             )
             WorkflowExecutor._raise_validation_error(error_format, error_dict, string_error)
 
-        return WorkflowExecutor.create_executor(
+        graph = WorkflowExecutor.create_executor(
             workflow_config=workflow_config,
             user_input="Validate graph. No actions required",
             user=user,
             execution_id=str(uuid.uuid4()),
         )._init_workflow()
+
+        if not link_contracts:
+            return graph, ContractLinkReport()
+
+        resolver.enable_lookup()
+        report = link_workflow_contracts(
+            workflow_config, resolver=resolver, document=source_context.source(workflow_config.yaml_config).parsed
+        )
+        if report.blocking_records():
+            contract_error = build_contract_rejection(report, contract_line_finder(workflow_config, source_context))
+            json_error, string_error = contract_error
+            WorkflowExecutor._raise_validation_error(error_format, json_error, string_error)
+        return graph, report
 
     @staticmethod
     def validate_workflow_and_draw(workflow_config: WorkflowConfig, user: User, error_format: str = "string"):
@@ -301,6 +394,7 @@ class WorkflowExecutor:
 
         try:
             graph = workflow.get_graph()
+            hide_empty_iteration_hops(graph)
             # Remove edges pointing to themselves,
             # they are for technical purposes and should not be in the graph diagram
             graph.edges = [edge for edge in graph.edges if edge.source != edge.target]
@@ -332,15 +426,15 @@ class WorkflowExecutor:
         user_input: str | None,
         user: User,
         thought_queue: MessageQueue = None,
-        file_names: Optional[list[str]] = None,
+        file_names: list[str] | None = None,
         resume_execution: bool = False,
         execution_id: str = None,
         request_headers: dict[str, str] | None = None,
-        session_id: Optional[str] = None,
-        disable_cache: Optional[bool] = False,
-        tags: Optional[list[str]] = None,
+        session_id: str | None = None,
+        disable_cache: bool | None = False,
+        tags: list[str] | None = None,
         delete_on_completion: bool = False,
-        compiled_graph: Optional[CompiledStateGraph] = None,
+        compiled_graph: CompiledStateGraph | None = None,
     ):
         self.workflow_config = workflow_config
         self.user_input = user_input
@@ -359,6 +453,7 @@ class WorkflowExecutor:
             user=user,
             thought_queue=thought_queue,
         )
+        self.workflow_execution_service.runtime_contract_checker = RuntimeContractChecker(workflow_config, execution_id)
         self.graph_callback = LanggraphNodeCallback(
             self.thought_queue,
             author=ThoughtAuthorType.Agent,
@@ -446,6 +541,7 @@ class WorkflowExecutor:
                     self.workflow_config,
                     node_name=SUMMARIZE_MEMORY_NODE,
                     execution_id=self.execution_id,
+                    user=self.user,
                 )
             )
             logger.info(
@@ -466,6 +562,7 @@ class WorkflowExecutor:
                         workflow_config=self.workflow_config,
                         execution_id=self.execution_id,
                         node_name=RESULT_FINALIZER_NODE,
+                        user=self.user,
                     )
                 )
 
@@ -574,6 +671,7 @@ class WorkflowExecutor:
                 self.workflow_config,
                 node_name=SUMMARIZE_MEMORY_NODE,
                 execution_id=self.execution_id,
+                user=self.user,
             ),
         )
         if workflow_config.enable_summarization_node:
@@ -587,6 +685,7 @@ class WorkflowExecutor:
                     workflow_config=self.workflow_config,
                     execution_id=self.execution_id,
                     node_name=RESULT_FINALIZER_NODE,
+                    user=self.user,
                 ),
             )
 
@@ -614,17 +713,18 @@ class WorkflowExecutor:
         )
 
         retry_policy = workflow_config.get_effective_retry_policy(state=state)
+        node_type = state_node_type(state)
 
-        if state.assistant_id:
+        if node_type is StateNodeType.AGENT:
             node = self.init_agent_node(state, map_states)
             workflow.add_node(state.id, node, retry=retry_policy, defer=is_convergence_node)
-        elif state.custom_node_id:
+        elif node_type is StateNodeType.CUSTOM:
             node = self.init_custom_node(state)
             workflow.add_node(state.id, node, retry=retry_policy, defer=is_convergence_node)
-        elif state.tool_id:
+        elif node_type is StateNodeType.TOOL:
             node = self.init_tool_node(state, map_states)
             workflow.add_node(state.id, node, retry=retry_policy, defer=is_convergence_node)
-        elif state.workflow_id:
+        elif node_type is StateNodeType.SUB_WORKFLOW:
             if not customer_config.is_feature_enabled("subWorkflow"):
                 raise FeatureDisabledError(
                     f"Sub-workflow node '{state.id}' is disabled. "
@@ -673,28 +773,33 @@ class WorkflowExecutor:
                         custom_node=node,
                         workflow_state=state,
                         execution_id=self.execution_id,
+                        user=self.user,
                     )
                     return instance
 
         raise ImportError(f"{node.custom_node_id} class not found in {package_name} package")
 
     def initialize_assistant(self, assistant: WorkflowAssistant, workflow_state: WorkflowState = None) -> AIToolsAgent:
-        return initialize_assistant(
-            workflow_assistant=assistant,
-            workflow_state=workflow_state,
-            user_input=self.user_input,
-            user=self.user,
-            options=AssistantExecutionOptions(
-                file_names=self.file_names,
-                thought_queue=self.thought_queue,
-                resume_execution=self.resume_execution,
-                execution_id=self.execution_id,
-                project_name=self.workflow_config.project,
-                is_global=self.workflow_config.is_global,
-                request_headers=self.request_headers,
-                disable_cache=self.disable_cache,
-            ),
-        )
+        # Members are built while the graph is assembled, before the supervisor builds its own model:
+        # keep the workflow's billing context instead of the last member's (EPMCDME-16625).
+        with scoped_llm_context():
+            return initialize_assistant(
+                workflow_assistant=assistant,
+                workflow_state=workflow_state,
+                user_input=self.user_input,
+                user=self.user,
+                options=AssistantExecutionOptions(
+                    file_names=self.file_names,
+                    thought_queue=self.thought_queue,
+                    resume_execution=self.resume_execution,
+                    execution_id=self.execution_id,
+                    project_name=self.workflow_config.project,
+                    is_global=self.workflow_config.is_global,
+                    request_headers=self.request_headers,
+                    disable_cache=self.disable_cache,
+                    headroom_workflow=workflow_headroom_override(self.workflow_config),
+                ),
+            )
 
     @classmethod
     def get_iterable_items_by_pointer(cls, source: Any, pointer: str):
@@ -725,14 +830,23 @@ class WorkflowExecutor:
         For first-level parallelization a copy is made, filtered by include_in_iterator_context.
         ["*"] (default) copies the entire store; any other list whitelists specific keys.
         """
-        if is_in_iteration:
-            return context_store
-        include_keys = workflow_state.next.include_in_iterator_context
-        if include_keys == ["*"]:
-            return {**context_store}
-        return {k: v for k, v in context_store.items() if k in include_keys}
+        return iteration_branch_context(
+            context_store, workflow_state.next.include_in_iterator_context, nested=is_in_iteration
+        )
 
-    def continue_iteration(self, state_schema: dict[str, Any], workflow_state: WorkflowState) -> Send:
+    def _route_empty_items(self, workflow_state: WorkflowState) -> list[Send] | str:
+        """Route an iterator whose list resolved empty: end the branch quietly, continue, or fail."""
+        if workflow_state.finish_iteration:
+            # Terminal per-item branch: an empty result ends the branch quietly, as before next.on_empty.
+            return []
+        return route_empty_iteration(
+            self.workflow_config.states,
+            workflow_state,
+            self.workflow_config.enable_summarization_node,
+            inner_iterator=is_per_item_state(self.workflow_config.states, workflow_state.id),
+        )
+
+    def continue_iteration(self, state_schema: dict[str, Any], workflow_state: WorkflowState) -> list[Send] | str:
         messages = get_messages_from_state_schema(state_schema=state_schema)
         context_store = get_context_store_from_state_schema(state_schema=state_schema)
         iter_key = workflow_state.next.iter_key
@@ -762,14 +876,17 @@ class WorkflowExecutor:
         if not isinstance(items_to_process, list):
             raise ValueError(f"Expected list of items to process in {iter_key}. Got: {items_to_process}")
 
+        # Detect nested iteration: if ITERATION_NODE_NUMBER_KEY exists, we're already in a parallel branch
+        is_in_iteration = iter_number is not None and iter_number > 0
+
+        if not items_to_process:
+            return self._route_empty_items(workflow_state)
+
         logger.debug(
             f"Continue iteration. SendToNode: {send_to_node}. "
             f"IterKey: {iter_key}. "
             f"{iter_number} of {total_iterations}. "
         )
-
-        # Detect nested iteration: if ITERATION_NODE_NUMBER_KEY exists, we're already in a parallel branch
-        is_in_iteration = iter_number is not None and iter_number > 0
 
         # Preserve outer counters so inner branches can reference both depth levels
         outer_iter_number = iter_number if is_in_iteration else None
@@ -824,6 +941,13 @@ class WorkflowExecutor:
         target = get_final_state(transition.next.state_id, enable_summarization_node)
         transition_nodes = {target: target, source: source}
         if transition.next.iter_key:
+            empty_target = safe_resolve_post_chain_target(
+                self.workflow_config.states, transition, enable_summarization_node
+            )
+            if empty_target:
+                transition_nodes[empty_target] = empty_target
+            if is_per_item_state(self.workflow_config.states, transition.id):
+                transition_nodes.update(self._add_empty_iteration_hops(workflow, transition, enable_summarization_node))
             workflow.add_conditional_edges(
                 source,
                 lambda state, _self=self, _transition=transition: _self.continue_iteration(state, _transition),
@@ -837,6 +961,23 @@ class WorkflowExecutor:
                 ),
                 transition_nodes,
             )
+
+    def _add_empty_iteration_hops(
+        self, workflow: StateGraph, transition: WorkflowState, enable_summarization_node: bool
+    ) -> dict[str, str]:
+        """Add the pass-through nodes an empty inner list follows to the state after the iteration chain.
+
+        Returns the entry node as a conditional-edge target, or nothing when the chain has no static target
+        (the empty list then raises at run time).
+        """
+        resolved = resolve_empty_hops(self.workflow_config.states, transition, enable_summarization_node)
+        if resolved is None:
+            return {}
+        hops, target = resolved
+        for hop, following in zip(hops, [*hops[1:], target], strict=True):
+            workflow.add_node(hop, lambda _state: {})
+            workflow.add_edge(hop, following)
+        return {hops[0]: hops[0]}
 
     def _handle_multiple_states(self, workflow: StateGraph, transition, enable_summarization_node: bool):
         targets = [get_final_state(next_state, enable_summarization_node) for next_state in transition.next.state_ids]
@@ -985,25 +1126,6 @@ class WorkflowExecutor:
 
         set_current_workflow_id(self.workflow_config.id if self.workflow_config else None)
 
-        if self.user:
-            from codemie.configs.logger import set_logging_info
-
-            username = self.user.username or self.user.id
-            set_logging_info(
-                uuid=self.execution_id, user_id=self.user.id, conversation_id=self.execution_id, username=username
-            )
-
-            # # Set LiteLLM context with user's credentials for workflow execution
-            # # This ensures all LLM invocations in workflow nodes use the user's LiteLLM key
-            from codemie.service.llm_service.utils import set_llm_context
-
-            set_llm_context(self.workflow_config, None, self.user)
-
-            logger.debug(
-                f"Set user context for workflow execution: username={username}, "
-                f"execution_id={self.execution_id}, project={self.workflow_config.project}"
-            )
-
         # Every model this run builds is created on this thread, so the origin belongs here too.
         # Unlike set_current_workflow_id above, which overwrites and is cleared to None, the origin
         # is restored from a token: a sub-workflow re-enters this method on the parent's thread, and
@@ -1027,11 +1149,14 @@ class WorkflowExecutor:
                     "codemie.user_id": str(self.user.id) if self.user else "",
                 },
             ):
-                consumer_future = self._start_thought_consumer_if_enabled(enable_verbose_consumer)
-                graph_config = self._build_graph_config()
+                consumer_future = None
                 chunks_collector = []
                 workflow_succeeded = False
                 try:
+                    # Inside the try so a setup failure ends the run FAILED instead of leaving it IN_PROGRESS.
+                    self._set_user_run_context()
+                    consumer_future = self._start_thought_consumer_if_enabled(enable_verbose_consumer)
+                    graph_config = self._build_graph_config()
                     self._run_workflow_execution(graph_config, chunks_collector)
                     workflow_succeeded = True
                 except InterruptedException as e:
@@ -1056,6 +1181,28 @@ class WorkflowExecutor:
             set_current_user(None)
             set_current_workflow_id(None)
             reset_origin(origin_token)
+
+    def _set_user_run_context(self) -> None:
+        """Bind the user's logging and LiteLLM context (budget attribution may hit the DB) to this thread."""
+        if not self.user:
+            return
+        from codemie.configs.logger import set_logging_info
+
+        username = self.user.username or self.user.id
+        set_logging_info(
+            uuid=self.execution_id, user_id=self.user.id, conversation_id=self.execution_id, username=username
+        )
+
+        # Set LiteLLM context with user's credentials for workflow execution
+        # This ensures all LLM invocations in workflow nodes use the user's LiteLLM key
+        from codemie.service.llm_service.utils import set_llm_context
+
+        set_llm_context(self.workflow_config, None, self.user)
+
+        logger.debug(
+            f"Set user context for workflow execution: username={username}, "
+            f"execution_id={self.execution_id}, project={self.workflow_config.project}"
+        )
 
     def _start_thought_consumer_if_enabled(self, enable_verbose_consumer: bool):
         """Start ThoughtConsumer for database persistence if enabled."""
@@ -1086,10 +1233,10 @@ class WorkflowExecutor:
         provider = get_observability_provider()
 
         if handler := provider.get_callback_handler():
-            if isinstance(handler, list):
-                graph_config["callbacks"].extend(handler)
-            else:
-                graph_config["callbacks"].append(handler)
+            handlers = list(handler) if isinstance(handler, list) else [handler]
+            # The graph config is shared by all nodes; the callback prices each node's own model
+            # captured at on_chat_model_start, so no single llm_model is passed here.
+            graph_config["callbacks"].extend(with_langfuse_cost_callback(handlers, None))
 
         if provider.is_enabled():
             # Create trace context for workflow trace unification
@@ -1132,6 +1279,8 @@ class WorkflowExecutor:
     def _run_workflow_execution(self, graph_config: RunnableConfig, chunks_collector: list):
         """Execute the workflow and collect output chunks."""
         inputs = self.on_workflow_start()
+        if inputs is _SKIP_RUN:
+            return
         if self._compiled_graph is not None:
             self._inject_user_context(self._compiled_graph)
             workflow = self._compiled_graph
@@ -1210,7 +1359,7 @@ class WorkflowExecutor:
         if self.file_names:
             from codemie_tools.base.file_object import FileObject
 
-            initial_context["file_names"] = [FileObject.from_encoded_url(fn).name for fn in self.file_names]
+            initial_context[FILE_NAMES_CONTEXT_KEY] = [FileObject.from_encoded_url(fn).name for fn in self.file_names]
         if self.request_headers:
             safe_headers = {
                 k: v.replace("\r", "").replace("\n", "")
@@ -1221,8 +1370,12 @@ class WorkflowExecutor:
                 initial_context[PROPAGATED_HEADERS_CONTEXT_KEY] = safe_headers
         if self.resume_execution and self.execution_id:
             inputs = None  # None means langchain will use the last checkpoint
+            # Idempotent and ABORTED-preserving: the resume endpoint may have already set IN_PROGRESS.
+            if self.workflow_execution_service.start_progress() is None:
+                # ABORTED or missing: running the graph would spend tokens with no terminal status recorded.
+                logger.warning(f"Execution {self.execution_id} is aborted or missing; resume does not run the graph")
+                return _SKIP_RUN
             self.workflow_execution_config = WorkflowService.find_workflow_execution_by_id(self.execution_id)
-            self.workflow_execution_config.start_progress()
             self.workflow_execution_service.resume_states()
         elif self.execution_id:
             # If the execution already present (normal flow from the frontend)
@@ -1250,7 +1403,7 @@ class WorkflowExecutor:
         message: str,
         interrupted_state: str,
         chunks_collector: List[str],
-        checkpoint_state: Optional[dict] = None,
+        checkpoint_state: dict | None = None,
     ) -> None:
         """Handle when workflow was interrupted by user"""
         self.workflow_execution_service.interrupt(interrupted_state, checkpoint_state)
@@ -1261,6 +1414,7 @@ class WorkflowExecutor:
 
     def _handle_task_exception(self, e: Exception, chunks_collector: List[str]) -> None:
         """Handle when an exception is raised during the workflow execution"""
+        self.contract_failure = isinstance(getattr(e, "original_exc", None) or e, CONTRACT_FAILURE_TYPES)
         stacktrace = traceback.format_exc()
         exception_type = type(e).__name__
         error_message = str(e)

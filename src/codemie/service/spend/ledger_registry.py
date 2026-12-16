@@ -40,11 +40,14 @@ from codemie.service.spend.coverage import LedgerCoverage, SpendDimension, Spend
 from codemie.service.spend.ledger import (
     AccessScope,
     BudgetHolder,
+    CliSpendRow,
     ComposedScope,
+    CopyMark,
     DimensionScope,
     ReportFilter,
     RequestCost,
     SpendLedger,
+    UsageSoFar,
     bucket_starts,
 )
 from codemie.service.spend.routing import LLMCallClass, uses_litellm
@@ -219,6 +222,17 @@ class _NoopSpendLedger:
         # see consumed_for_holder.
         return {traffic_class: SpendResult.no_figure(period) for traffic_class in TrafficClass}
 
+    async def cli_attribution_rows(
+        self,
+        period: TimeRange,
+        *,
+        access: AccessScope | None,
+        known_repositories: tuple[str, ...] = (),
+    ) -> tuple[CliSpendRow, ...] | None:
+        """Report unavailable for every request accepted by the ledger protocol."""
+        del period, access, known_repositories
+        return None
+
     async def aggregate_by_spend_group(
         self,
         period: TimeRange,
@@ -294,6 +308,14 @@ class _NoopSpendLedger:
 
     async def costs_for_requests(self, request_ids: Sequence[str]) -> dict[str, RequestCost]:
         return dict.fromkeys(request_ids, RequestCost.unavailable())
+
+    # SpendLedger Protocol: async without await, signature fixed by the Protocol it implements
+    async def copied_through(self) -> CopyMark | None:  # NOSONAR(S7503)
+        return None
+
+    # SpendLedger Protocol: async without await, signature fixed by the Protocol it implements
+    async def usage_so_far(self, request_ids: Sequence[str]) -> dict[str, UsageSoFar]:  # NOSONAR(S7503)
+        return dict.fromkeys(request_ids, UsageSoFar.unavailable())
 
     async def request_count(
         self,

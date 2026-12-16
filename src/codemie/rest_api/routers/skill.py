@@ -52,6 +52,7 @@ from codemie.service.skill_bundle_seed_policy import SeedLimits
 from codemie.rest_api.models.assistant import AssistantListResponse
 from codemie.rest_api.models.assistant_generator import RefineGeneratorResponse
 from codemie.rest_api.models.skill_generator import SkillGeneratorRequest, SkillGeneratorResponse, SkillRefineRequest
+from codemie.rest_api.routers.assistant._model_selection import validate_model_selection
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 from codemie.rest_api.models.usage.assistant_user_interaction import ReactionType
@@ -59,7 +60,8 @@ from codemie.service.skill_service import SkillService
 from codemie.service.skill_generator_service import SkillGeneratorService
 from codemie.service.skill_user_interaction_service import skill_user_interaction_service
 from codemie.core.models import BaseResponse, CreatedByUser
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ServiceAccountBudgetError
+from codemie.rest_api.routers.utils import normalize_mcp_config_ids_or_400
 
 router = APIRouter(
     tags=["Skills"],
@@ -237,6 +239,9 @@ def list_skills(
     - categories: Filter by categories (array of category values)
     - search: Search by skill name (case-insensitive)
     - created_by: Filter by creator user name
+    - mcp_config_ids: Only skills using (enabled, custom copies included) any of these MCP catalog
+      entries (array of strings, at most 400); unknown ids match nothing; an empty array or an absent value
+      means no filter. It only narrows the list, visibility rules do not change.
 
     Supports sorting via 'sort_by' parameter:
     - assistants_count: Sort by number of assistants using the skill (descending)
@@ -269,6 +274,8 @@ def list_skills(
     categories_str = parsed_filters.get("categories")
     search_query = parsed_filters.get("search")
     created_by = parsed_filters.get("created_by")
+    # 400 on a bad shape; None (absent or empty list) = no filter
+    mcp_config_ids = normalize_mcp_config_ids_or_400(parsed_filters.get("mcp_config_ids"))
 
     # Parse scope filter (handles project, marketplace, exclusions)
     project, marketplace_filter, derived_visibility = _parse_scope_filter(scope_value, user)
@@ -319,6 +326,7 @@ def list_skills(
         assistant_id=assistant_id,
         marketplace_filter=marketplace_filter,
         sort_by=sort_by,
+        mcp_config_ids=mcp_config_ids,
     )
 
 
@@ -778,6 +786,7 @@ def generate_skill(raw_request: Request, request: SkillGeneratorRequest, user: U
     from codemie.configs.logger import set_logging_info
     from codemie.service.llm_service.utils import set_llm_context
 
+    validate_model_selection(request.llm_model)
     request_id = raw_request.state.uuid
     set_logging_info(uuid=request_id, user_id=user.id, username=user.username)
     set_llm_context(None, user.current_project, user)
@@ -806,6 +815,7 @@ def refine_skill(raw_request: Request, request: SkillRefineRequest, user: User =
     from codemie.configs.logger import set_logging_info
     from codemie.service.llm_service.utils import set_llm_context
 
+    validate_model_selection(request.llm_model)
     request_id = raw_request.state.uuid
     set_logging_info(uuid=request_id, user_id=user.id, username=user.username)
     set_llm_context(None, user.current_project, user)
@@ -838,6 +848,7 @@ def generate_skill_instructions(
     Returns comprehensive instructions in Anthropic Claude-compatible format.
     Automatically refines existing instructions if provided.
     """
+    validate_model_selection(request.llm_model)
     try:
         request_id = raw_request.state.uuid
 
@@ -861,6 +872,8 @@ def generate_skill_instructions(
 
         return result
 
+    except ServiceAccountBudgetError:
+        raise
     except Exception as e:
         from codemie.configs import logger
 

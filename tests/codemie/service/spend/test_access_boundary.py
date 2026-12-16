@@ -136,6 +136,7 @@ class _StubSpendLogsRepository:
         self.holder_batch_access: object = _UNSET
         self.holder_batch_filter: object = _UNSET
         self.project_residue_access: object = _UNSET
+        self.project_residue_reads: list[tuple[TimeRange, AccessScope | None]] = []
 
     async def sum_for_dimension_values(
         self, session, period, dimension, ids_by_value, access=_UNSET, report_filter=_UNSET
@@ -159,6 +160,7 @@ class _StubSpendLogsRepository:
 
     async def project_dimension_residue(self, session, sub_range, access=_UNSET):
         self.project_residue_access = access
+        self.project_residue_reads.append((sub_range, access))
         # A non-zero row count so the portion is actually built, which is what reads the argument.
         return Decimal("2"), 3
 
@@ -294,7 +296,9 @@ class TestTheDefaultLedgerNarrowsItsElasticsearchQuery:
         query must be exactly what the scope itself produces."""
         clauses = self._read(ALICE_SCOPE).filter_clauses()
         expected = ALICE_SCOPE.elasticsearch_filter(
-            user_id_field="attributes.user_id.keyword", project_field="attributes.project.keyword"
+            user_id_field="attributes.user_id.keyword",
+            project_field="attributes.project.keyword",
+            fallback_kind_field="attributes.budget_fallback_kind.keyword",
         )
         assert expected in clauses
 
@@ -316,11 +320,24 @@ class TestTheDefaultLedgerNarrowsItsElasticsearchQuery:
     def test_a_read_with_no_caller_adds_no_clause_either(self) -> None:
         assert not [clause for clause in self._read(None).filter_clauses() if "bool" in clause]
 
-    def test_a_caller_with_no_accessible_project_matches_nothing_rather_than_everything(self) -> None:
+    def test_a_caller_with_no_accessible_project_matches_only_their_own_personally_paid_calls(self) -> None:
         clauses = self._read(NO_PROJECTS_SCOPE).filter_clauses()
         boundary = next(clause for clause in clauses if "bool" in clause)
-        assert boundary["bool"]["should"] == []
-        assert boundary["bool"]["minimum_should_match"] == 0
+        assert boundary == {
+            "bool": {
+                "should": [
+                    {
+                        "bool": {
+                            "must": [
+                                {"term": {"attributes.user_id.keyword": "carol"}},
+                                {"term": {"attributes.budget_fallback_kind.keyword": "personal"}},
+                            ]
+                        }
+                    }
+                ],
+                "minimum_should_match": 1,
+            }
+        }
 
     def test_the_holder_batch_beside_it_is_not_narrowed_by_a_leaked_default(self) -> None:
         """The two reads share one helper, and a boundary defaulted on in it would narrow a budget
@@ -521,6 +538,42 @@ class TestTheSpendLogsLedgerNarrowsTheHolderFigureAndItsResidue:
         assert repository.holder_batch_access is None
         assert repository.project_residue_access is None
 
+    @pytest.mark.asyncio
+    async def test_project_residue_is_cached_by_exact_window_and_access(self):
+        led, repository = _spend_logs_ledger()
+        shifted = TimeRange(PERIOD.start, PERIOD.end + timedelta(seconds=1))
+
+        first = await led.consumed_for_holder(PROJECT, PERIOD)
+        same = (await led.consumed_for_holders([PROJECT], PERIOD))[PROJECT]
+        await led.consumed_for_holder(PROJECT, shifted)
+        await led.consumed_for_holder(PROJECT, PERIOD, ALICE_SCOPE)
+
+        assert first == same
+        assert repository.project_residue_reads == [(PERIOD, None), (shifted, None), (PERIOD, ALICE_SCOPE)]
+
+    @pytest.mark.asyncio
+    async def test_matching_concurrent_budget_reads_share_one_cold_residue(self):
+        led, repository = _spend_logs_ledger()
+        started, release = asyncio.Event(), asyncio.Event()
+        original_read = repository.project_dimension_residue
+
+        async def blocked_read(session, period, access):
+            started.set()
+            await release.wait()
+            return await original_read(session, period, access)
+
+        with patch.object(repository, "project_dimension_residue", side_effect=blocked_read) as read:
+            single = asyncio.create_task(led.consumed_for_holder(PROJECT, PERIOD))
+            await started.wait()
+            batch = asyncio.create_task(led.consumed_for_holders([PROJECT], PERIOD))
+            scoped = asyncio.create_task(led.consumed_for_holder(PROJECT, PERIOD, ALICE_SCOPE))
+            await asyncio.sleep(0)
+            assert read.await_count == 2
+            release.set()
+            assert await single == (await batch)[PROJECT]
+            await scoped
+        assert repository.project_residue_reads == [(PERIOD, None), (PERIOD, ALICE_SCOPE)]
+
 
 class TestTheSpendLogsLedgerCarriesTheDashboardsFilterIntoTheHolderBatch:
     """The users- and projects-spending tables' money, filtered as their rows were.
@@ -576,13 +629,17 @@ class TestTheDefaultLedgerNarrowsItsHolderQueries:
         """Re-spelling the clause here is how the two halves come to disagree, so what lands in the
         query must be exactly what the scope itself produces."""
         expected = ALICE_SCOPE.elasticsearch_filter(
-            user_id_field="attributes.user_id.keyword", project_field="attributes.project.keyword"
+            user_id_field="attributes.user_id.keyword",
+            project_field="attributes.project.keyword",
+            fallback_kind_field="attributes.budget_fallback_kind.keyword",
         )
         assert expected in self._batch(ALICE_SCOPE).filter_clauses()
 
     def test_the_single_holder_query_carries_the_same_clause(self) -> None:
         expected = ALICE_SCOPE.elasticsearch_filter(
-            user_id_field="attributes.user_id.keyword", project_field="attributes.project.keyword"
+            user_id_field="attributes.user_id.keyword",
+            project_field="attributes.project.keyword",
+            fallback_kind_field="attributes.budget_fallback_kind.keyword",
         )
         assert expected in self._single(ALICE_SCOPE).filter_clauses()
 
@@ -602,10 +659,23 @@ class TestTheDefaultLedgerNarrowsItsHolderQueries:
         a read that merely forgot its boundary stays findable."""
         assert not [c for c in self._batch(None).filter_clauses() if "bool" in c]
 
-    def test_a_caller_with_no_accessible_project_matches_nothing_rather_than_everything(self) -> None:
+    def test_a_caller_with_no_accessible_project_matches_only_their_own_personally_paid_calls(self) -> None:
         boundary = next(c for c in self._batch(NO_PROJECTS_SCOPE).filter_clauses() if "bool" in c)
-        assert boundary["bool"]["should"] == []
-        assert boundary["bool"]["minimum_should_match"] == 0
+        assert boundary == {
+            "bool": {
+                "should": [
+                    {
+                        "bool": {
+                            "must": [
+                                {"term": {"attributes.user_id.keyword": "carol"}},
+                                {"term": {"attributes.budget_fallback_kind.keyword": "personal"}},
+                            ]
+                        }
+                    }
+                ],
+                "minimum_should_match": 1,
+            }
+        }
 
 
 # ---------------------------------------------------------------------------

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import re
 from types import SimpleNamespace
-from typing import Final
+from typing import Any, Final
 from uuid import UUID
 
 from sqlalchemy import func
@@ -26,7 +26,7 @@ from sqlmodel import Session, select
 from codemie.clients.postgres import get_session
 from codemie.configs.customer_config import customer_config
 from codemie.configs.logger import logger
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ModelNotSelectableError
 from codemie.core.models import Application
 from codemie.repository.application_repository import application_repository
 from codemie.repository.budget_repository import budget_repository
@@ -150,9 +150,20 @@ class ProjectService:
         CHARGEBACK_ATTRIBUTION_NO_COST_CENTER="Cost center attribution requires a linked, active cost center",
         # Allowed models validation
         ALLOWED_MODELS_EMPTY="At least one chat model is required in allowed_models",
+        ALLOWED_MODELS_NO_WEB_MODEL=(
+            "At least one model available on the web is required in allowed_models; "
+            "CLI-only models cannot be the project default"
+        ),
+        DEFAULT_MODEL_CLI_ONLY="default_model must be available on the web; CLI-only models cannot be the default",
         ALLOWED_MODELS_INVALID_MODEL="Invalid model identifier in allowed_models: {model}",
         ALLOWED_MODELS_UNAUTHORIZED="Only project admins and maintainers can update allowed models",
         DEFAULT_MODEL_REQUIRED_WITH_ALLOWED_MODELS="default_model is required when allowed_models is set",
+        DEFAULT_MODEL_NOT_AVAILABLE="default_model is not an available chat model: {model}",
+        NO_AVAILABLE_DEFAULT_MODEL="No enabled web-available model exists to use as the project default",
+        ALLOWED_MODEL_DISABLED=(
+            "Model '{model}' is disabled and cannot be added to allowed_models; choose an available model"
+        ),
+        DEFAULT_MODEL_DISABLED="default_model '{model}' is disabled; choose an available default model",
     )
 
     @classmethod
@@ -251,14 +262,26 @@ class ProjectService:
             create_kwargs["cli_analytics_enabled"] = cli_analytics_enabled
         project = application_repository.create(**create_kwargs)
 
-        # Initialize project-level model availability + default model
-        # so the UI shows a checked "DEFAULT" radio on first open.
-        models = llm_service.get_allowed_chat_models(actor, include_all=False)
+        # Initialize project-level model availability + default model so the UI shows a checked "DEFAULT"
+        # radio on first open. allowed_models stays NULL: every model and router is allowed, including
+        # ones added to the platform later, and only the default is stored. It comes from the
+        # web-available models, since web chat starts on it.
+        models = llm_service.get_allowed_chat_models(actor, include_all=True)
         deployment_names = [m.deployment_name for m in models]
         validated_models = cls.validate_allowed_models(deployment_names)
         cls.ensure_chat_model_allowed(validated_models)
-        project.allowed_models = validated_models
-        project.default_model = validated_models[0]
+        project.allowed_models = None
+        default_model = next(
+            (
+                m.deployment_name
+                for m in models
+                if m.forbidden_for_web is not True and not cls._is_disabled_model(m.deployment_name)
+            ),
+            None,
+        )
+        if default_model is None:
+            raise ExtendedHTTPException(code=400, message=cls.ERRORS.NO_AVAILABLE_DEFAULT_MODEL)
+        project.default_model = default_model
 
         activity_event_repository.insert(
             ActivityEventCreate(
@@ -266,7 +289,11 @@ class ProjectService:
                 event_type=ProjectManagementEvent.PROJECT_CREATED,
                 entity_type=ActivityEntityType.PROJECT,
                 entity_id=validated_name,
+                entity_label=display_name or validated_name,
                 actor_id=actor.id,
+                project_name=validated_name,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
             ),
             session,
         )
@@ -295,7 +322,11 @@ class ProjectService:
                     event_type=ProjectManagementEvent.PROJECT_UPDATED,
                     entity_type=ActivityEntityType.PROJECT,
                     entity_id=project.name,
+                    entity_label=project.display_name or project.name,
                     actor_id=actor.id,
+                    project_name=project.name,
+                    actor_email=actor.email,
+                    actor_display_name=actor.name or None,
                 ),
                 session,
             )
@@ -382,18 +413,7 @@ class ProjectService:
                 value_fields=_PROJECT_AUDIT_VALUE_FIELDS,
                 name_only_fields=_PROJECT_AUDIT_NAME_ONLY_FIELDS,
             )
-            if change_attributes["updated_fields"]:
-                activity_event_repository.insert(
-                    ActivityEventCreate(
-                        domain=ActivityDomain.PROJECT_MANAGEMENT,
-                        event_type=ProjectManagementEvent.PROJECT_UPDATED,
-                        entity_type=ActivityEntityType.PROJECT,
-                        entity_id=project.name,
-                        actor_id=user.id,
-                        attributes=change_attributes,
-                    ),
-                    session,
-                )
+            cls._record_project_update_activity(session, user, project, resolved_display_name, change_attributes)
             session.commit()
             session.refresh(project)
             logger.info(
@@ -445,7 +465,11 @@ class ProjectService:
                     event_type=ProjectManagementEvent.PROJECT_OWNERSHIP_CHANGED,
                     entity_type=ActivityEntityType.PROJECT,
                     entity_id=project.name,
+                    entity_label=project.display_name or project.name,
                     actor_id=user.id,
+                    project_name=project.name,
+                    actor_email=user.email,
+                    actor_display_name=user.name or None,
                     attributes={
                         "previous_owner_username": previous_owner_username,
                         "new_owner_username": new_owner.username,
@@ -465,6 +489,56 @@ class ProjectService:
                 f"new_owner={new_owner_id}, by={user.id}, domain=project_management"
             )
             return project
+
+    @staticmethod
+    def _record_project_update_activity(
+        session: Session,
+        user: User,
+        project: Application,
+        resolved_display_name: str | None,
+        change_attributes: dict[str, Any],
+    ) -> None:
+        """Append PROJECT_UPDATED, plus a Budget-category event when spend enforcement changed."""
+        if change_attributes["updated_fields"]:
+            activity_event_repository.insert(
+                ActivityEventCreate(
+                    domain=ActivityDomain.PROJECT_MANAGEMENT,
+                    event_type=ProjectManagementEvent.PROJECT_UPDATED,
+                    entity_type=ActivityEntityType.PROJECT,
+                    entity_id=project.name,
+                    entity_label=resolved_display_name or project.name,
+                    actor_id=user.id,
+                    project_name=project.name,
+                    actor_email=user.email,
+                    actor_display_name=user.name or None,
+                    attributes=change_attributes,
+                ),
+                session,
+            )
+            if "enforce_member_spend_limits" in change_attributes["updated_fields"]:
+                # A distinct Budget-category event, so a spend-enforcement flip is findable without opening
+                # every project.updated row.
+                activity_event_repository.insert(
+                    ActivityEventCreate(
+                        domain=ActivityDomain.PROJECT_MANAGEMENT,
+                        event_type=ProjectManagementEvent.MEMBER_SPEND_ENFORCEMENT_UPDATED,
+                        entity_type=ActivityEntityType.PROJECT,
+                        entity_id=project.name,
+                        entity_label=resolved_display_name or project.name,
+                        actor_id=user.id,
+                        project_name=project.name,
+                        actor_email=user.email,
+                        actor_display_name=user.name or None,
+                        attributes={
+                            key: change_attributes[key]
+                            for key in (
+                                "previous_enforce_member_spend_limits",
+                                "new_enforce_member_spend_limits",
+                            )
+                        },
+                    ),
+                    session,
+                )
 
     @staticmethod
     def _require_cli_analytics_write(user: User, cli_analytics_enabled: bool | None) -> None:
@@ -717,7 +791,7 @@ class ProjectService:
         session: Session,
         project_name: str,
         project_type: str,
-        actor_id: str,
+        actor: User,
         action: str,
         creator_id: str | None = None,
     ) -> None:
@@ -729,7 +803,7 @@ class ProjectService:
             session: Database session (caller commits/rolls back)
             project_name: Name of the project to delete
             project_type: Project type string (used for personal-project guard)
-            actor_id: ID of the requesting user (for logging)
+            actor: Requesting user (for logging and the activity trail)
             action: HTTP method+path string for logging (e.g., "DELETE /v1/projects/foo")
             creator_id: ID of the project creator — excluded from the assigned-users check
 
@@ -740,7 +814,7 @@ class ProjectService:
         """
         if project_type == Application.ProjectType.PERSONAL:
             http_method = action.split()[0] if action else "UNKNOWN"
-            logger.warning(f"personal_project_delete_blocked: user_id={actor_id}, method={http_method}")
+            logger.warning(f"personal_project_delete_blocked: user_id={actor.id}, method={http_method}")
             raise ExtendedHTTPException(code=403, message=cls.ERRORS.PERSONAL_DELETE)
 
         assigned = [
@@ -749,7 +823,7 @@ class ProjectService:
         if assigned:
             logger.warning(
                 f"project_delete_blocked_by_assigned_users: project={project_name}, "
-                f"user_count={len(assigned)}, by={actor_id}"
+                f"user_count={len(assigned)}, by={actor.id}"
             )
             raise ExtendedHTTPException(
                 code=409,
@@ -770,19 +844,29 @@ class ProjectService:
         affected_group_ids = project_budget_group_repository.clear_project_on_deleted_groups(session, project_name)
 
         cls._lock_project_or_404(session, project_name)
+        project = application_repository.get_active_by_name(session, project_name)
+        if project is None:
+            raise ExtendedHTTPException(code=404, message=cls.ERRORS.PROJECT_NOT_FOUND)
+        project_name_snapshot = project.name
+        project_instance_id = project.project_instance_id
         RepositoryRegistrationRepository.delete_for_project(session, project_name)
-        application_repository.delete_by_name(session, project_name)
+        application_repository.delete_by_name(session, project_name_snapshot)
         if creator_id is not None:
-            user_project_repository.remove_project(session, creator_id, project_name)
-            ProjectAssignmentService._sync_project_budget_member_removed(session, project_name, creator_id)
+            user_project_repository.remove_project(session, creator_id, project_name_snapshot)
+            ProjectAssignmentService._sync_project_budget_member_removed(session, project_name_snapshot, creator_id)
             invalidate_user_from_cache(creator_id)
         activity_event_repository.insert(
             ActivityEventCreate(
                 domain=ActivityDomain.PROJECT_MANAGEMENT,
                 event_type=ProjectManagementEvent.PROJECT_DELETED,
                 entity_type=ActivityEntityType.PROJECT,
-                entity_id=project_name,
-                actor_id=actor_id,
+                entity_id=project_name_snapshot,
+                entity_label=project_name_snapshot,
+                actor_id=actor.id,
+                project_name=project_name_snapshot,
+                project_instance_id=project_instance_id,
+                actor_email=actor.email,
+                actor_display_name=actor.name or None,
                 attributes={
                     "affected_budgets": affected_budget_ids,
                     "affected_budget_groups": affected_group_ids,
@@ -791,7 +875,7 @@ class ProjectService:
             ),
             session,
         )
-        logger.info(f"project_deleted: project={project_name}, by={actor_id}")
+        logger.info(f"project_deleted: project={project_name}, by={actor.id}")
 
     @staticmethod
     def validate_allowed_models(allowed_models: list[str] | None) -> list[str] | None:
@@ -842,9 +926,10 @@ class ProjectService:
 
     @staticmethod
     def ensure_chat_model_allowed(allowed_models: list[str] | None) -> None:
-        """Validate that at least one chat model is allowed in the given list.
+        """Validate that at least one web-available chat model is allowed in the given list.
 
-        This ensures that when models are restricted, at least one chat model remains available.
+        CLI-only models and routers (forbidden_for_web) may be listed, but do not count: web chat
+        and the project default need a model the web can use.
         If allowed_models is None, this is valid (all models allowed by default).
         If allowed_models is a list, we need to verify it contains at least one chat model ID.
 
@@ -866,12 +951,12 @@ class ProjectService:
         available_chat_model_ids = ProjectService._get_available_chat_model_ids(all_models)
         available_router_model_ids = ProjectService._get_available_router_model_ids(all_models)
 
-        has_chat_model = bool(set(allowed_models) & (available_chat_model_ids | available_router_model_ids))
+        has_web_chat_model = bool(set(allowed_models) & (available_chat_model_ids | available_router_model_ids))
 
-        if not has_chat_model:
+        if not has_web_chat_model:
             raise ExtendedHTTPException(
                 code=400,
-                message=ProjectService.ERRORS.ALLOWED_MODELS_EMPTY,
+                message=ProjectService.ERRORS.ALLOWED_MODELS_NO_WEB_MODEL,
             )
 
     @classmethod
@@ -885,14 +970,78 @@ class ProjectService:
         Raises:
             ExtendedHTTPException 400: If default_model not in allowed_models
         """
-        if default_model is None or allowed_models is None:
+        if default_model is None:
             return
 
-        if default_model not in allowed_models:
+        if allowed_models is not None and default_model not in allowed_models:
             raise ExtendedHTTPException(
                 code=400,
                 message="default_model must be in allowed_models list",
             )
+
+        # Also with no allow-list: web chat starts on the default whatever the project allows.
+        if default_model in cls._get_cli_only_model_ids():
+            raise ExtendedHTTPException(
+                code=400,
+                message=cls.ERRORS.DEFAULT_MODEL_CLI_ONLY,
+            )
+
+    @classmethod
+    def ensure_default_model_available(cls, default_model: str) -> None:
+        """Validate that default_model names an available chat model or router.
+
+        Raises:
+            ExtendedHTTPException 400: If default_model matches no available chat model or router
+        """
+        from codemie.service.llm.model_availability_service import model_aliases
+        from codemie.service.llm_service.llm_service import llm_service
+
+        all_models = list(llm_service.get_all_llm_model_info())
+        available_ids = cls._get_available_chat_model_ids(all_models) | cls._get_available_router_model_ids(all_models)
+
+        if not model_aliases(default_model) & available_ids:
+            raise ExtendedHTTPException(
+                code=400,
+                message=cls.ERRORS.DEFAULT_MODEL_NOT_AVAILABLE.format(model=default_model),
+            )
+
+    @classmethod
+    def _is_disabled_model(cls, model_name: str) -> bool:
+        """True when the model is Disabled; deprecated and unknown models are not."""
+        try:
+            llm_service.assert_model_selectable(model_name, allow_deprecated=True)
+        except ModelNotSelectableError:
+            return True
+        return False
+
+    @staticmethod
+    def _is_unchanged_default(model_name: str, stored_default: str | None) -> bool:
+        """True when model_name is the stored default, under either of its catalog names."""
+        if not stored_default:
+            return False
+        if model_name == stored_default:
+            return True
+        from codemie.service.llm.model_availability_service import model_aliases
+
+        return bool(model_aliases(model_name) & model_aliases(stored_default))
+
+    @classmethod
+    def _assert_new_models_not_disabled(
+        cls, validated_models: list[str] | None, stored_models: list[str] | None
+    ) -> None:
+        """Reject Disabled models newly added to the list; names already stored stay allowed."""
+        if not validated_models:
+            return
+        from codemie.service.llm.model_availability_service import model_aliases
+
+        stored_aliases: set[str] = set()
+        for stored in stored_models or []:
+            stored_aliases |= model_aliases(stored)
+        for name in validated_models:
+            if model_aliases(name) & stored_aliases:
+                continue
+            if cls._is_disabled_model(name):
+                raise ExtendedHTTPException(code=400, message=cls.ERRORS.ALLOWED_MODEL_DISABLED.format(model=name))
 
     @classmethod
     def update_allowed_models(
@@ -909,9 +1058,26 @@ class ProjectService:
         with get_session() as session:
             project = cls._find_project(session, project_name)
             cls._check_allowed_models_authorization(project, user)
+            cls._assert_new_models_not_disabled(validated_models, project.allowed_models)
 
             effective_default_model = default_model if default_model is not None else project.default_model
             cls.validate_default_model(effective_default_model, validated_models)
+            if validated_models is None and default_model is not None:
+                cls.ensure_default_model_available(default_model)
+
+            if effective_default_model:
+                try:
+                    llm_service.assert_model_selectable(
+                        effective_default_model,
+                        allow_deprecated=cls._is_unchanged_default(effective_default_model, project.default_model),
+                    )
+                except ModelNotSelectableError as exc:
+                    if cls._is_disabled_model(effective_default_model):
+                        raise ExtendedHTTPException(
+                            code=400,
+                            message=cls.ERRORS.DEFAULT_MODEL_DISABLED.format(model=effective_default_model),
+                        ) from exc
+                    raise ExtendedHTTPException(code=400, message="Model not selectable", details=str(exc)) from exc
 
             if validated_models is not None and effective_default_model is None:
                 raise ExtendedHTTPException(
@@ -920,7 +1086,7 @@ class ProjectService:
                 )
 
             return cls._persist_allowed_models(
-                session, project_name, validated_models, effective_default_model, actor_id=user.id
+                session, project_name, validated_models, effective_default_model, actor=user
             )
 
     @classmethod
@@ -930,12 +1096,30 @@ class ProjectService:
             project = cls._find_project(session, project_name)
             cls._check_allowed_models_authorization(project, user)
 
-            return cls._persist_allowed_models(session, project_name, None, None, actor_id=user.id)
+            return cls._persist_allowed_models(session, project_name, None, None, actor=user)
 
     @staticmethod
     def _get_available_chat_model_ids(all_models: list) -> set[str]:
-        """Deployment_names of plain (non-router) chat models."""
-        return {model.deployment_name for model in all_models if not model.is_declared_litellm_router()}
+        """Deployment_names of plain (non-router) chat models available on the web."""
+        return {
+            model.deployment_name
+            for model in all_models
+            if not model.is_declared_litellm_router() and model.forbidden_for_web is not True
+        }
+
+    @staticmethod
+    def _get_cli_only_model_ids() -> set[str]:
+        """Identifiers (deployment and base names) of CLI-only models and routers: forbidden_for_web."""
+        from codemie.service.llm_service.llm_service import llm_service
+
+        cli_only: set[str] = set()
+        for model in llm_service.get_all_llm_model_info():
+            if model.forbidden_for_web is True:
+                cli_only.update({model.deployment_name, model.base_name})
+        for router in llm_service.get_llm_routers():
+            if router.forbidden_for_web is True:
+                cli_only.add(router.base_name)
+        return cli_only
 
     @staticmethod
     def _get_available_router_model_ids(all_models: list) -> set[str]:
@@ -984,7 +1168,7 @@ class ProjectService:
         project_name: str,
         allowed_models: list[str] | None,
         default_model: str | None,
-        actor_id: str,
+        actor: User,
     ) -> Application:
         """Lock the project row and persist allowed_models/default_model.
 
@@ -1012,7 +1196,11 @@ class ProjectService:
                     event_type=ProjectManagementEvent.PROJECT_UPDATED,
                     entity_type=ActivityEntityType.PROJECT,
                     entity_id=project.name,
-                    actor_id=actor_id,
+                    entity_label=project.display_name or project.name,
+                    actor_id=actor.id,
+                    project_name=project.name,
+                    actor_email=actor.email,
+                    actor_display_name=actor.name or None,
                     attributes=change_attributes,
                 ),
                 session,
@@ -1028,7 +1216,7 @@ class ProjectService:
             raise ExtendedHTTPException(code=500, message="Failed to update project allowed models")
 
         logger.info(
-            f"project_updated: project={project.name!r}, by={actor_id}, "
+            f"project_updated: project={project.name!r}, by={actor.id}, "
             f"updated_fields={change_attributes['updated_fields']}, domain=project_management"
         )
         return project

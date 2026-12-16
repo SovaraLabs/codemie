@@ -98,7 +98,6 @@ def create_collaborators():
             patch(f"{MANAGEMENT}.ensure_application_exists"),
             patch("codemie.service.assistant.assistant_version_service.AssistantVersionService.create_initial_version"),
             patch(f"{MANAGEMENT}.GuardrailService.sync_guardrail_assignments_for_entity"),
-            patch(f"{MANAGEMENT}._track_mcp_usage_on_create"),
             patch(f"{MANAGEMENT}._track_assistant_management_metric"),
             patch.object(Application, "get_by_id", return_value=application),
         ):
@@ -115,7 +114,6 @@ def update_collaborators():
             patch(f"{MANAGEMENT}.check_user_can_access_assistant"),
             patch(f"{MANAGEMENT}._validate_remote_entities_and_raise"),
             patch(f"{MANAGEMENT}.category_service"),
-            patch(f"{MANAGEMENT}._track_mcp_usage_changes"),
             patch(f"{MANAGEMENT}.GuardrailService.sync_guardrail_assignments_for_entity"),
             patch(f"{MANAGEMENT}._track_assistant_management_metric"),
         ):
@@ -143,6 +141,10 @@ def detail_collaborators():
             patch(
                 "codemie.service.llm.model_availability_service.customer_config",
                 is_feature_enabled=MagicMock(return_value=True),
+            ),
+            patch(
+                "codemie.service.llm.model_availability_service.UserModelOverride.get_by_fields",
+                return_value=None,
             ),
         ):
             stack.enter_context(collaborator)

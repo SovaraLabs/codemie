@@ -19,12 +19,13 @@ Tests API endpoints and request parsing logic.
 """
 
 import json
-from unittest.mock import MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from fastapi import status
 
-from codemie.core.exceptions import ExtendedHTTPException
+from codemie.core.exceptions import ExtendedHTTPException, ServiceAccountPersonalChargeRejected
 from codemie.rest_api.models.skill import MarketplaceFilter, SkillCategory, SkillScopeFilter, SkillVisibility
 from codemie.rest_api.routers.skill import (
     _parse_categories,
@@ -33,6 +34,9 @@ from codemie.rest_api.routers.skill import (
     _parse_visibility,
 )
 from codemie.rest_api.security.user import User
+
+
+BUDGET_REJECTION = "Request blocked: default project 'demo' has no platform-models budget."
 
 
 # =============================================================================
@@ -292,6 +296,90 @@ class TestSkillEndpoints:
         assert call_kwargs["search_query"] == "test"
         assert call_kwargs["page"] == 0
         assert call_kwargs["per_page"] == 20
+
+    @pytest.mark.parametrize(
+        "value",
+        [None, "", [], ["a"], "a", ["a", "a", " "], ["known", "unknown"]],
+    )
+    @patch("codemie.rest_api.routers.skill.SkillService.list_skills")
+    def test_list_skills_valid_mcp_config_ids_shapes_are_accepted(self, mock_list_skills, value, mock_user):
+        from codemie.rest_api.routers.skill import list_skills
+
+        mock_list_skills.return_value = MagicMock(skills=[], total=0, page=0, per_page=20, pages=0)
+
+        list_skills(
+            user=mock_user, filters=json.dumps({"mcp_config_ids": value}), assistant_id=None, page=0, per_page=20
+        )
+
+        mock_list_skills.assert_called_once()
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (["a", "b"], ["a", "b"]),
+            (["a", " a ", "", "b"], ["a", "b"]),
+            ("a", ["a"]),
+            ([], None),
+            (["  "], [""]),  # only blanks: a filter value that matches nothing, not "no filter"
+            (None, None),
+            ("", None),
+        ],
+    )
+    @patch("codemie.rest_api.routers.skill.SkillService.list_skills")
+    def test_list_skills_forwards_normalised_mcp_config_ids(self, mock_list_skills, value, expected, mock_user):
+        from codemie.rest_api.routers.skill import list_skills
+
+        mock_list_skills.return_value = MagicMock(skills=[], total=0, page=0, per_page=20, pages=0)
+
+        list_skills(
+            user=mock_user, filters=json.dumps({"mcp_config_ids": value}), assistant_id=None, page=0, per_page=20
+        )
+
+        assert mock_list_skills.call_args.kwargs["mcp_config_ids"] == expected
+
+    @patch("codemie.rest_api.routers.skill.SkillService.list_skills")
+    def test_list_skills_without_the_filter_forwards_none(self, mock_list_skills, mock_user):
+        from codemie.rest_api.routers.skill import list_skills
+
+        mock_list_skills.return_value = MagicMock(skills=[], total=0, page=0, per_page=20, pages=0)
+
+        list_skills(user=mock_user, filters=None, assistant_id=None, page=0, per_page=20)
+
+        assert mock_list_skills.call_args.kwargs["mcp_config_ids"] is None
+
+    @pytest.mark.parametrize(
+        "filters",
+        [None, json.dumps({}), json.dumps({"mcp_config_id": ["a"]})],  # old singular key is ignored
+    )
+    @patch("codemie.rest_api.routers.skill.SkillService.list_skills")
+    def test_list_skills_absent_mcp_config_ids_is_accepted(self, mock_list_skills, filters, mock_user):
+        from codemie.rest_api.routers.skill import list_skills
+
+        mock_list_skills.return_value = MagicMock(skills=[], total=0, page=0, per_page=20, pages=0)
+
+        list_skills(user=mock_user, filters=filters, assistant_id=None, page=0, per_page=20)
+
+        mock_list_skills.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "bad",
+        [5, {"a": 1}, ["a", 1], [None], [f"id-{i}" for i in range(401)]],
+        ids=["int", "object", "non-string-item", "null-item", "over-400"],
+    )
+    @patch("codemie.rest_api.routers.skill.SkillService.list_skills")
+    def test_list_skills_invalid_mcp_config_ids_returns_400(self, mock_list_skills, bad, mock_user):
+        from codemie.rest_api.routers.skill import list_skills
+
+        with pytest.raises(ExtendedHTTPException) as exc_info:
+            list_skills(
+                user=mock_user, filters=json.dumps({"mcp_config_ids": bad}), assistant_id=None, page=0, per_page=20
+            )
+
+        assert exc_info.value.code == status.HTTP_400_BAD_REQUEST
+        assert exc_info.value.message == "Invalid mcp_config_ids format"
+        assert exc_info.value.details == "mcp_config_ids must be a list of strings"
+        assert exc_info.value.help == "Check the mcp_config_ids filter format"
+        mock_list_skills.assert_not_called()
 
     @patch("codemie.rest_api.routers.skill.SkillService.list_skills")
     def test_list_skills_with_created_by_filter(self, mock_list_skills, mock_user):
@@ -577,3 +665,34 @@ class TestSkillEndpoints:
         # Assert
         mock_detach.assert_called_once_with(assistant_id, skill_id, mock_user)
         assert "detached" in result.message.lower()
+
+    @pytest.mark.parametrize(
+        ("llm_error", "expected"),
+        [
+            pytest.param(
+                ServiceAccountPersonalChargeRejected(BUDGET_REJECTION), (403, BUDGET_REJECTION), id="budget_rejection"
+            ),
+            pytest.param(RuntimeError("model down"), (500, "Failed to generate instructions"), id="unrelated_failure"),
+        ],
+    )
+    @patch("codemie.service.skill_service.get_llm_by_credentials")
+    @patch("codemie.service.llm_service.utils.set_llm_context")
+    def test_instruction_generation_keeps_a_budget_rejection_and_wraps_other_failures(
+        self, _set_llm_context, mock_build_llm, llm_error, expected
+    ):
+        from codemie.rest_api.models.skill import SkillInstructionsGenerateRequest
+        from codemie.rest_api.routers.skill import generate_skill_instructions
+        from codemie.service.llm_service.llm_service import llm_service
+
+        mock_build_llm.side_effect = llm_error
+        user = User(id="sa-1", username="svc", current_project="demo")
+        raw_request = SimpleNamespace(state=SimpleNamespace(uuid="req-1"))
+        request = SkillInstructionsGenerateRequest(description="Answer with OK to every question.")
+
+        with (
+            patch.object(type(llm_service), "default_llm_model", new_callable=PropertyMock, return_value="gpt-4.1"),
+            pytest.raises(ExtendedHTTPException) as raised,
+        ):
+            generate_skill_instructions(raw_request=raw_request, request=request, user=user)
+
+        assert (raised.value.code, raised.value.message) == expected

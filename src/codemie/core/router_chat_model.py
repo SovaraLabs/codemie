@@ -40,7 +40,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Annotated, Any, cast
 
 from langchain_core.callbacks import AsyncCallbackHandler, AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
-from pydantic import SkipValidation
+from pydantic import Field, SkipValidation
 from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import AIMessage, BaseMessage, convert_to_openai_messages
 from langchain_core.outputs import ChatGeneration, ChatResult, LLMResult
@@ -138,6 +138,7 @@ class LLMParams:
 
     temperature: float | None
     top_p: float | None
+    effort: str | None = None
 
 
 class RouterChatModel(BaseChatModel):
@@ -160,6 +161,9 @@ class RouterChatModel(BaseChatModel):
     router: Annotated[Router, SkipValidation]
     candidates: dict[str, Annotated[BaseChatModel | Runnable[LanguageModelInput, AIMessage], SkipValidation]]
     default_model: str
+    # The payer each candidate's construction recorded (core.dependecies.BuiltPayer); the selected one is restored
+    # before the call, so analytics name the budget that model charges (EPMCDME-16625).
+    payers: dict[str, Annotated[Any, SkipValidation]] = Field(default_factory=dict)
 
     @property
     def _llm_type(self) -> str:
@@ -185,7 +189,9 @@ class RouterChatModel(BaseChatModel):
         if tool_choice is not None:
             bind_kwargs["tool_choice"] = cast(Any, tool_choice)
         bound = {name: model.bind_tools(**bind_kwargs) for name, model in self.candidates.items()}
-        return RouterChatModel(router=self.router, candidates=bound, default_model=self.default_model)
+        return RouterChatModel(
+            router=self.router, candidates=bound, default_model=self.default_model, payers=self.payers
+        )
 
     async def _agenerate(
         self,
@@ -198,7 +204,18 @@ class RouterChatModel(BaseChatModel):
         decision = await self.router.decide(openai_messages)
 
         selected_name = decision.model if decision is not None else self.default_model
+        if selected_name not in self.candidates:
+            # The decided model was dropped at build time (service-account guard); the remaining default serves it.
+            logger.info(
+                f"[ROUTING] router={self.router.name!r} decided={selected_name!r} unavailable "
+                f"default={self.default_model!r}"
+            )
+            selected_name = self.default_model
+            decision = dataclasses.replace(decision, model=selected_name)
         selected = self.candidates[selected_name]
+        from codemie.core.dependecies import restore_built_payer
+
+        restore_built_payer(self.payers.get(selected_name))
         routed_model_name = self._model_name(selected)
         logger.info(
             f"[ROUTING] router={self.router.name!r} selected={routed_model_name!r} "
@@ -294,18 +311,46 @@ def build_chat_model_for(router: Router, *, model_name: str, request_id: str, ll
     deployment by convention (see SwitchyardRouter.candidate_models()'s ordering); for LiteLLM
     it's simply its own sole candidate.
     """
-    from codemie.core.dependecies import get_llm_by_credentials
+    from codemie.core.dependecies import build_with_payer, get_llm_by_credentials, restore_built_payer
+    from codemie.core.exceptions import ServiceAccountBudgetCheckUnavailable, ServiceAccountPersonalChargeRejected
 
     candidates = router.candidate_models()
     if not candidates:
         return get_llm_by_credentials(
-            llm_model=model_name, request_id=request_id, temperature=llm_params.temperature, top_p=llm_params.top_p
+            llm_model=model_name,
+            request_id=request_id,
+            temperature=llm_params.temperature,
+            top_p=llm_params.top_p,
+            effort=llm_params.effort,
         )
 
-    llms: dict[str, BaseChatModel | Runnable[LanguageModelInput, AIMessage]] = {
-        m: get_llm_by_credentials(
-            llm_model=m, request_id=request_id, temperature=llm_params.temperature, top_p=llm_params.top_p
-        )
-        for m in candidates
-    }
-    return RouterChatModel(router=router, candidates=llms, default_model=candidates[0])
+    # Each candidate is built in its own copy of the LLM context and keeps the payer its build recorded; until a
+    # call selects one, the context names the default candidate's payer (EPMCDME-16625). A candidate the service-account
+    # guard rejects or could not check is dropped; with none left, a failed check is raised before a rejection,
+    # since the block was never confirmed.
+    llms: dict[str, BaseChatModel | Runnable[LanguageModelInput, AIMessage]] = {}
+    payers: dict[str, Any] = {}
+    first_rejection: ServiceAccountPersonalChargeRejected | None = None
+    first_unavailable: ServiceAccountBudgetCheckUnavailable | None = None
+    for m in candidates:
+        try:
+            llms[m], payers[m] = build_with_payer(
+                lambda m=m: get_llm_by_credentials(
+                    llm_model=m,
+                    request_id=request_id,
+                    temperature=llm_params.temperature,
+                    top_p=llm_params.top_p,
+                    effort=llm_params.effort,
+                )
+            )
+        except ServiceAccountPersonalChargeRejected as exc:
+            first_rejection = first_rejection or exc
+            logger.info(f"[ROUTING] candidate={m!r} dropped reason=service_account_personal_charge_rejected")
+        except ServiceAccountBudgetCheckUnavailable as exc:
+            first_unavailable = first_unavailable or exc
+            logger.warning(f"[ROUTING] candidate={m!r} dropped reason=service_account_budget_check_unavailable")
+    if not llms:
+        raise first_unavailable or first_rejection
+    default_model = next(iter(llms))
+    restore_built_payer(payers[default_model])
+    return RouterChatModel(router=router, candidates=llms, default_model=default_model, payers=payers)

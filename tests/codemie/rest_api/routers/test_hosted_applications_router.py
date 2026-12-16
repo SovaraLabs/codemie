@@ -26,7 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import uuid4
 
 import pytest
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.testclient import TestClient
 
@@ -35,19 +35,22 @@ from codemie.core.hosted_applications.errors import HostedApplicationError
 from codemie.core.hosted_applications.identity import VerifiedIdentityContext
 from codemie.hosted_apps_gateway import management as hosted_management
 from codemie.hosted_apps_gateway.management import HostedManagementBodyBoundary
+from codemie.repository.hosted_applications.repository import HostedApplicationRepository
 from codemie.rest_api import main
+from codemie.rest_api.models.hosted_application_requests import AppCreate
 from codemie.rest_api.security.authentication import authenticate
-from codemie.rest_api.security.hosted_applications import hosted_identity
+from codemie.rest_api.security.hosted_applications import HostedActor, hosted_identity
 from codemie.rest_api.security.user import User
+from codemie.service.hosted_applications.grant_descriptor import MANAGERS_ONLY
 
 UI = "https://codemie.example.com"
 APP = getattr(main.app, "management", main.app)  # the FastAPI application behind optional host dispatch
 
 
-def identity():
+def identity(principal: str = "user-1") -> VerifiedIdentityContext:
     now = datetime.now(timezone.utc)
     return VerifiedIdentityContext(
-        "user-1", "local_jwt", now - timedelta(seconds=5), now + timedelta(hours=1), b"a" * 32
+        principal, "local_jwt", now - timedelta(seconds=5), now + timedelta(hours=1), b"a" * 32
     )
 
 
@@ -160,6 +163,86 @@ def test_mutations_require_json_and_browser_provenance(client, signed_in, header
     create_app.assert_not_awaited()
 
 
+CLI_SSO = {"Cookie": "codemie_access_token=t", "X-CodeMie-Client": "codemie-cli", "Content-Type": "application/json"}
+
+
+def sign_in(recorded: str | None = "user-1", user_type: str = "regular") -> VerifiedIdentityContext | None:
+    """Authenticate as user-1 and record a hosted sign-in of ``recorded`` (None records none); returns it."""
+    context = identity(recorded) if recorded else None
+
+    def user(request: Request) -> User:
+        if context is not None:
+            request.state.hosted_identity = context
+        return User(id="user-1", username="user-1", name="User", user_type=user_type)
+
+    APP.dependency_overrides[authenticate] = user
+    return context
+
+
+APP_BODY = {"name": "App", "description": "Text", "project": "team-a"}
+CLI_WRITES = {
+    "create": ("create_app", "/v1/hosted-applications", APP_BODY, 201),
+    # A route the ticket does not name.
+    "share": ("share", f"/v1/hosted-applications/{uuid4()}/share", {"user_ids": ["user-2"]}, 200),
+}
+
+
+@pytest.mark.parametrize("route", list(CLI_WRITES))
+def test_cli_sso_write_runs_under_recorded_identity(client, route):
+    name, path, body, status = CLI_WRITES[route]
+    service = AsyncMock(return_value={"id": "app-1"})
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(**{name: service}))
+    recorded = sign_in()
+    response = client.post(path, json=body, headers={**CLI_SSO, "Idempotency-Key": str(uuid4())})
+    assert response.status_code == status, response.text
+    assert service.await_args.args[0].identity is recorded
+
+
+@pytest.mark.parametrize("origin", ["https://attacker.example", "https://v-" + "a" * 32 + ".content.net"])
+def test_browser_shaped_writes_refused_on_share(client, origin):
+    share = AsyncMock(return_value={"shared_with": []})
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(share=share))
+    sign_in()
+    headers = {**CLI_SSO, "Origin": origin, "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"}
+    response = client.post(f"/v1/hosted-applications/{uuid4()}/share", json={"user_ids": ["user-2"]}, headers=headers)
+    assert response.status_code == 403 and hosted(response)["code"] == "CSRF_REJECTED"
+    share.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("recorded", "user_type", "extra", "status", "code"),
+    [
+        ("user-1", "external", {}, 403, "ACCOUNT_NOT_SUPPORTED"),
+        (None, "regular", {}, 401, "AUTHENTICATION_REQUIRED"),
+        ("user-2", "regular", {}, 401, "AUTHENTICATION_REQUIRED"),
+        ("user-1", "regular", {"x-bind-key": "k"}, 401, "AUTHENTICATION_REQUIRED"),
+        ("user-1", "regular", {"user-id": "user-1"}, 401, "AUTHENTICATION_REQUIRED"),
+    ],
+    ids=["external", "no-identity", "other-identity", "bind-key", "user-id"],
+)
+def test_cli_shape_keeps_identity_refusals(client, recorded, user_type, extra, status, code):
+    entered = []
+
+    async def create_app(actor: HostedActor, body: AppCreate, key: str) -> dict[str, str]:
+        repository = HostedApplicationRepository(None, secret=b"s" * 48, quota_bytes=1)
+        async with repository.transaction(actor.user, actor.identity, write=True):
+            entered.append(actor)
+        return {"id": "never"}
+
+    service = AsyncMock(side_effect=create_app)
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(create_app=service))
+    sign_in(recorded, user_type)
+    response = client.post(
+        "/v1/hosted-applications",
+        json=APP_BODY,
+        headers={**CLI_SSO, **extra, "Idempotency-Key": str(uuid4())},
+    )
+    assert response.status_code == status and hosted(response)["code"] == code
+    assert entered == []
+    if code == "ACCOUNT_NOT_SUPPORTED":
+        service.assert_not_awaited()
+
+
 def test_usage_reports_the_quota_row_read_quota_returns(client, signed_in):
     from contextlib import asynccontextmanager
 
@@ -221,8 +304,45 @@ def test_create_accepts_shared_and_passes_it_to_the_catalog(client, signed_in, b
     assert request.shared is shared
 
 
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ({}, "At least one category is required"),
+        ({"categories": ["a", "b", "c", "d"]}, "Maximum 3 categories allowed"),
+    ],
+)
+def test_publish_body_requires_one_to_three_categories(client, signed_in, body, message):
+    publish = AsyncMock(return_value={"id": "never"})
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(publish=publish))
+    response = client.post(
+        f"/v1/hosted-applications/{uuid4()}/marketplace/publish",
+        json=body,
+        headers={"Authorization": "Bearer token", "Idempotency-Key": str(uuid4())},
+    )
+    assert response.status_code == 422
+    details = hosted(response)
+    assert details["code"] == "INVALID_REQUEST"
+    assert any(
+        field["location"] == ["body", "categories"] and message in field["message"] for field in details["fields"]
+    )
+    publish.assert_not_awaited()
+
+
+def test_publish_passes_the_categories_to_the_catalog(client, signed_in):
+    publish = AsyncMock(return_value={"id": "app-1"})
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(publish=publish))
+    response = client.post(
+        f"/v1/hosted-applications/{uuid4()}/marketplace/publish",
+        json={"categories": ["category-a"]},
+        headers={"Authorization": "Bearer token", "Idempotency-Key": str(uuid4())},
+    )
+    assert response.status_code == 200, response.text
+    request = publish.await_args.args[2]
+    assert request.categories == ["category-a"]
+
+
 def test_catalog_folders_are_not_an_api_surface(client, signed_in):
-    paths = {route.path for route in APP.routes}
+    paths = {route.path for route in APP.routes if route.path.startswith("/v1/hosted-applications")}
     assert not {path for path in paths if "application-folders" in path}
     APP.state.hosted_applications = runtime(catalog=SimpleNamespace(list_apps=AsyncMock(return_value={"items": []})))
     assert client.get("/v1/application-folders").status_code == 404
@@ -518,7 +638,7 @@ def test_delete_is_one_bodyless_mutation_and_trash_restore_permanent_are_gone(cl
     response = client.delete(f"/v1/hosted-applications/{app_id}", headers=headers)
     assert response.status_code == 202 and response.json()["state"] == "purging"
     assert delete.await_args.args[1:] == (app_id, '"app:cover:1"', headers["Idempotency-Key"])
-    paths = {route.path for route in APP.routes}
+    paths = {route.path for route in APP.routes if route.path.startswith("/v1/hosted-applications")}
     assert not {path for path in paths if path.endswith(("/trash", "/restore", "/permanent"))}
     for action in ("trash", "restore"):
         assert client.post(f"/v1/hosted-applications/{app_id}/{action}", headers=headers, json={}).status_code in (
@@ -612,14 +732,8 @@ def test_suspend_route_answers_with_the_services_administrator_check(client, ref
         assert response.status_code == 200 and response.json()["suspended"] is True
 
 
-NOT_OWNER = "Only the owner can share or revoke access"
-
-
 @pytest.fixture
-def share_catalog(client, signed_in, monkeypatch):
-    from codemie.configs import config
-
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", True)
+def share_catalog(client, signed_in):
     calls = {
         name: AsyncMock(return_value=value)
         for name, value in (
@@ -665,7 +779,7 @@ def test_share_and_unshare_pass_the_ids_to_the_catalog_and_return_the_grantees(c
     assert share_catalog["unshare"].await_args.args[1:] == (app_id, ["u-2"])
 
 
-def test_shared_with_and_sharable_users_answer_the_owner(client, share_catalog):
+def test_shared_with_and_sharable_users_answer_a_sharing_manager(client, share_catalog):
     app_id = uuid4()
     listed = client.get(f"/v1/hosted-applications/{app_id}/shared-with")
     assert listed.status_code == 200 and listed.json()["shared_with"][0]["id"] == "u-2"
@@ -682,8 +796,8 @@ def test_sharable_users_needs_at_least_two_characters(client, share_catalog, que
 
 
 @pytest.mark.parametrize("name", ["share", "unshare", "shared_with", "sharable_users"])
-@pytest.mark.parametrize(("error", "status"), [(NOT_OWNER, 403), ("Application not found", 404)])
-def test_owner_only_refusals_keep_their_status(client, share_catalog, name, error, status):
+@pytest.mark.parametrize(("error", "status"), [(MANAGERS_ONLY, 403), ("Application not found", 404)])
+def test_sharing_manager_refusals_keep_their_status(client, share_catalog, name, error, status):
     code = "ACCESS_DENIED" if status == 403 else "NOT_FOUND"
     share_catalog[name].side_effect = HostedApplicationError(code, error, status)
     app = f"/v1/hosted-applications/{uuid4()}"
@@ -697,21 +811,6 @@ def test_owner_only_refusals_keep_their_status(client, share_catalog, name, erro
     }[name]
     response = request()
     assert response.status_code == status and error in response.text
-
-
-def test_the_share_routes_need_user_management(client, share_catalog, monkeypatch):
-    from codemie.configs import config
-
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", False)
-    app = f"/v1/hosted-applications/{uuid4()}"
-    for response in (
-        client.get(f"{app}/shared-with"),
-        client.get(f"{app}/sharable-users?q=ab"),
-        client.post(f"{app}/share", json={"user_ids": ["u-2"]}, headers=share_headers()),
-        client.request("DELETE", f"{app}/share", json={"user_ids": ["u-2"]}, headers=share_headers()),
-    ):
-        assert response.status_code == 400
-    assert all(call.await_count == 0 for call in share_catalog.values())
 
 
 def test_the_list_accepts_the_shared_scope_and_app_responses_carry_no_grantees(client, signed_in):
@@ -740,6 +839,28 @@ def test_the_list_passes_project_creator_sharing_and_status_to_the_catalog(clien
     kwargs = list_apps.await_args.kwargs
     assert kwargs["project"] is None and kwargs["created_by"] is None
     assert kwargs["shared"] is None and kwargs["status"] is None
+
+
+def test_the_list_passes_the_category_filter_to_the_catalog(client, signed_in):
+    list_apps = AsyncMock(return_value={"items": [], "next_cursor": None})
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(list_apps=list_apps))
+    response = client.get("/v1/hosted-applications?category=category-a&category=category-b")
+    assert response.status_code == 200
+    assert list_apps.await_args.kwargs["category"] == ["category-a", "category-b"]
+    client.get("/v1/hosted-applications")
+    assert list_apps.await_args.kwargs["category"] is None
+
+
+def test_the_category_filter_count_and_length_are_the_catalogs_rule_as_for_project(client, signed_in):
+    """Both repeated filters reach the catalog as sent; it answers ``INVALID_FILTER`` for 51 ids or a long one."""
+    list_apps = AsyncMock(return_value={"items": [], "next_cursor": None})
+    APP.state.hosted_applications = runtime(catalog=SimpleNamespace(list_apps=list_apps))
+    for name in ("category", "project"):
+        too_many = "&".join(f"{name}=v{index}" for index in range(51))
+        assert client.get("/v1/hosted-applications?" + too_many).status_code == 200
+        assert len(list_apps.await_args.kwargs[name]) == 51
+        assert client.get(f"/v1/hosted-applications?{name}=" + "x" * 257).status_code == 200
+        assert list_apps.await_args.kwargs[name] == ["x" * 257]
 
 
 def test_the_list_no_longer_takes_a_security_state_filter(client, signed_in):
@@ -782,10 +903,7 @@ LINK = {"link": {"id": "l-1", "token": "tok-abc", "created_at": "2026-11-06T00:0
 
 
 @pytest.fixture
-def link_catalog(client, signed_in, monkeypatch):
-    from codemie.configs import config
-
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", True)
+def link_catalog(client, signed_in):
     calls = {
         "get_share_link": AsyncMock(return_value=LINK),
         "create_share_link": AsyncMock(return_value=LINK),
@@ -834,21 +952,6 @@ def test_share_link_writes_and_open_need_the_mutation_guard(client, link_catalog
     assert all(call.await_count == 0 for call in link_catalog.values())
 
 
-def test_share_link_routes_need_user_management(client, link_catalog, monkeypatch):
-    from codemie.configs import config
-
-    monkeypatch.setattr(config, "ENABLE_USER_MANAGEMENT", False)
-    app = f"/v1/hosted-applications/{uuid4()}/share-link"
-    for response in (
-        client.get(app),
-        client.post(app, headers=cover_headers("application/json")),
-        client.delete(app, headers=cover_headers("application/json")),
-        client.post("/v1/hosted-applications/share-links/open", json={"token": "t"}, headers=share_headers()),
-    ):
-        assert response.status_code == 400
-    assert all(call.await_count == 0 for call in link_catalog.values())
-
-
 @pytest.mark.parametrize(("code", "status"), [("ACCESS_DENIED", 403), ("SHARE_LINK_NOT_AVAILABLE", 404)])
 def test_share_link_open_keeps_catalog_refusal_statuses(client, link_catalog, code, status):
     link_catalog["open_share_link"].side_effect = HostedApplicationError(code, "Refused", status)
@@ -885,5 +988,60 @@ def test_launch_takes_no_static_preview_mode():
         LaunchRequest(purpose="owner_preview", preview="static")
     value = SimpleNamespace(launch=SimpleNamespace(issue=AsyncMock(return_value={})))
     app_id = uuid4()
-    asyncio.run(launch_endpoint(app_id, LaunchRequest(purpose="published_view"), MagicMock(), value, MagicMock()))
-    assert value.launch.issue.call_args.kwargs == {"purpose": "published_view", "version_id": None}
+    user = MagicMock()
+    asyncio.run(launch_endpoint(app_id, LaunchRequest(purpose="published_view"), MagicMock(), value, user))
+    assert value.launch.issue.call_args.kwargs == {
+        "purpose": "published_view",
+        "version_id": None,
+        "path": None,
+    }
+
+
+def launch_headers():
+    return {"Content-Type": "application/json", "Authorization": "Bearer token"}
+
+
+@pytest.mark.parametrize("path", [None, "/", "/deck.html?presenter=1#/3"])
+def test_launch_passes_the_requested_path_exactly_as_sent(client, signed_in, path):
+    issue = AsyncMock(return_value={"ticket": "t"})
+    APP.state.hosted_applications = runtime(launch=SimpleNamespace(issue=issue))
+    app_id = uuid4()
+    response = client.post(
+        f"/v1/hosted-applications/{app_id}/launch",
+        json={"purpose": "published_view", "version_id": None, "path": path},
+        headers=launch_headers(),
+    )
+    assert response.status_code == 200
+    assert issue.await_args.args[1] == app_id
+    assert issue.await_args.kwargs == {
+        "purpose": "published_view",
+        "version_id": None,
+        "path": path,
+    }
+
+
+@pytest.mark.parametrize("path", ["//evil.example/", "/_platform/view", "/a/../b", "/a%2Fb", "/a b", "/" + "a" * 4097])
+def test_launch_refuses_a_path_outside_the_version(client, signed_in, path):
+    from codemie.service.hosted_applications.launch import HostedApplicationLaunchService
+
+    service = HostedApplicationLaunchService(SimpleNamespace(repository=SimpleNamespace()), SimpleNamespace())
+    APP.state.hosted_applications = runtime(launch=service)
+    response = client.post(
+        f"/v1/hosted-applications/{uuid4()}/launch",
+        json={"purpose": "published_view", "path": path},
+        headers=launch_headers(),
+    )
+    assert response.status_code == 422
+    assert hosted(response)["code"] == "INVALID_LAUNCH"
+
+
+def test_launch_path_must_be_a_string(client, signed_in):
+    issue = AsyncMock(return_value={})
+    APP.state.hosted_applications = runtime(launch=SimpleNamespace(issue=issue))
+    response = client.post(
+        f"/v1/hosted-applications/{uuid4()}/launch",
+        json={"purpose": "published_view", "path": ["/"]},
+        headers=launch_headers(),
+    )
+    assert response.status_code == 422
+    issue.assert_not_awaited()

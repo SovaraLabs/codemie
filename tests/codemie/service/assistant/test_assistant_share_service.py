@@ -18,6 +18,7 @@ import asyncio
 from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -32,6 +33,7 @@ from codemie.service.assistant.assistant_share_service import AssistantShareServ
 
 MODULE = "codemie.service.assistant.assistant_share_service"
 ASSISTANT_ID = "00000000-0000-0000-0000-000000000001"
+PROJECT_INSTANCE_ID = UUID("4d35d8a6-99eb-4a39-8dc5-49ad1c9ee37c")
 
 
 def _owner(user_id="owner-1"):
@@ -39,19 +41,24 @@ def _owner(user_id="owner-1"):
     u.id = user_id
     u.username = "owner"
     u.name = "Owner"
+    u.email = "owner@example.com"
     u.is_external_user = False
     u.project_names = []
     return u
 
 
-def _assistant(owner_id="owner-1", toolkits=None, mcp_servers=None, bedrock=None, bedrock_agentcore_runtime=None):
+def _assistant(
+    owner_id="owner-1", toolkits=None, mcp_servers=None, bedrock=None, bedrock_agentcore_runtime=None, codeminion=None
+):
     a = MagicMock()
     a.id = ASSISTANT_ID
     a.project = "proj"
+    a.name = "Assistant"
     a.toolkits = toolkits or []
     a.mcp_servers = mcp_servers or []
     a.bedrock = bedrock
     a.bedrock_agentcore_runtime = bedrock_agentcore_runtime
+    a.codeminion = codeminion
     a.is_owned_by = lambda u: u.id == owner_id
     a.is_global = False
     a.shared = False
@@ -83,6 +90,10 @@ class _Session:
     def execute(self, statement):
         self.statements.append(statement)
         return _Result(self.answers.pop(0) if self.answers else [])
+
+    def exec(self, statement):
+        self.statements.append(statement)
+        return _Result([("proj", PROJECT_INSTANCE_ID)])
 
     def add_all(self, rows):
         self.added.extend(rows)
@@ -221,6 +232,7 @@ def test_grant_event_payload_keeps_the_assistant_contract():
     assert event.event_type == AssistantEvent.GRANT_ADDED
     assert event.entity_type == ActivityEntityType.ASSISTANT
     assert event.entity_id == ASSISTANT_ID
+    assert event.project_instance_id == PROJECT_INSTANCE_ID
     assert event.actor_id == "owner-1"
     attrs = event.attributes
     assert attrs["actor_id"] == "owner-1"
@@ -251,14 +263,14 @@ def test_revoke_writes_event_only_for_deleted_rows():
 
 def test_remove_all_grants_audits_each_deleted_row_and_commits_its_own_session():
     with _env([_deleted("uid-1"), _deleted("uid-2")]) as (session, _):
-        AssistantShareService.remove_all_grants(_owner(), ASSISTANT_ID)
+        AssistantShareService.remove_all_grants(_owner(), ASSISTANT_ID, label="Helper")
     assert len(session.added) == 2 and session.commits == 1
 
 
 def test_remove_all_grants_with_caller_session_does_not_commit():
     session = _Session([_deleted("uid-1")])
     with patch.object(config, "ACTIVITY_EVENTS_ENABLED", True):
-        AssistantShareService.remove_all_grants(_owner(), ASSISTANT_ID, "proj", session)
+        AssistantShareService.remove_all_grants(_owner(), ASSISTANT_ID, "proj", session, label="Helper")
     assert len(session.added) == 1 and session.commits == 0
 
 
@@ -342,6 +354,36 @@ def test_personal_integration_detected_on_bedrock_settings(kwargs):
     assert get_settings.call_args.args[0] == ["aws1"]
 
 
+@pytest.mark.parametrize("field", ["integrations", "setup_integrations"])
+def test_personal_integration_detected_on_codeminion_lists(field):
+    cm = SimpleNamespace(integrations=[], setup_integrations=None)
+    setattr(cm, field, ["cm1"])
+    asst = _assistant(codeminion=cm)
+    with patch(
+        f"{MODULE}.Settings.get_by_ids", return_value=[MagicMock(id="cm1", setting_type=SettingType.USER)]
+    ) as get_settings:
+        assert AssistantShareService.assistant_uses_personal_integration(asst) is True
+    assert get_settings.call_args.args[0] == ["cm1"]
+
+
+def test_codeminion_with_only_project_settings_is_not_personal():
+    cm = SimpleNamespace(integrations=["cm1"], setup_integrations=["cm2"])
+    stored = [
+        MagicMock(id="cm1", setting_type=SettingType.PROJECT),
+        MagicMock(id="cm2", setting_type=SettingType.PROJECT),
+    ]
+    with patch(f"{MODULE}.Settings.get_by_ids", return_value=stored) as get_settings:
+        assert AssistantShareService.assistant_uses_personal_integration(_assistant(codeminion=cm)) is False
+    assert get_settings.call_args.args[0] == ["cm1", "cm2"]
+
+
+@pytest.mark.parametrize("cm", [SimpleNamespace(integrations=[], setup_integrations=None), None])
+def test_codeminion_without_settings_skips_lookup(cm):
+    with patch(f"{MODULE}.Settings.get_by_ids") as get_settings:
+        assert AssistantShareService.assistant_uses_personal_integration(_assistant(codeminion=cm)) is False
+    get_settings.assert_not_called()
+
+
 def test_personal_integration_without_settings_skips_lookup():
     with patch(f"{MODULE}.Settings.get_by_ids") as get_settings:
         assert AssistantShareService.assistant_uses_personal_integration(_assistant()) is False
@@ -355,17 +397,12 @@ def test_has_named_grants():
         assert AssistantShareService.has_named_grants(ASSISTANT_ID) is False
 
 
-@pytest.mark.parametrize("enabled,refused", [(True, True), (False, False)])
-def test_personal_integration_guard_is_inactive_when_user_management_disabled(enabled, refused):
+def test_personal_integration_guard_refuses_a_shared_assistant_with_personal_integrations():
     with (
-        patch(f"{MODULE}.config.ENABLE_USER_MANAGEMENT", enabled),
         patch.object(AssistantShareService, "has_named_grants", return_value=True),
         patch.object(AssistantShareService, "assistant_uses_personal_integration", return_value=True),
     ):
-        if refused:
-            with pytest.raises(ExtendedHTTPException):
-                AssistantShareService.ensure_no_personal_integration_if_shared(ASSISTANT_ID, _assistant())
-        else:
+        with pytest.raises(ExtendedHTTPException):
             AssistantShareService.ensure_no_personal_integration_if_shared(ASSISTANT_ID, _assistant())
 
 

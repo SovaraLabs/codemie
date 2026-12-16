@@ -41,7 +41,7 @@ from codemie.rest_api.security.user import User
 @pytest.fixture
 def super_admin_user():
     """Mock super admin user"""
-    with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(config, 'ENV', 'dev'):
         return User(
             id="super-admin",
             email="admin@example.com",
@@ -56,7 +56,7 @@ def super_admin_user():
 @pytest.fixture
 def project_admin_user():
     """Mock project admin user (not super admin, but admin of at least one project)"""
-    with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(config, 'ENV', 'dev'):
         return User(
             id="project-admin",
             email="padmin@example.com",
@@ -71,7 +71,7 @@ def project_admin_user():
 @pytest.fixture
 def regular_user():
     """Mock regular user (no admin privileges)"""
-    with patch.object(config, 'ENV', 'dev'), patch.object(config, 'ENABLE_USER_MANAGEMENT', True):
+    with patch.object(config, 'ENV', 'dev'):
         return User(
             id="regular-user",
             email="user@example.com",
@@ -93,11 +93,9 @@ def mock_request():
 class TestUserListEndpoint:
     """Test GET /v1/admin/users endpoint authorization (Story 17)"""
 
-    @patch("codemie.rest_api.routers.user_management_router.config")
     @patch("codemie.rest_api.routers.user_management_router.user_management_service")
-    def test_project_admin_can_access_list(self, mock_service, mock_config, project_admin_user):
+    def test_project_admin_can_access_list(self, mock_service, project_admin_user):
         """AC: Project admin can access GET /v1/admin/users successfully (200 OK)"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_service.list_users_with_flow.return_value = {
             "data": [
                 {
@@ -126,15 +124,13 @@ class TestUserListEndpoint:
         assert "data" in result
         mock_service.list_users_with_flow.assert_called_once()
 
-    @patch("codemie.rest_api.routers.user_management_router.config")
     @patch("codemie.rest_api.routers.user_management_router.user_management_service")
-    def test_project_admin_sees_all_users(self, mock_service, mock_config, project_admin_user):
+    def test_project_admin_sees_all_users(self, mock_service, project_admin_user):
         """AC: Project admin sees ALL users in the system (not filtered by project membership)
 
         Note: This test verifies the service is called with correct parameters.
         Actual filtering logic is tested in service layer tests.
         """
-        mock_config.ENABLE_USER_MANAGEMENT = True
 
         # Mock returns users from different projects
         mock_service.list_users_with_flow.return_value = {
@@ -162,11 +158,9 @@ class TestUserListEndpoint:
         call_kwargs = mock_service.list_users_with_flow.call_args[1]
         assert call_kwargs["filters"].projects is None
 
-    @patch("codemie.rest_api.routers.user_management_router.config")
     @patch("codemie.rest_api.routers.user_management_router.user_management_service")
-    def test_project_admin_can_search_users(self, mock_service, mock_config, project_admin_user):
+    def test_project_admin_can_search_users(self, mock_service, project_admin_user):
         """AC: Project admin can search users by email, username, name"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_service.list_users_with_flow.return_value = {
             "data": [{"id": "u1", "email": "john@example.com"}],
             "pagination": {"total": 1, "page": 0, "per_page": 20},
@@ -190,11 +184,9 @@ class TestUserListEndpoint:
         assert call_kwargs["filters"].user_type is None
         assert call_kwargs["filters"].platform_role is None
 
-    @patch("codemie.rest_api.routers.user_management_router.config")
     @patch("codemie.rest_api.routers.user_management_router.user_management_service")
-    def test_project_admin_can_use_pagination(self, mock_service, mock_config, project_admin_user):
+    def test_project_admin_can_use_pagination(self, mock_service, project_admin_user):
         """AC: Project admin can use filters and pagination"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_service.list_users_with_flow.return_value = {
             "data": [],
             "pagination": {"total": 50, "page": 2, "per_page": 10},
@@ -218,11 +210,9 @@ class TestUserListEndpoint:
         assert call_args["filters"].projects == ["project-x"]
         assert call_args["filters"].user_type == "regular"
 
-    @patch("codemie.rest_api.routers.user_management_router.config")
     @patch("codemie.rest_api.routers.user_management_router.user_management_service")
-    def test_super_admin_access_unchanged(self, mock_service, mock_config, super_admin_user):
+    def test_super_admin_access_unchanged(self, mock_service, super_admin_user):
         """AC: Super admin access is unchanged (full access)"""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_service.list_users_with_flow.return_value = {
             "data": [],
             "pagination": {"total": 0, "page": 0, "per_page": 20},
@@ -252,7 +242,6 @@ class TestOtherEndpointsRemainSuperAdminOnly:
     ):
         """AC: Project admin receives 403 when calling admin_access_only dependency"""
         mock_config.ENV = "production"  # Override local dev environment
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_request.state.user = project_admin_user
 
         with pytest.raises(ExtendedHTTPException) as exc_info:
@@ -266,7 +255,6 @@ class TestOtherEndpointsRemainSuperAdminOnly:
     async def test_super_admin_retains_full_access(self, mock_config, mock_request, super_admin_user):
         """AC: Super admin can still access all admin endpoints"""
         # Ensure user management is enabled so is_admin returns is_admin
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_config.ENV = "test"  # Not local, to test actual logic
         mock_request.state.user = super_admin_user
 
@@ -347,6 +335,44 @@ class TestBackwardCompatibility:
                             ), f"{method} {path} should use admin_access_only"
 
 
+class TestUserListPrivilegeFlag:
+    """EPMCDME-16078: router tells the service whether the caller may list any project."""
+
+    @staticmethod
+    def _user(**overrides):
+        with patch.object(config, 'ENV', 'dev'):
+            return User(
+                id="u1",
+                email="u1@example.com",
+                username="u1",
+                name="U1",
+                project_names=["project-a"],
+                admin_project_names=[],
+                **overrides,
+            )
+
+    @pytest.mark.parametrize(
+        "overrides,expected",
+        [
+            ({"is_admin": True}, True),
+            ({"is_maintainer": True}, True),
+            ({"is_auditor": True}, True),
+            ({"admin_project_names": ["project-a"]}, False),
+            ({}, False),
+        ],
+        ids=["admin", "maintainer", "auditor", "project_admin", "regular"],
+    )
+    @patch("codemie.rest_api.routers.user_management_router.user_management_service")
+    def test_is_privileged_passed_to_service(self, mock_service, overrides, expected):
+        user = self._user(**{k: v for k, v in overrides.items() if k != "admin_project_names"})
+        if "admin_project_names" in overrides:
+            user.admin_project_names = overrides["admin_project_names"]
+
+        list_users(page=0, per_page=20, search=None, filters=None, sort_by=None, sort_order="asc", user=user)
+
+        assert mock_service.list_users_with_flow.call_args[1]["is_privileged"] is expected
+
+
 class TestRemapUserEndpoint:
     """Test POST /v1/admin/users/remap endpoint (EPMCDME-16560)."""
 
@@ -355,7 +381,6 @@ class TestRemapUserEndpoint:
     async def test_remap_user_requires_superadmin(self, mock_config, mock_request, project_admin_user):
         """AC: a non-admin (project-admin-only) caller is rejected by the route's own dependency."""
         mock_config.ENV = "production"
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_request.state.user = project_admin_user
 
         remap_route = next(
@@ -371,18 +396,16 @@ class TestRemapUserEndpoint:
             await admin_access_only(mock_request)
         assert exc_info.value.code == 403
 
-    @patch("codemie.rest_api.routers.user_management_router.config")
     @patch("codemie.rest_api.routers.user_management_router.UserRemapService")
-    def test_remap_user_delegates_to_service(self, mock_remap_service, mock_config, super_admin_user):
+    def test_remap_user_delegates_to_service(self, mock_remap_service, super_admin_user):
         """AC: the route only validates the feature flag and delegates all logic to UserRemapService."""
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_remap_service.remap_user_flow.return_value = {"id": "new-1"}
 
         data = UserRemapRequest(old_user_id="old-1", new_user_id="new-1")
 
         result = remap_user(data=data, user=super_admin_user, _=None)
 
-        mock_remap_service.remap_user_flow.assert_called_once_with("old-1", "new-1", super_admin_user.id)
+        mock_remap_service.remap_user_flow.assert_called_once_with("old-1", "new-1", super_admin_user)
         assert result == {"id": "new-1"}
 
 
@@ -411,7 +434,6 @@ class TestRemapAdminGate:
     @patch("codemie.rest_api.security.user.config")
     async def test_bootstrapped_superadmin_admin_and_maintainer_passes_remap_gate(self, mock_config, mock_request):
         mock_config.ENV = "production"
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_request.state.user = User(
             id="bootstrap-admin",
             email="admin@example.com",
@@ -427,7 +449,6 @@ class TestRemapAdminGate:
     @patch("codemie.rest_api.security.user.config")
     async def test_user_without_admin_flag_gets_403_on_remap(self, mock_config, mock_request):
         mock_config.ENV = "production"
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_request.state.user = User(
             id="plain-user",
             email="plain@example.com",
@@ -446,7 +467,6 @@ class TestRemapAdminGate:
     @patch("codemie.rest_api.security.user.config")
     async def test_admin_passes_remap_gate(self, mock_config, mock_request, super_admin_user):
         mock_config.ENV = "production"
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_request.state.user = super_admin_user
 
         await admin_access_only(mock_request)
@@ -455,7 +475,6 @@ class TestRemapAdminGate:
     @patch("codemie.rest_api.security.user.config")
     async def test_project_admin_gets_403_on_remap(self, mock_config, mock_request, project_admin_user):
         mock_config.ENV = "production"
-        mock_config.ENABLE_USER_MANAGEMENT = True
         mock_request.state.user = project_admin_user
 
         with pytest.raises(ExtendedHTTPException) as exc_info:

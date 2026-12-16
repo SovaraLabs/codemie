@@ -34,20 +34,41 @@ from codemie.rest_api.models.permission import ResourceType, ShareLink
 from codemie.rest_api.models.user_management import UserDB
 from codemie.service.activity.activity_models import ActivityDomain
 from codemie.service.activity.activity_repository import activity_event_repository
+from codemie.service.hosted_applications.grant_descriptor import MANAGERS_ONLY
 from codemie.service.permission import named_grant_service, share_link_service, share_link_types
 
 HOSTED = ResourceType.HOSTED_APPLICATION
 ACTOR = SimpleNamespace(
-    id="u-1", username="owner", name="Owner", user_type="regular", is_admin=False, is_maintainer=False
+    id="u-1",
+    username="owner",
+    name="Owner",
+    email="owner@example.com",
+    user_type="regular",
+    is_admin=False,
+    is_maintainer=False,
+    admin_project_names=[],
 )
 OPENER = SimpleNamespace(
-    id="u-2", username="opener", name="Opener", user_type="regular", is_admin=False, is_maintainer=False
+    id="u-2",
+    username="opener",
+    name="Opener",
+    email="opener@example.com",
+    user_type="regular",
+    is_admin=False,
+    is_maintainer=False,
+    admin_project_names=[],
 )
 PROJECT = "team-a"
 
 
 def _app(owner="u-1", security_state="clear"):
-    return SimpleNamespace(id=uuid4(), created_by=SimpleNamespace(id=owner), security_state=security_state)
+    return SimpleNamespace(
+        id=uuid4(),
+        name="App",
+        created_by=SimpleNamespace(id=owner),
+        security_state=security_state,
+        project="demo",
+    )
 
 
 @compiles(JSONB, "sqlite")
@@ -108,7 +129,7 @@ def events(monkeypatch):
 def removed(monkeypatch):
     calls = []
 
-    async def remove_link_grants(actor, resource_type, resource_id, link_id, project, session):
+    async def remove_link_grants(actor, resource_type, resource_id, link_id, project, session, label=None):
         calls.append((actor.id, resource_type, resource_id, link_id, project))
 
     monkeypatch.setattr(named_grant_service, "aremove_link_grants", remove_link_grants)
@@ -173,6 +194,7 @@ async def test_create_returns_the_same_live_link_with_one_created_event(session,
     assert first.token_sha256 == hashlib.sha256(first.token.encode()).hexdigest()
     assert [event.event_type for event in events] == ["hosted_application.share_link.created"]
     assert events[0].domain == ActivityDomain.HOSTED_APPLICATION
+    assert events[0].project_name == PROJECT
     attributes = events[0].attributes
     assert attributes["link_id"] == str(first.id)
     assert (attributes["resource_type"], attributes["resource_id"]) == ("hosted_application", str(app.id))
@@ -227,7 +249,7 @@ async def test_revoke_tombstones_the_link_and_removes_its_grants_in_one_step(ses
     link = await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
     events.clear()
 
-    revoked_id = await share_link_service.arevoke(session, HOSTED, app.id, ACTOR, PROJECT)
+    revoked_id = await share_link_service.arevoke(session, HOSTED, app.id, ACTOR, PROJECT, "Label")
 
     assert revoked_id == link.id
     row = await share_link_service.areload(session, link.id)
@@ -241,12 +263,12 @@ async def test_revoke_tombstones_the_link_and_removes_its_grants_in_one_step(ses
 
 @pytest.mark.asyncio
 async def test_revoke_without_live_link_returns_none_and_writes_nothing(session, events, removed):
-    assert await share_link_service.arevoke(session, HOSTED, uuid4(), ACTOR, PROJECT) is None
+    assert await share_link_service.arevoke(session, HOSTED, uuid4(), ACTOR, PROJECT, "Label") is None
     assert events == [] and removed == []
 
 
 @pytest.mark.asyncio
-async def test_checked_revoke_refuses_anyone_but_owner_or_admin_before_any_change(session, events, removed):
+async def test_checked_revoke_refuses_a_non_manager_before_any_change(session, events, removed):
     app = _app()
     await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
     events.clear()
@@ -266,30 +288,60 @@ async def test_owner_revoke_is_allowed_while_suspended(session, events, removed)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flag", ["is_admin", "is_maintainer"])
-async def test_a_platform_admin_or_maintainer_revokes_as_the_actor(session, events, removed, flag):
-    """AR-1: the hosted ``may_revoke`` rule is owner OR ``grant_remover``; the admin is the audit actor."""
+@pytest.mark.parametrize("role", ["is_admin", "is_maintainer", "project_admin"])
+async def test_a_sharing_manager_revokes_as_the_actor(session, events, removed, role):
+    """The sharing rule decides a revoke: a platform admin, maintainer or project admin is the audit actor."""
     app = _app()
     link = await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
     events.clear()
-    admin = SimpleNamespace(
+    manager = SimpleNamespace(
         id="u-9",
         username="admin",
         name="Admin",
+        email="admin@example.com",
         user_type="regular",
-        is_admin=flag == "is_admin",
-        is_maintainer=flag == "is_maintainer",
+        is_admin=role == "is_admin",
+        is_maintainer=role == "is_maintainer",
+        admin_project_names=[app.project] if role == "project_admin" else [],
     )
-    assert await share_link_service.arevoke_checked(session, HOSTED, app, admin, PROJECT) == link.id
+    assert await share_link_service.arevoke_checked(session, HOSTED, app, manager, PROJECT) == link.id
     assert (await share_link_service.areload(session, link.id)).revoked_by.id == "u-9"
     assert removed == [("u-9", HOSTED, app.id, link.id, PROJECT)]
+
+
+@pytest.mark.asyncio
+async def test_a_non_manager_revoke_is_refused_with_the_managers_only_message(session, events, removed):
+    app = _app()
+    await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
+    admin_of_other_project = SimpleNamespace(
+        id="u-9",
+        username="x",
+        name="x",
+        user_type="regular",
+        is_admin=False,
+        is_maintainer=False,
+        admin_project_names=["other"],
+    )
+    with pytest.raises(HostedApplicationError) as error:
+        await share_link_service.arevoke_checked(session, HOSTED, app, admin_of_other_project, PROJECT)
+    assert error.value.status == 403
+    assert error.value.message == MANAGERS_ONLY
 
 
 @pytest.mark.asyncio
 async def test_an_external_admin_may_not_revoke(session, events, removed):
     app = _app()
     await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
-    admin = SimpleNamespace(id="u-9", username="x", name="x", user_type="external", is_admin=True, is_maintainer=False)
+    admin = SimpleNamespace(
+        id="u-9",
+        username="x",
+        name="x",
+        email="x@example.com",
+        user_type="external",
+        is_admin=True,
+        is_maintainer=False,
+        admin_project_names=[],
+    )
     with pytest.raises(HostedApplicationError):
         await share_link_service.arevoke_checked(session, HOSTED, app, admin, PROJECT)
 
@@ -299,7 +351,7 @@ async def test_new_link_after_revoke_has_a_new_token(session, events, removed):
     app = _app()
     old = await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
     old_token = old.token
-    await share_link_service.arevoke(session, HOSTED, app.id, ACTOR, PROJECT)
+    await share_link_service.arevoke(session, HOSTED, app.id, ACTOR, PROJECT, "Label")
 
     new = await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
 
@@ -326,7 +378,7 @@ def test_token_lookup_binds_only_the_digest():
 async def test_no_event_attribute_contains_the_token(session, events, removed):
     app = _app()
     link = await share_link_service.acreate(session, HOSTED, app, ACTOR, PROJECT)
-    await share_link_service.arevoke(session, HOSTED, app.id, ACTOR, PROJECT)
+    await share_link_service.arevoke(session, HOSTED, app.id, ACTOR, PROJECT, "Label")
 
     assert len(events) == 2
     for event in events:
@@ -356,7 +408,7 @@ def opening(monkeypatch):
         state.locks.append(resource_id)
         if state.lock_hook:
             await state.lock_hook()
-        return SimpleNamespace(id=resource_id, project=PROJECT) if state.locked else None
+        return SimpleNamespace(id=resource_id, name="App", project=PROJECT) if state.locked else None
 
     async def alink_grant(session, resource_type, resource, user, link_id, project, granted_by):
         state.grants.append((resource_type, resource.id, user.id, link_id, project, granted_by))

@@ -95,7 +95,11 @@ class ActiveProjectBudgetRestoreService:
                     event_type=BudgetManagementEvent.PROJECT_BUDGET_RESTORED,
                     entity_type=ActivityEntityType.BUDGET,
                     entity_id=budget.budget_id,
+                    entity_label=budget.name,
                     attributes=attributes if attributes else None,
+                    project_name=project_name,
+                    actor_email=None,
+                    actor_display_name=None,
                 ),
                 session,
             )
@@ -124,24 +128,16 @@ class ActiveProjectBudgetRestoreService:
         result = await session.execute(stmt)
         admin_emails = result.scalars().all()
 
-        if cost_center_name:
-            reason = f"its cost center <strong>{cost_center_name}</strong> is now marked as active"
-        else:
-            reason = "the project is now marked as active"
-
         for email_addr in admin_emails:
-            subject = f"Project budget restored: {project_name}"
-            html_body = (
-                f"<p>The budget for project <strong>{project_name}</strong> has been restored "
-                f"because {reason}.</p>"
-                f"<p>Resource spend will resume against the project budget.</p>"
-            )
             try:
-                await email_service.send_email(email_addr, subject, html_body)
+                await email_service.send_budget_restored_email(
+                    email_addr, project_name, cost_center_name=cost_center_name
+                )
             except Exception:
                 logger.warning(
                     f"component=active_project_budget_restore event=admin_notify_failed "
-                    f"project={project_name!r} email={email_addr!r}"
+                    f"project={project_name!r} email={email_addr!r}",
+                    exc_info=True,
                 )
 
 

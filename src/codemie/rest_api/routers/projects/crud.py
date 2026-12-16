@@ -16,14 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Annotated, Any, Literal, Optional
-from uuid import UUID
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query, Request
-from pydantic import BeforeValidator
 
 from codemie.clients.postgres import get_session
-from codemie.configs import config
 from codemie.core.exceptions import ExtendedHTTPException
 from codemie.rest_api.models.project import (
     PaginatedProjectListResponse,
@@ -35,15 +32,16 @@ from codemie.rest_api.models.project import (
     ProjectListItem,
     ProjectMember,
 )
+from codemie.repository.application_repository import ProjectListFilters, ProjectListPage
+from codemie.rest_api.routers.projects._list_query import ProjectListQuery
 from codemie.rest_api.routers.projects._common import (
-    _ensure_user_management_enabled,
     _resolve_cost_center_name,
 )
+from codemie.rest_api.security.idp_lock import require_no_idp_lock
 from codemie.rest_api.security.authentication import authenticate
 from codemie.rest_api.security.user import User
 from codemie.service.budget.budget_enums import BudgetCategory
-from codemie.service.budget.feature_gate import is_budget_management_enabled
-from codemie.service.budget.provider_registry import get_active_provider
+from codemie.service.budget.feature_gate import is_budget_enforcement_active, is_budget_management_enabled
 from codemie.service.project import cli_analytics_policy
 from codemie.service.project.project_service import project_service
 from codemie.service.project.project_spending_service import (
@@ -70,26 +68,11 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-def _drop_blank_query_values(values: list[str] | None) -> list[str] | None:
-    """Drop empty repeated query values so `?param=` means no filter."""
-    if values is None:
-        return None
-    kept = [value for value in values if value.strip()]
-    return kept or None
-
-
 def _list_projects_sync(
     user_id: str,
     is_admin: bool,
-    search: str | None,
-    page: int,
-    per_page: int,
-    has_assigned_budgets: bool,
-    budget_category: str | None,
-    cost_center_ids: list[UUID] | None,
-    include_counters: bool,
-    sort_by: str | None,
-    sort_order: str,
+    filters: ProjectListFilters,
+    paging: ProjectListPage,
 ) -> tuple:
     """Synchronous wrapper for project list — runs in a threadpool from async handlers."""
     with get_session() as session:
@@ -97,15 +80,8 @@ def _list_projects_sync(
             session=session,
             user_id=user_id,
             is_admin=is_admin,
-            search=search,
-            page=page,
-            per_page=per_page,
-            has_assigned_budgets=has_assigned_budgets,
-            budget_category=budget_category,
-            cost_center_ids=cost_center_ids,
-            include_counters=include_counters,
-            sort_by=sort_by,
-            sort_order=sort_order,
+            filters=filters,
+            paging=paging,
         )
 
 
@@ -126,14 +102,9 @@ def _get_project_detail_sync(
         )
 
 
-def _is_budget_provider_active() -> bool:
-    provider = get_active_provider()
-    return bool(config.LLM_PROXY_BUDGET_CHECK_ENABLED) and provider.provider_name != "noop"
-
-
 def _ensure_project_budget_list_supported() -> None:
     """Require active budget enforcement for explicit project-budget filter params."""
-    if not _is_budget_provider_active():
+    if not is_budget_enforcement_active():
         raise ExtendedHTTPException(
             code=400,
             message="Project budget filtering requires budget enforcement provider configuration",
@@ -194,9 +165,12 @@ async def _attach_assigned_budget_summaries(
 
 
 @router.post("/projects", response_model=ProjectCreateResponse, status_code=201)
-def create_project(payload: ProjectCreateRequest, user: User = Depends(authenticate)):
+def create_project(
+    payload: ProjectCreateRequest,
+    user: User = Depends(authenticate),
+    __: None = Depends(require_no_idp_lock),
+):
     """Create a new shared project."""
-    _ensure_user_management_enabled()
     cli_analytics_policy.require_write(user, payload.model_fields_set)
     create_kwargs = {
         "user": user,
@@ -234,45 +208,8 @@ def create_project(payload: ProjectCreateRequest, user: User = Depends(authentic
 
 @router.get("/projects", response_model=PaginatedProjectListResponse)
 async def list_projects(
-    search: Optional[str] = Query(
-        None,
-        description=(
-            "Search by display name (falling back to technical name when unset) or "
-            "description (substring match, visibility-filtered)"
-        ),
-    ),
-    page: int = Query(0, ge=0, description="Page number (0-indexed)"),
-    per_page: int = Query(20, ge=10, le=100, description="Items per page (10-100)"),
-    include_counters: bool = Query(
-        True,
-        description="Include per-project resource counters (assistants, workflows, integrations, datasources, skills)",
-    ),
-    include_spending: bool = Query(
-        False,
-        description="Include compact spending summary for manageable projects",
-    ),
-    include_budgets: bool = Query(
-        False,
-        description="Include compact assigned budget summaries for project rows",
-    ),
-    has_assigned_budgets: bool = Query(
-        False,
-        description="Return only projects with at least one active assigned project budget",
-    ),
-    budget_category: Optional[BudgetCategory] = Query(
-        None,
-        description="Filter assigned project budgets by category",
-    ),
-    sort_by: Optional[Literal["name", "created_at"]] = Query(
-        None, description="Sort field; ignored when search is active (relevance ordering takes precedence)"
-    ),
-    sort_order: Literal["asc", "desc"] = Query("asc", description="Sort direction"),
-    cost_center_ids: Annotated[
-        list[UUID] | None,
-        Query(description="Return projects assigned to any of these cost centers"),
-        BeforeValidator(_drop_blank_query_values),
-    ] = None,
-    user: User = Depends(authenticate),
+    query: Annotated[ProjectListQuery, Depends()],
+    user: Annotated[User, Depends(authenticate)],
 ):
     """List projects visible to current user with pagination and search.
 
@@ -285,37 +222,29 @@ async def list_projects(
     When include_spending=true, compact spending summaries are added for manageable projects
     (global admins and project admins only).
     """
-
-    _ensure_user_management_enabled()
-    if has_assigned_budgets or budget_category is not None:
+    if query.has_assigned_budgets or query.budget_category is not None:
         _ensure_project_budget_list_supported()
 
     enriched_projects, total_count = await asyncio.to_thread(
         _list_projects_sync,
         user_id=user.id,
         is_admin=user.is_admin or getattr(user, "is_auditor", False),
-        search=search,
-        page=page,
-        per_page=per_page,
-        has_assigned_budgets=has_assigned_budgets,
-        budget_category=_budget_category_value(budget_category),
-        cost_center_ids=cost_center_ids,
-        include_counters=include_counters,
-        sort_by=sort_by,
-        sort_order=sort_order,
+        filters=query.filters(user),
+        paging=query.paging(),
     )
 
-    items = [ProjectListItem(**_with_visible_cli_analytics(user, proj)) for proj in enriched_projects]
+    scope = cli_analytics_policy.view_scope(user)
+    items = [ProjectListItem(**_with_visible_cli_analytics(scope, proj)) for proj in enriched_projects]
 
-    if include_budgets and is_budget_management_enabled() and _is_budget_provider_active():
-        await _attach_assigned_budget_summaries(items, budget_category)
+    if query.include_budgets and is_budget_management_enabled() and is_budget_enforcement_active():
+        await _attach_assigned_budget_summaries(items, query.budget_category)
 
-    if include_spending and is_budget_management_enabled():
+    if query.include_spending and is_budget_management_enabled():
         await attach_project_spending_summaries(items, enriched_projects, user)
 
     return PaginatedProjectListResponse(
         data=items,
-        pagination=PaginationInfo(total=total_count, page=page, per_page=per_page),
+        pagination=PaginationInfo(total=total_count, page=query.page, per_page=query.per_page),
     )
 
 
@@ -348,9 +277,6 @@ async def get_project_detail(
     - Optional spending summary and widget breakdown (when include_spending=true,
       visible to global admins and project admins only)
     """
-
-    _ensure_user_management_enabled()
-
     project_detail = await asyncio.to_thread(
         _get_project_detail_sync,
         project_name=project_name,
@@ -359,7 +285,9 @@ async def get_project_detail(
         action=f"{request.method} {request.url.path}",
     )
 
-    response = _build_project_detail_response(_with_visible_cli_analytics(user, project_detail), project_name)
+    response = _build_project_detail_response(
+        _with_visible_cli_analytics(cli_analytics_policy.view_scope(user), project_detail), project_name
+    )
 
     if include_spending and is_budget_management_enabled() and can_see_project_spending(user, project_detail):
         await attach_project_detail_spending(
@@ -371,19 +299,20 @@ async def get_project_detail(
     return response
 
 
-def _with_visible_cli_analytics(user: User, project: dict[str, Any]) -> dict[str, Any]:
+def _with_visible_cli_analytics(
+    scope: cli_analytics_policy.CliAnalyticsScope, project: dict[str, Any]
+) -> dict[str, Any]:
     """Copy of the project dict whose cli_analytics_enabled is None (omitted) unless the viewer may see it."""
     return {
         **project,
-        "cli_analytics_enabled": cli_analytics_policy.visible_value(
-            user, project["name"], project.get("cli_analytics_enabled", False)
-        ),
+        "cli_analytics_enabled": scope.visible_value(project["name"], project.get("cli_analytics_enabled", False)),
     }
 
 
 def _build_project_detail_response(project_detail: dict, project_name: str) -> ProjectDetailResponse:
     return ProjectDetailResponse(
         name=project_detail["name"],
+        project_instance_id=project_detail["project_instance_id"],
         display_name=project_detail.get("display_name"),
         description=project_detail["description"],
         project_type=project_detail["project_type"],

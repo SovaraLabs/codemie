@@ -54,6 +54,7 @@ from codemie.service.spend.identity_bridge import resolve_identity
 from codemie.service.spend.ledger import PersonalHolder
 from codemie.service.spend.spend_service import spend_service
 from codemie.service.analytics.handlers.member_spend_service import member_spend_service
+from codemie.service.analytics.insights_feature_gate import analytics_insights_guard
 from codemie.service.analytics.spending_formatter import (
     build_money_metric,
     build_spending_metrics,
@@ -62,7 +63,7 @@ from codemie.service.analytics.spending_formatter import (
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=analytics_insights_guard)
 
 
 async def _consumed_per_budget_category(
@@ -275,12 +276,6 @@ async def get_user_spending(
 
 async def _resolve_admin_budget_subject(user: "User", user_id: str) -> tuple[str, str | None, str | None]:
     """Look up target user for admin budget view; raise if not found or not authorized."""
-    if not config.ENABLE_USER_MANAGEMENT:
-        raise ExtendedHTTPException(
-            code=status.HTTP_400_BAD_REQUEST,
-            message="user_id parameter requires ENABLE_USER_MANAGEMENT to be enabled.",
-            help="Remove the user_id parameter or enable user management.",
-        )
     from codemie.clients.postgres import get_session
     from codemie.repository.user_project_repository import user_project_repository
     from codemie.service.user.user_management_service import UserManagementService
@@ -333,8 +328,7 @@ async def get_user_budget_usage(
         description=(
             "Optional target user ID. When provided, returns budget usage for that user. "
             "Requires the caller to be a global admin, maintainer, or project admin "
-            "for at least one project the target user belongs to. "
-            "Only valid when ENABLE_USER_MANAGEMENT=True."
+            "for at least one project the target user belongs to."
         ),
     ),
 ) -> TabularResponse:

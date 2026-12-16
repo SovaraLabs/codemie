@@ -25,7 +25,7 @@ from codemie.service.project import cli_analytics_policy as policy
 
 
 def make_user(**kwargs) -> User:
-    with patch.object(config, "ENV", "dev"), patch.object(config, "ENABLE_USER_MANAGEMENT", True):
+    with patch.object(config, "ENV", "dev"):
         return User(id="u-1", email="u@example.com", **kwargs)
 
 
@@ -54,6 +54,32 @@ def test_role_matrix(label, kwargs, can_view, can_write):
         with pytest.raises(ExtendedHTTPException) as exc:
             policy.require_write(user, {"cli_analytics_enabled"})
         assert exc.value.code == 403
+
+
+SCOPE_CASES = [
+    ("admin", {"is_admin": True}, True, frozenset()),
+    ("maintainer", {"is_maintainer": True}, True, frozenset()),
+    ("project_admin", {"admin_project_names": ["a", "b"]}, False, frozenset({"a", "b"})),
+    ("auditor", {"is_auditor": True, "is_admin": False}, False, frozenset()),
+    ("plain", {"project_names": ["a"]}, False, frozenset()),
+]
+
+
+@pytest.mark.parametrize(("label", "kwargs", "global_view", "names"), SCOPE_CASES, ids=[c[0] for c in SCOPE_CASES])
+def test_view_scope_per_role(label, kwargs, global_view, names):
+    scope = policy.view_scope(make_user(**kwargs))
+
+    assert scope.global_view is global_view
+    assert scope.project_names == names
+
+
+@pytest.mark.parametrize(("label", "kwargs", "can_view", "can_write"), ROLES, ids=[r[0] for r in ROLES])
+def test_scope_allows_agrees_with_visible_value(label, kwargs, can_view, can_write):
+    user = make_user(**kwargs)
+    scope = policy.view_scope(user)
+
+    for name in ("proj", "other", "unknown"):
+        assert scope.allows(name) == (policy.visible_value(user, name, True) is not None)
 
 
 def test_require_write_ignores_requests_without_the_field():

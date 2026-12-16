@@ -31,6 +31,7 @@ from codemie.repository.cli_analytics.postgres.rollups import (
     _resolved,
 )
 from codemie.repository.cli_analytics.postgres.request_routes import REQUEST_ROUTES_CTE, request_route
+from codemie.repository.cli_analytics.postgres.route_identity import group_model, routed_predicate
 from codemie.repository.cli_analytics.vocabulary import SKILL_DISPATCH_EVENT, EventKind
 
 _API_REQUEST = int(EventKind.API_REQUEST)
@@ -43,7 +44,7 @@ _C = 'COLLATE "C"'
 # raw model and totals, <= 5 s) and tier 3 (a partial positive-output snapshot, <= 30 s), the last two resolved one to
 # one with the rollups' own walk (each transcript request takes its nearest free record). One `day` stands for the
 # whole session, as no pair may be cut at midnight here.
-_PAIRED_REQUESTS = f"""WITH RECURSIVE
+_PAIRING = f"""WITH RECURSIVE
             t AS MATERIALIZED (
                 SELECT x.*, (x.ts AT TIME ZONE 'UTC')::date AS t_day,
                        row_number() OVER (PARTITION BY x.session_id ORDER BY x.ts, x.tkey) AS tid
@@ -55,6 +56,7 @@ _PAIRED_REQUESTS = f"""WITH RECURSIVE
                              max(u.cache_creation_5m_tokens) AS cache_5m, max(u.cache_creation_1h_tokens) AS cache_1h,
                              max(u.scope_kind) AS scope_kind, max(u.scope_name) AS scope_name,
                              max(u.agent_id) AS agent_id, max(u.agent_type) AS agent_type,
+                             {group_model("u.model")} AS model, max(u.thinking_tokens) AS thinking_tokens,
                              (max(nullif(u.stop_reason, '')) IS NULL AND NOT coalesce(bool_or(u.is_api_error), false))
                                  AS partial,
                              coalesce(nullif(u.request_id, ''), nullif(u.message_id, ''),
@@ -93,12 +95,54 @@ _PAIRED_REQUESTS = f"""WITH RECURSIVE
                 SELECT day, session_id, tid, oid FROM p2
                 UNION ALL
                 {_resolved("3")}
-            )
+            )"""
+
+_PAIRED_REQUESTS = f"""{_PAIRING}
             SELECT o.okey, o.ts, o.prompt_id, o.model, o.cost_usd, o.input_tokens, o.output_tokens, o.cache_read_tokens,
-                   o.cache_creation_tokens, o.attrs, t.scope_kind, t.scope_name, coalesce(t.agent_id, '') AS agent_id
+                   o.cache_creation_tokens, o.attrs, t.scope_kind, t.scope_name,
+                   coalesce(t.agent_id, '') AS agent_id, t.cache_5m, t.cache_1h
             FROM p
             JOIN t ON t.tid = p.tid
             JOIN o ON o.oid = p.oid"""
+
+
+# What the session's listed requests take from the pairing (see get_session_detail_events), as the cost rollup writes
+# its requests: a paired OTel record takes the cache-write split of its transcript request when that has one
+# (`split`: `okey`, the write total, 5m and 1h); a transcript request with no partner is a request of its own
+# (`unpaired`: its time, route-aware model name, tokens and split, NULL where the transcript has none).
+REQUEST_PAIRS = f"""{_PAIRING}
+            SELECT 'split' AS part, o.okey, NULL::timestamptz AS ts, NULL::text AS model_name,
+                   NULL::bigint AS input_tokens, NULL::bigint AS output_tokens, NULL::bigint AS cache_read_tokens,
+                   coalesce(t.cache_5m, 0) + coalesce(t.cache_1h, 0) AS cache_creation_tokens,
+                   coalesce(t.cache_5m, 0) AS cache_5m, coalesce(t.cache_1h, 0) AS cache_1h,
+                   NULL::bigint AS thinking_tokens
+            FROM p
+            JOIN t ON t.tid = p.tid
+            JOIN o ON o.oid = p.oid
+            WHERE t.cache_5m IS NOT NULL OR t.cache_1h IS NOT NULL
+            UNION ALL
+            SELECT 'unpaired', NULL, t.ts,
+                   CASE WHEN {routed_predicate("t.model", "t.model_raw")} THEN t.model ELSE t.model_raw END,
+                   t.input_tokens, t.output_tokens, t.cache_read_tokens,
+                   coalesce(t.cache_5m, 0) + coalesce(t.cache_1h, 0), t.cache_5m, t.cache_1h, t.thinking_tokens
+            FROM t
+            WHERE NOT EXISTS (SELECT 1 FROM p WHERE p.tid = t.tid)"""  # noqa: S608 - code constants
+
+# The CTEs `request_pairs` and `pair_splits`: the `split` rows of REQUEST_PAIRS as one jsonb object
+# okey -> [total, 5m, 1h], read by `pair_split` in O(log n) per record, like `request_routes`.
+REQUEST_PAIRS_CTES = f"""request_pairs AS MATERIALIZED (
+            {REQUEST_PAIRS}
+        ), pair_splits AS MATERIALIZED (
+            SELECT coalesce(jsonb_object_agg(okey, jsonb_build_array(cache_creation_tokens, cache_5m, cache_1h)),
+                            '{{}}'::jsonb) AS splits
+            FROM request_pairs WHERE part = 'split'
+        )"""  # noqa: S608 - code constants
+
+
+def pair_split(okey: str, index: int) -> str:
+    """The cache-write total (0), 5m (1) or 1h (2) tokens of the transcript request paired with the OTel record whose
+    row identity is `okey`; NULL when the record has no partner or its partner carries no split."""
+    return f"(((SELECT ps.splits FROM pair_splits ps) -> ({okey})) ->> {index})::bigint"  # noqa: S608 - code constants
 
 
 INLINE_SKILL_CTES = f"""{REQUEST_ROUTES_CTE}, paired_requests AS MATERIALIZED (
@@ -106,7 +150,7 @@ INLINE_SKILL_CTES = f"""{REQUEST_ROUTES_CTE}, paired_requests AS MATERIALIZED (
         ), inline_attributed AS (
             -- the paired main-thread requests the plugin attributed to a skill
             SELECT okey, ts, prompt_id, model, cost_usd, input_tokens, output_tokens, cache_read_tokens,
-                   cache_creation_tokens, attrs, scope_name AS skill_name
+                   cache_creation_tokens, attrs, scope_name AS skill_name, cache_5m, cache_1h
             FROM paired_requests
             WHERE scope_kind = 'skill' AND agent_id = ''
         ), inline_window AS (
@@ -126,7 +170,7 @@ INLINE_SKILL_CTES = f"""{REQUEST_ROUTES_CTE}, paired_requests AS MATERIALIZED (
             -- (usage_requests scope_kind = skill) and the rollups' pairing matched (see inline_attributed). Read once
             -- here, so the sums and the per-model sums below never scan the session again per dispatch
             -- `model`: the price name (see request_routes)
-            SELECT w.ts AS dispatch_ts, w.skill_name, w.prompt_id, x.ts,
+            SELECT w.ts AS dispatch_ts, w.skill_name, w.prompt_id, x.okey, x.ts,
                    coalesce({request_route("x.okey")}, x.model, '') AS model,
                    x.cost_usd, x.input_tokens, x.output_tokens, x.cache_read_tokens, x.cache_creation_tokens, x.attrs
             FROM inline_window w
@@ -153,4 +197,68 @@ INLINE_SKILL_CTES = f"""{REQUEST_ROUTES_CTE}, paired_requests AS MATERIALIZED (
                         GROUP BY 1) m) AS models
             FROM inline_matched g
             GROUP BY g.dispatch_ts, g.skill_name, g.prompt_id
-        )"""
+        ), skill_call AS (
+            -- an inline Skill call (no fork) with the prompt its hooks name; none without a tool_use_id or prompt_id
+            SELECT t.span_id, t.skill_name, t.span_start AS ts, cp.prompt_id
+            FROM t
+            JOIN (SELECT DISTINCT ON (tool_use_id) tool_use_id, prompt_id FROM hook_events
+                  WHERE session_id = $sid::text AND tool_name = 'Skill' AND coalesce(prompt_id, '') <> ''
+                    AND event_type IN ('agent.tool.start', 'agent.tool.end') AND tool_use_id <> ''
+                  ORDER BY tool_use_id, ts) cp ON cp.tool_use_id = t.tool_use_id
+            WHERE t.skill_name <> '' AND NOT EXISTS (SELECT 1 FROM skill_fork sf WHERE sf.tool_use_id = t.tool_use_id
+                                                         AND sf.agent_id IS NOT NULL)
+        ), skill_matched AS (
+            -- the main-thread requests of an inline Skill call: its own prompt, from the call to the next later start
+            -- of the same skill in that prompt (another Skill call or a slash dispatch), that the plugin attributed
+            -- to this skill and the pairing matched. A request is the latest-starting call's alone (DISTINCT ON), so
+            -- calls starting together never share one
+            SELECT DISTINCT ON (x.okey) c.span_id, c.ts AS call_ts, x.okey, x.ts,
+                   coalesce({request_route("x.okey")}, x.model, '') AS model,
+                   x.cost_usd, x.input_tokens, x.output_tokens, x.cache_read_tokens,
+                   CASE WHEN x.cache_5m IS NOT NULL OR x.cache_1h IS NOT NULL
+                        THEN coalesce(x.cache_5m, 0) + coalesce(x.cache_1h, 0)
+                        ELSE x.cache_creation_tokens END AS cache_creation_tokens,
+                   coalesce(x.cache_5m, CASE WHEN x.cache_1h IS NOT NULL THEN 0 END,
+                            {_attr_ms("x", "cache_creation_5m_tokens")}) AS cache_5m,
+                   coalesce(x.cache_1h, CASE WHEN x.cache_5m IS NOT NULL THEN 0 END,
+                            {_attr_ms("x", "cache_creation_1h_tokens")}) AS cache_1h
+            FROM skill_call c
+            JOIN inline_attributed x ON x.skill_name = c.skill_name AND x.prompt_id = c.prompt_id AND x.ts >= c.ts
+            WHERE NOT EXISTS (SELECT 1 FROM t t2
+                              WHERE t2.skill_name = c.skill_name AND t2.span_start > c.ts AND x.ts >= t2.span_start)
+              AND NOT EXISTS (SELECT 1 FROM hook_events d2
+                              WHERE d2.session_id = $sid::text AND d2.event_type = '{SKILL_DISPATCH_EVENT}'
+                                AND d2.skill_name = c.skill_name AND d2.prompt_id = c.prompt_id AND d2.ts > c.ts
+                                AND x.ts >= d2.ts)
+            ORDER BY x.okey, c.ts DESC, c.span_id
+        ), skill_usage AS (
+            SELECT g.span_id, max(g.ts) AS last_ts,
+                   sum(coalesce(g.cost_usd, 0)) AS cost_usd,
+                   sum(coalesce(g.input_tokens, 0)) AS input_tokens,
+                   sum(coalesce(g.output_tokens, 0)) AS output_tokens,
+                   sum(coalesce(g.cache_read_tokens, 0)) AS cache_read_tokens,
+                   sum(coalesce(g.cache_creation_tokens, 0)) AS cache_creation_tokens,
+                   (SELECT jsonb_agg(m ORDER BY m.model_name {_C}) FROM (
+                        SELECT r.model AS model_name,
+                               sum(coalesce(r.input_tokens, 0)) AS input_tokens,
+                               sum(coalesce(r.output_tokens, 0)) AS output_tokens,
+                               sum(coalesce(r.cache_read_tokens, 0)) AS cache_read_tokens,
+                               sum(coalesce(r.cache_creation_tokens, 0)) AS cache_creation_tokens,
+                               sum(r.cache_5m) AS cache_creation_5m_tokens,
+                               sum(r.cache_1h) AS cache_creation_1h_tokens
+                        FROM skill_matched r
+                        WHERE r.span_id = g.span_id
+                        GROUP BY 1) m) AS models
+            FROM skill_matched g
+            GROUP BY g.span_id
+        ), attributed_okeys AS MATERIALIZED (
+            -- every request an inline dispatch or Skill call owns: the parent-request fallback never prices it again
+            SELECT okey FROM inline_matched UNION SELECT okey FROM skill_matched
+        )"""  # noqa: S608 - code constants
+
+
+def not_attributed(alias: str) -> str:
+    """SQL: the log_events row `alias` is no request an inline dispatch or Skill call owns (`attributed_okeys`)."""
+    return (
+        f"NOT EXISTS (SELECT 1 FROM attributed_okeys ao WHERE ao.okey = {alias}.tableoid::text || {alias}.ctid::text)"  # noqa: S608  # internal SQL aliases only
+    )
