@@ -10,7 +10,7 @@ they finish; if Sovara is unavailable, runs complete normally and are not record
 
 ## Configure CodeMie
 
-Sovara support needs the `sovara-langchain` package, which the CodeMie Enterprise
+Sovara support needs `sovara-langchain` 0.3.1 or later, which the CodeMie Enterprise
 package provides. Set these environment variables:
 
 ```bash
