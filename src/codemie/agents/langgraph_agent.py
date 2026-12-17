@@ -99,7 +99,7 @@ from codemie.agents.callbacks.tool_error_capture_callback import ToolErrorCaptur
 from codemie.agents.smart_react_agent import create_smart_react_agent
 from codemie.agents.smart_tool_selector import TOOLS_LEFT_OUT_NOTICE, SmartToolSelector
 from codemie.agents.utils import suppress_stdout, validate_json_schema
-from codemie.agents.utils import get_run_config, ExecutionErrorEnum, mark_trace_cancelled_by_hedging
+from codemie.agents.utils import get_run_config, ExecutionErrorEnum, mark_trace_cancelled_by_hedging, member_project
 from codemie.chains.base import StreamedGenerationResult, GenerationResult, ThoughtAuthorType
 from codemie.chains.pure_chat_chain import PureChatChain
 from codemie.configs import Config, config
@@ -1553,6 +1553,7 @@ class LangGraphAgent(ToolCallConfirmationMixin, WorkspaceAwareAgent):
             assistant_version=assistant_version,
             trace_context=self.trace_context,
             request_uuid=self.request_uuid,
+            project=member_project(self.assistant.project if self.assistant else None, self.user),
         )
 
         # Add LangGraph specific configuration

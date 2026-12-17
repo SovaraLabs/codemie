@@ -14,6 +14,8 @@
 
 from inspect import signature
 
+from types import SimpleNamespace
+
 import pytest
 from unittest.mock import patch, Mock, MagicMock
 from typing import Dict, Any, List, Generator
@@ -28,6 +30,7 @@ from codemie.agents.utils import (
     get_repo_files_by_search_phrase_path,
     get_repo_tree,
     get_run_config,
+    member_project,
     parse_tool_input,
     render_text_description_and_args,
     sanitize_datasource_name,
@@ -701,6 +704,28 @@ class TestLangfuseLiteLLMErrorOutputCallback:
         assert "Failed to set Langfuse output" in mock_warning.call_args[0][0]
 
 
+class TestMemberProject:
+    """A run is filed under its assistant's project only for that project's members."""
+
+    @pytest.mark.parametrize(
+        ("project_names", "admin_project_names", "expected"),
+        [
+            (["Payments"], [], "payments"),
+            ([], ["payments"], "payments"),
+            (["other"], [], None),  # e.g. a marketplace assistant from another project
+            ([], [], None),
+        ],
+    )
+    def test_membership_decides_the_project(self, project_names, admin_project_names, expected):
+        user = SimpleNamespace(project_names=project_names, admin_project_names=admin_project_names)
+
+        assert member_project("payments", user) == expected
+
+    def test_no_project_without_an_assistant_project_or_user(self):
+        assert member_project(None, SimpleNamespace(project_names=["payments"])) is None
+        assert member_project("payments", None) is None
+
+
 class TestGetRunConfigLangfuseCallbacks:
     @patch("codemie.agents.utils.get_observability_provider")
     def test_includes_error_output_callback_after_langfuse_handler(self, mock_get_provider):
@@ -710,18 +735,21 @@ class TestGetRunConfigLangfuseCallbacks:
         mock_provider.get_callback_handler.return_value = handler
         mock_provider.is_enabled.return_value = True
         mock_provider.build_agent_metadata.return_value = {"k": "v"}
+        mock_provider.build_run_metadata.return_value = {"project_key": "payments"}
         mock_get_provider.return_value = mock_provider
         cfg = get_run_config(
             request=None,
             llm_model="gpt-test",
             agent_name="TestAgent",
             conversation_id="conv-1",
+            project="payments",
         )
         assert cfg["callbacks"][0] is handler
         assert isinstance(cfg["callbacks"][1], LangfuseLiteLLMErrorOutputCallback)
         assert len(cfg["callbacks"]) == 2
         assert cfg["run_name"] == "TestAgent"
-        assert cfg["metadata"] == {"k": "v"}
+        assert cfg["metadata"] == {"k": "v", "project_key": "payments"}
+        mock_provider.build_run_metadata.assert_called_once_with(project="payments", user_input=None)
 
 
 class TestGetRunConfigLangfuseCostCallback:

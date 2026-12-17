@@ -117,3 +117,22 @@ class TestPureChatChainStream:
         for text in texts:
             if text is not None:  # Skip None values
                 yield ChatGenerationChunk(text=text)
+
+
+@pytest.mark.parametrize(("project_names", "expected"), [(["payments"], "payments"), (["other"], None)])
+def test_run_config_files_the_chat_under_the_project_only_for_members(project_names, expected):
+    user = Mock(username="ada", project_names=project_names, admin_project_names=[])
+    project = Mock()
+    project.name = "payments"
+    chain = PureChatChain(
+        request=AssistantChatRequest(text="Hi", history=[]),
+        system_prompt="",
+        llm_model=LLMService.BASE_NAME_GPT_41_MINI,
+        user=user,
+        project=project,
+    )
+
+    with patch("codemie.chains.pure_chat_chain.get_run_config") as get_run_config:
+        chain._get_config()
+
+    assert get_run_config.call_args.kwargs["project"] == expected

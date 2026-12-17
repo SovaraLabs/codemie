@@ -36,6 +36,7 @@ from codemie.enterprise.langfuse.dependencies import with_langfuse_cost_callback
 from codemie.enterprise.observability import get_observability_provider
 from codemie.core.dependecies import get_indexed_repo
 from codemie.core.models import CodeFields, AssistantChatRequest
+from codemie.rest_api.security.user import same_project_name
 
 
 OPEN_AI_TOOL_NAME_LIMIT = 64
@@ -366,7 +367,24 @@ def validate_json_schema(schema):
         return False
 
 
-def get_run_config(
+def member_project(project: str | None, user: Any) -> str | None:
+    """Return the project a user's run is filed under for observability, or None.
+
+    A run belongs to its assistant's project only when the user is a member of that project, so a
+    project's members never see runs of outside users, such as users of a marketplace assistant.
+    """
+    if not project or user is None:
+        return None
+    names = [
+        name
+        for attr in ("project_names", "admin_project_names")
+        if isinstance(value := getattr(user, attr, None), list | tuple | set)
+        for name in value
+    ]
+    return project if any(same_project_name(project, name) for name in names) else None
+
+
+def get_run_config(  # noqa: PLR0913 - existing signature, plus project
     request: Optional[AssistantChatRequest],
     llm_model: str,
     agent_name: str,
@@ -376,6 +394,7 @@ def get_run_config(
     assistant_version: Optional[int] = None,
     trace_context=None,  # For workflow trace unification
     request_uuid: Optional[str] = None,
+    project: str | None = None,
 ) -> Dict[str, Any]:
     """
     Creates a run configuration based on the request, model, and agent name.
@@ -396,6 +415,7 @@ def get_run_config(
         assistant_version: Optional assistant version number to include in tags.
         trace_context: Optional trace context for workflow trace unification. When provided,
                       agent traces are nested under the workflow trace.
+        project: Optional CodeMie project the run belongs to.
 
     Returns:
         A dictionary with run configuration parameters.
@@ -445,6 +465,7 @@ def get_run_config(
     # are correlatable in the observability UI under the same key.
     if request_uuid:
         metadata["request_uuid"] = request_uuid
+    metadata.update(provider.build_run_metadata(project=project, user_input=request.text if request else None))
 
     # Log trace type
     if trace_context and hasattr(trace_context, "workflow_id"):

@@ -109,6 +109,20 @@ class ObservabilityProvider(ABC):
         When the provider is disabled, must return a no-op decorator factory.
         """
 
+    def build_run_metadata(
+        self,
+        *,
+        project: str | None = None,  # noqa: ARG002 - the default records neither
+        user_input: str | None = None,  # noqa: ARG002
+    ) -> dict:
+        """Return extra run-config metadata naming the run's CodeMie project and user input.
+
+        Merged into the metadata of agent runs and workflow executions. Default implementation
+        returns an empty dict; providers that file runs by project (e.g., Sovara) override it.
+        Must never raise.
+        """
+        return {}
+
     def get_trace_context(
         self,
         trace_name: str | None = None,
