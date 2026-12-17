@@ -10,8 +10,8 @@ they finish; if Sovara is unavailable, runs complete normally and are not record
 
 ## Configure CodeMie
 
-Sovara support is included in CodeMie enterprise builds. For other installations,
-use `poetry install --extras sovara`. Set these environment variables:
+Sovara support needs the `sovara-langchain` package, which the CodeMie Enterprise
+package provides. Set these environment variables:
 
 ```bash
 OBSERVABILITY_PROVIDER=sovara

@@ -25,8 +25,8 @@ background thread, so CodeMie never waits for Sovara and runs unrecorded when So
 
 Runs are filed under the Sovara project whose key is the CodeMie project name; projects are provisioned
 outside CodeMie. A chat or workflow run is filed under its project only when the user running it is a member.
-``sovara-langchain`` is an optional package: the factory selects this provider only when it is installed,
-and it is imported here only then.
+``sovara-langchain`` comes with the CodeMie Enterprise package, not with core: the factory selects this
+provider only when it is installed, and it is imported here only then.
 """
 
 # ruff: noqa: ARG002, PLR0913, PLR0917 - ObservabilityProvider fixes these signatures; Sovara ignores

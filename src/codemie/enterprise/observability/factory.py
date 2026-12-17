@@ -98,7 +98,8 @@ def _create_provider() -> ObservabilityProvider:  # noqa: PLR0911 - one return p
 
         if find_spec("sovara_langchain") is None:
             logger.warning(
-                "OBSERVABILITY_PROVIDER=sovara but sovara-langchain is not installed. Falling back to NoOp provider."
+                "OBSERVABILITY_PROVIDER=sovara but sovara-langchain (codemie_enterprise[sovara]) is not installed. "
+                "Falling back to NoOp provider."
             )
             return NoOpObservabilityProvider()
 

@@ -57,7 +57,6 @@ pathspec = "^0.12.1"
 openhands_aci = "0.1.2"
 codemie-enterprise = {version = "2.3.50", source = "codemie-artifact-registry-gcp", optional = true}
 #codemie-enterprise = {path = "../codemie-enterprise", develop = true, optional = true}
-sovara-langchain = {version = ">=0.3.0,<0.4", optional = true}
 # Security (EPMCDME-17213): pin >=4.0.0 to fix CVE-2026-126190 (HIGH, transitive dependency of beautifulsoup4)
 soupsieve = ">=4.0.0"
 # Security (EPMCDME-13445): pin >=3.3.0 to fix CVE-2026-49851, CVE-2026-59922, CVE-2026-59925, CVE-2026-59928 (HIGH, transitive via nbconvert)
@@ -204,8 +203,7 @@ urllib3 = "^2.8.0"
 
 
 [tool.poetry.extras]
-enterprise = ["codemie-enterprise", "sovara-langchain"]
-sovara = ["sovara-langchain"]
+enterprise = ["codemie-enterprise"]
 pdf-svg = ["cairosvg"]
 headroom-sdk = ["headroom-ai"]
 headroom-sdk-ml = ["headroom-ai", "transformers", "onnxruntime", "huggingface-hub"]
